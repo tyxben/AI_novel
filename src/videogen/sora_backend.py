@@ -21,9 +21,9 @@ API 文档: https://developers.openai.com/api/docs/guides/video-generation
 """
 
 import logging
-import os
 from pathlib import Path
 
+from src.utils.api_keys import get_api_key
 from src.videogen.base_backend import BaseVideoBackend
 
 log = logging.getLogger("novel")
@@ -59,7 +59,7 @@ class SoraBackend(BaseVideoBackend):
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
-        self._api_key: str = config.get("api_key") or os.environ.get(
+        self._api_key: str = config.get("api_key") or get_api_key(
             "OPENAI_API_KEY", ""
         )
         if not self._api_key:

@@ -2,12 +2,12 @@
 
 import io
 import logging
-import os
 import time
 
 from PIL import Image
 
 from src.imagegen.image_generator import ImageGenerator
+from src.utils.api_keys import get_api_key
 
 log = logging.getLogger("novel")
 
@@ -27,7 +27,7 @@ class DashScopeBackend(ImageGenerator):
         height = config.get("height", 1792)
         # 万相格式: "width*height"，像素总量需在 [1280*1280, 1440*1440] 范围
         self._size = config.get("size", f"{width}*{height}")
-        self._api_key = config.get("api_key") or os.environ.get("DASHSCOPE_API_KEY")
+        self._api_key = config.get("api_key") or get_api_key("DASHSCOPE_API_KEY")
         if not self._api_key:
             raise RuntimeError(
                 "DashScope 需要 API Key。请设置环境变量 DASHSCOPE_API_KEY。"

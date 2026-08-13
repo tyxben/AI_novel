@@ -1,9 +1,10 @@
 """LLM 统一抽象接口 + 工厂函数 + 自动检测。"""
 
 import logging
-import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+
+from src.utils.api_keys import get_api_key
 
 log = logging.getLogger("novel")
 
@@ -50,27 +51,27 @@ def _detect_provider() -> tuple[str, dict]:
     Returns:
         (provider_name, extra_config) 元组。
     """
-    if os.environ.get("GEMINI_API_KEY"):
+    if get_api_key("GEMINI_API_KEY"):
         log.info("自动检测 LLM: 使用 gemini provider")
         return "gemini", {}
 
-    if os.environ.get("DEEPSEEK_API_KEY"):
+    if get_api_key("DEEPSEEK_API_KEY"):
         log.info("自动检测 LLM: 使用 deepseek provider")
         return "deepseek", {}
 
-    if os.environ.get("SILICONFLOW_API_KEY"):
+    if get_api_key("SILICONFLOW_API_KEY"):
         log.info("自动检测 LLM: 使用 siliconflow provider")
         return "siliconflow", {}
 
-    if os.environ.get("OPENAI_API_KEY"):
+    if get_api_key("OPENAI_API_KEY"):
         log.info("自动检测 LLM: 使用 openai provider")
         return "openai", {}
 
-    if os.environ.get("MOONSHOT_API_KEY"):
+    if get_api_key("MOONSHOT_API_KEY"):
         log.info("自动检测 LLM: 使用 kimi provider")
         return "kimi", {}
 
-    if os.environ.get("ZHIPU_API_KEY"):
+    if get_api_key("ZHIPU_API_KEY"):
         log.info("自动检测 LLM: 使用 zhipu provider")
         return "zhipu", {}
 

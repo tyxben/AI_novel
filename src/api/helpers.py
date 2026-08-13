@@ -62,7 +62,8 @@ def extract_api_keys(request) -> dict:
     """Extract API keys from request headers (X-Api-Keys JSON header).
 
     The frontend stores keys in localStorage and sends them as a JSON-encoded
-    header. The worker injects them as environment variables during execution.
+    header. The worker exposes them via a thread-local overlay
+    (src.utils.api_keys) during execution — os.environ is never mutated.
     """
     raw = request.headers.get("x-api-keys", "")
     if not raw:

@@ -8,6 +8,16 @@ import yaml
 _DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config.yaml"
 
 
+def _deep_merge(dst: dict, src: dict) -> dict:
+    """递归合并 src 到 dst（dst 被就地修改并返回）。"""
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _deep_merge(dst[k], v)
+        else:
+            dst[k] = v
+    return dst
+
+
 def load_config(path: Path | str | None = None) -> dict[str, Any]:
     path = Path(path) if path else _DEFAULT_CONFIG
     if not path.exists():
@@ -18,6 +28,15 @@ def load_config(path: Path | str | None = None) -> dict[str, Any]:
         raise ValueError(
             f"配置文件内容无效（期望字典，得到 {type(cfg).__name__}）: {path}"
         )
+    if path == _DEFAULT_CONFIG:
+        # 合并 gitignored 的本地覆盖配置（前端保存的 api_key 等敏感字段写在这里，
+        # 见 src/api/settings_routes.py）
+        local = _DEFAULT_CONFIG.with_name(f"{_DEFAULT_CONFIG.stem}.local.yaml")
+        if local.exists():
+            with open(local, "r", encoding="utf-8") as f:
+                local_cfg = yaml.safe_load(f)
+            if isinstance(local_cfg, dict):
+                _deep_merge(cfg, local_cfg)
     _validate(cfg)
     return cfg
 

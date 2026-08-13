@@ -1,11 +1,13 @@
 """Defensive tests for the task queue and API layer.
 
 Covers:
-1. Thread safety of env vars (Bug #4 fix verification)
+1. Thread-local API key isolation (Bug #4 fix verification — keys no longer
+   touch process-wide os.environ; they live in a per-thread overlay,
+   src.utils.api_keys)
 2. API key allowlist consistency (Bug #5 fix verification)
 3. limit parameter bounds (Bug #18 fix verification)
 4. Redundant progress + cancellation race (Bug #20 fix verification)
-5. Error paths (unknown task type, dispatch exception, env cleanup on failure)
+5. Error paths (unknown task type, dispatch exception, key cleanup on failure)
 
 All tests are synchronous. External deps are fully mocked.
 """
@@ -26,6 +28,7 @@ from fastapi.testclient import TestClient
 from src.task_queue.models import TaskType, TaskStatus, TaskRecord
 from src.task_queue.workers import run_task, _ALLOWED_ENV_KEYS, TaskCancelled
 from src.api.helpers import extract_api_keys, configure_task_queue, set_workspace
+from src.utils.api_keys import get_api_key, get_thread_keys
 
 
 # ---------------------------------------------------------------------------
@@ -63,22 +66,29 @@ def _make_mock_db():
 
 
 # ===========================================================================
-# 1. Thread safety of env vars (Bug #4 fix verification)
+# 1. Thread-local API key isolation (Bug #4 fix verification)
 # ===========================================================================
 
 class TestEnvVarThreadSafety:
-    """Verify concurrent tasks with different API keys don't clobber each other."""
+    """Verify concurrent tasks with different API keys don't clobber each other.
+
+    Keys are exposed via a thread-local overlay (src.utils.api_keys);
+    os.environ must never be mutated by run_task.
+    """
 
     def test_concurrent_tasks_see_own_keys(self):
-        """Each task should inject its own GEMINI_API_KEY, visible at dispatch time."""
-        captured_keys = {}
+        """Each task should see its own GEMINI_API_KEY via the overlay."""
+        captured = {}
         barrier = threading.Barrier(3, timeout=5)
+        capture_lock = threading.Lock()
 
         def fake_dispatch(task_type, params, progress_cb):
-            # Record the env var visible to this thread
-            key_val = os.environ.get("GEMINI_API_KEY", "")
+            # Record the key visible to this thread (overlay + raw env)
+            overlay_val = get_api_key("GEMINI_API_KEY")
+            env_val = os.environ.get("GEMINI_API_KEY", "")
             tid = threading.current_thread().name
-            captured_keys[tid] = key_val
+            with capture_lock:
+                captured[tid] = (overlay_val, env_val)
             # Wait for all threads to capture before any returns
             barrier.wait()
             return {"ok": True}
@@ -107,19 +117,30 @@ class TestEnvVarThreadSafety:
             f"Expected 3 completed calls, got {len(completed_calls)}"
         )
 
-        # Each captured key should be one of our 3 keys
-        for tid, key_val in captured_keys.items():
-            assert key_val in {"key_0", "key_1", "key_2"}, (
-                f"Thread {tid} saw unexpected key: {key_val!r}"
+        # Each thread saw exactly its own key via the overlay — all 3 distinct.
+        # (With the old os.environ injection all threads would see the same
+        # last-written key.)
+        overlay_vals = [v[0] for v in captured.values()]
+        assert sorted(overlay_vals) == ["key_0", "key_1", "key_2"], (
+            f"Threads did not see their own keys: {captured}"
+        )
+
+        # os.environ must never have been touched
+        for tid, (_, env_val) in captured.items():
+            assert env_val not in {"key_0", "key_1", "key_2"}, (
+                f"Thread {tid} saw task key in process env: {env_val!r}"
             )
 
     def test_keys_cleaned_up_after_task_completion(self):
-        """Env vars injected by a task must be removed after task finishes."""
+        """Thread-local keys must be cleared after task finishes; env untouched."""
         # Make sure env is clean before we start
         os.environ.pop("GEMINI_API_KEY", None)
         os.environ.pop("DEEPSEEK_API_KEY", None)
 
         def fake_dispatch(task_type, params, progress_cb):
+            # Overlay visible during dispatch
+            assert get_api_key("GEMINI_API_KEY") == "test_key_123"
+            assert get_api_key("DEEPSEEK_API_KEY") == "ds_key_456"
             return {"ok": True}
 
         db = _make_mock_db()
@@ -133,11 +154,12 @@ class TestEnvVarThreadSafety:
             }
             run_task("t1", TaskType.novel_create, params, db)
 
-        assert "GEMINI_API_KEY" not in os.environ, "GEMINI_API_KEY not cleaned up"
-        assert "DEEPSEEK_API_KEY" not in os.environ, "DEEPSEEK_API_KEY not cleaned up"
+        assert "GEMINI_API_KEY" not in os.environ, "GEMINI_API_KEY leaked into env"
+        assert "DEEPSEEK_API_KEY" not in os.environ, "DEEPSEEK_API_KEY leaked into env"
+        assert get_thread_keys() == {}, "thread-local keys not cleared after task"
 
     def test_keys_cleaned_up_even_when_task_fails(self):
-        """Env cleanup must happen in finally block, even if dispatch raises."""
+        """Cleanup must happen in finally block, even if dispatch raises."""
         os.environ.pop("GEMINI_API_KEY", None)
 
         def failing_dispatch(task_type, params, progress_cb):
@@ -150,8 +172,9 @@ class TestEnvVarThreadSafety:
             run_task("t_fail", TaskType.novel_create, params, db)
 
         assert "GEMINI_API_KEY" not in os.environ, (
-            "GEMINI_API_KEY leaked after failed task"
+            "GEMINI_API_KEY leaked into env after failed task"
         )
+        assert get_thread_keys() == {}, "thread-local keys not cleared after failure"
         # Verify the task was marked as failed
         failed_calls = [
             c for c in db.update_status.call_args_list
@@ -164,8 +187,11 @@ class TestEnvVarThreadSafety:
         os.environ.pop("SECRET_BACKDOOR", None)
 
         def fake_dispatch(task_type, params, progress_cb):
-            # The forbidden key should NOT be in the environment
+            # The forbidden key should NOT be visible anywhere
             assert "SECRET_BACKDOOR" not in os.environ
+            assert get_api_key("SECRET_BACKDOOR") is None
+            # The allowlisted key IS visible via the overlay
+            assert get_api_key("GEMINI_API_KEY") == "ok"
             return {}
 
         db = _make_mock_db()
@@ -175,6 +201,7 @@ class TestEnvVarThreadSafety:
             run_task("t_filter", TaskType.novel_create, params, db)
 
         assert "SECRET_BACKDOOR" not in os.environ
+        assert get_thread_keys() == {}
 
 
 # ===========================================================================
@@ -550,12 +577,13 @@ class TestErrorPaths:
         assert "Traceback" in error_msg  # should include traceback
 
     def test_env_cleanup_on_dispatch_exception(self):
-        """Env vars must be cleaned up even when dispatch throws."""
+        """Keys must be cleaned up even when dispatch throws."""
         os.environ.pop("SILICONFLOW_API_KEY", None)
 
         def kaboom(task_type, params, progress_cb):
-            # Verify key was injected
-            assert os.environ.get("SILICONFLOW_API_KEY") == "sf_temp"
+            # Verify key is visible via the overlay (not os.environ)
+            assert get_api_key("SILICONFLOW_API_KEY") == "sf_temp"
+            assert "SILICONFLOW_API_KEY" not in os.environ
             raise ValueError("disk full")
 
         db = _make_mock_db()
@@ -567,9 +595,10 @@ class TestErrorPaths:
         assert "SILICONFLOW_API_KEY" not in os.environ, (
             "SILICONFLOW_API_KEY leaked after exception"
         )
+        assert get_thread_keys() == {}
 
     def test_env_cleanup_on_cancellation(self):
-        """Env vars must be cleaned up when task is cancelled."""
+        """Keys must be cleaned up when task is cancelled."""
         os.environ.pop("DASHSCOPE_API_KEY", None)
 
         db = _make_mock_db()
@@ -590,6 +619,7 @@ class TestErrorPaths:
         assert "DASHSCOPE_API_KEY" not in os.environ, (
             "DASHSCOPE_API_KEY leaked after cancellation"
         )
+        assert get_thread_keys() == {}
 
     def test_empty_keys_dict_no_env_pollution(self):
         """Empty _keys dict should not inject anything."""

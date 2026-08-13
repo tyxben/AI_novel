@@ -2,9 +2,9 @@
 
 import base64
 import logging
-import os
 from pathlib import Path
 
+from src.utils.api_keys import get_api_key
 from src.videogen.base_backend import BaseVideoBackend
 
 log = logging.getLogger("novel")
@@ -28,8 +28,8 @@ class SeedanceBackend(BaseVideoBackend):
 
         self._api_key: str = (
             config.get("api_key")
-            or os.environ.get("JIMENG_API_KEY")
-            or os.environ.get("SEEDANCE_API_KEY")
+            or get_api_key("JIMENG_API_KEY")
+            or get_api_key("SEEDANCE_API_KEY")
             or ""
         )
         if not self._api_key:

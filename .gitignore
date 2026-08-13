@@ -15,6 +15,7 @@ output/
 Thumbs.db
 .claude/
 .env
+config.local.yaml
 test_screenshots/
 tests/screenshots/
 .coverage

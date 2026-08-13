@@ -1,9 +1,9 @@
 """OpenAI + DeepSeek 后端 (共用 OpenAI 兼容协议)。"""
 
 import logging
-import os
 
 from src.llm.llm_client import LLMClient, LLMResponse
+from src.utils.api_keys import get_api_key
 
 log = logging.getLogger("novel")
 
@@ -15,7 +15,7 @@ class OpenAIBackend(LLMClient):
         self._model = config.get("model", "gpt-4o-mini")
         self._base_url = config.get("base_url")
         self._api_key_env = config.get("api_key_env", "OPENAI_API_KEY")
-        self._api_key = config.get("api_key") or os.environ.get(self._api_key_env)
+        self._api_key = config.get("api_key") or get_api_key(self._api_key_env)
         if not self._api_key:
             raise RuntimeError(
                 f"未找到 API Key。请设置环境变量 {self._api_key_env} "

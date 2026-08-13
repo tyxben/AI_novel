@@ -3,12 +3,12 @@
 import base64
 import io
 import logging
-import os
 import time
 
 from PIL import Image
 
 from src.imagegen.image_generator import ImageGenerator
+from src.utils.api_keys import get_api_key
 
 log = logging.getLogger("novel")
 
@@ -24,7 +24,7 @@ class TogetherBackend(ImageGenerator):
         self._steps = config.get("steps", 4)
         self._width = config.get("width", 1024)
         self._height = config.get("height", 1792)
-        self._api_key = config.get("api_key") or os.environ.get("TOGETHER_API_KEY")
+        self._api_key = config.get("api_key") or get_api_key("TOGETHER_API_KEY")
         if not self._api_key:
             raise RuntimeError(
                 "Together.ai 需要 API Key。请设置环境变量 TOGETHER_API_KEY。"
