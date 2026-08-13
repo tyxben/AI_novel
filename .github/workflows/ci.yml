@@ -20,20 +20,16 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          # 主依赖很轻（click/pyyaml/rich/edge-tts/Pillow/aiofiles），
+          # 主依赖很轻（click/pyyaml/rich/edge-tts/Pillow/aiofiles/networkx/jieba），
           # torch/diffusers 等重依赖在 gpu extra 中，CI 不安装。
-          # 测试收集需要 web/ppt/mcp/agent 这几个轻量 extra。
-          pip install -e ".[web,ppt,mcp,agent]"
-          # 以下包被 src/ 或 tests/ 使用但未在 pyproject 中声明，需单独安装：
-          #   jieba      - src/novel/services/style_profile_service.py 懒加载分词
-          #   networkx   - src/novel/storage/knowledge_graph.py 等
-          #   jinja2     - src/ppt 模板渲染
-          #   playwright - tests/ppt 截图测试（纯 mock，无需下载浏览器）
-          # 注意：chromadb 被 src/novel/storage/vector_store.py 引用，但其默认
-          # embedding 会在运行时下载 ONNX 模型（慢且不稳定），CI 不安装，
+          # 测试收集需要 web/ppt/mcp/agent 这几个轻量 extra；
+          # test extra 提供 pytest/pytest-timeout/playwright（tests/ppt 为纯 mock，
+          # 无需下载浏览器）。
+          # 注意：chromadb（vector extra）被 src/novel/storage/vector_store.py 懒加载，
+          # 但其默认 embedding 会在运行时下载 ONNX 模型（慢且不稳定），CI 不安装，
           # 相关测试通过下方 --deselect 排除。
           # ruff 版本与本地开发环境对齐（0.16.x 新增规则会让告警数从 338 涨到 1304）。
-          pip install pytest pytest-timeout "ruff==0.14.11" jieba networkx jinja2 playwright
+          pip install -e ".[web,ppt,mcp,agent,test]" "ruff==0.14.11"
 
       - name: Ruff
         # 存量代码约 338 处 ruff 告警（src/ 63 + tests/ 275），

@@ -1,12 +1,9 @@
-click>=8.0
-pyyaml>=6.0
-rich>=13.0
-edge-tts>=6.1
-openai>=1.0
-diffusers>=0.25
-transformers>=4.36
-accelerate>=0.25
-torch>=2.1
-safetensors>=0.4
-aiofiles>=23.0
-Pillow>=10.0
+# 依赖以 pyproject.toml 为唯一权威来源，本文件仅为兼容
+# `pip install -r requirements.txt` 的指针（等价于 `pip install -e .`）。
+# 按需选择 extras，例如：
+#   pip install -e ".[web,ppt,mcp,agent]"   # Web/API + PPT + MCP + Agent
+#   pip install -e ".[gpu]"                 # 本地 GPU 图像生成（torch/diffusers）
+#   pip install -e ".[vector]"              # NovelMemory 向量检索（chromadb）
+#   pip install -e ".[test]"                # 测试依赖（pytest/playwright）
+#   pip install -e ".[all]"                 # 全部运行时功能
+-e .
