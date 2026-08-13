@@ -16,13 +16,18 @@ dependencies = [
     "edge-tts>=6.1",
     "Pillow>=10.0",
     "aiofiles>=23.0",
+    # src/novel/storage/knowledge_graph.py 顶层硬依赖（NovelMemory 导入链）
+    "networkx>=3.0",
+    # src/novel/services/style_profile_service.py 懒加载分词（缺失时功能降级）
+    "jieba>=0.42",
 ]
 
 [project.optional-dependencies]
 gpu = [
-    "torch>=2.1",
-    "diffusers>=0.25",
-    "transformers>=4.36",
+    # 重依赖加保守主版本上界：历史上 breaking change 频繁
+    "torch>=2.1,<3",
+    "diffusers>=0.25,<1",
+    "transformers>=4.36,<5",
     "accelerate>=0.25",
     "safetensors>=0.4",
 ]
@@ -62,12 +67,26 @@ mcp = [
 ]
 ppt = [
     "python-pptx>=0.6.21",
+    # src/ppt/html_renderer.py 顶层硬依赖（模板渲染）
+    "jinja2>=3.1",
+]
+# chromadb 仅作为 NovelMemory 的可选向量后端（src/novel/storage/vector_store.py
+# 懒加载，未安装时抛友好 ImportError；pipeline 对 NovelMemory 初始化有 try/except
+# 兜底）。默认不装：其默认 embedding 会在运行时下载 ONNX 模型。
+vector = [
+    "chromadb>=0.5",
+]
+test = [
+    "pytest>=8.0",
+    "pytest-timeout>=2.2",
+    # tests/ppt 截图测试（纯 mock，无需下载浏览器）
+    "playwright>=1.40",
 ]
 build = [
     "pyinstaller>=6.0",
 ]
 all = [
-    "novel-video[gpu,llm,gemini,ollama,cloud-image,cloud-video,agent,web,mcp,ppt]",
+    "novel-video[gpu,llm,gemini,ollama,cloud-image,cloud-video,agent,web,mcp,ppt,vector]",
 ]
 
 [project.scripts]
