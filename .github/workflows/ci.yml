@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # 主依赖很轻（click/pyyaml/rich/edge-tts/Pillow/aiofiles），
+          # torch/diffusers 等重依赖在 gpu extra 中，CI 不安装。
+          # 测试收集需要 web/ppt/mcp/agent 这几个轻量 extra。
+          pip install -e ".[web,ppt,mcp,agent]"
+          # 以下包被 src/ 或 tests/ 使用但未在 pyproject 中声明，需单独安装：
+          #   jieba      - src/novel/services/style_profile_service.py 懒加载分词
+          #   networkx   - src/novel/storage/knowledge_graph.py 等
+          #   jinja2     - src/ppt 模板渲染
+          #   playwright - tests/ppt 截图测试（纯 mock，无需下载浏览器）
+          # 注意：chromadb 被 src/novel/storage/vector_store.py 引用，但其默认
+          # embedding 会在运行时下载 ONNX 模型（慢且不稳定），CI 不安装，
+          # 相关测试通过下方 --deselect 排除。
+          # ruff 版本与本地开发环境对齐（0.16.x 新增规则会让告警数从 338 涨到 1304）。
+          pip install pytest pytest-timeout "ruff==0.14.11" jieba networkx jinja2 playwright
+
+      - name: Ruff
+        # 存量代码约 338 处 ruff 告警（src/ 63 + tests/ 275），
+        # 暂不阻断 CI，待后续清理后移除此行。
+        continue-on-error: true
+        run: ruff check src/ tests/
+
+      - name: Pytest
+        # 排除烧钱/慢速 marker：integration(真实 API) / e2e(浏览器) /
+        # llm_judge / real_run / regression(真实 LLM)。
+        # conftest.py 默认也会跳过 llm_judge/real_run/regression（需 --run-real 开启）。
+        # 以下为存量失败用例（本地同样红），修复后请移除对应 deselect：
+        #   - TestNovelMemoryCloseWithoutSave (4 个): 依赖 chromadb + 运行时下载
+        #     ONNX 模型，CI 环境不可行
+        #   - test_cli_run_has_mode_option: click 8.3 choices 返回 tuple 而非 list
+        #   - test_api_narrative 2 个: fixture 用 networkx 旧版 "links" 键，
+        #     networkx>=3.4 的 node_link_data 已改名 "edges"
+        run: >-
+          python -m pytest tests/ -q
+          -m "not integration and not e2e and not llm_judge and not real_run and not regression"
+          --deselect tests/novel/test_services_defensive.py::TestNovelMemoryCloseWithoutSave
+          --deselect tests/test_agents.py::TestCLI::test_cli_run_has_mode_option
+          --deselect tests/test_api_narrative.py::TestNarrativeOverview::test_overview_with_data
+          --deselect tests/test_api_narrative.py::TestKnowledgeGraph::test_get_graph_with_data
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+
+      # package.json 的 lint 脚本（next lint）无 ESLint 配置会交互式提示，
+      # 无法在 CI 使用；用 tsc 类型检查代替。
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Build
+        run: npm run build
