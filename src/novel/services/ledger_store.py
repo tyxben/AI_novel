@@ -174,6 +174,20 @@ class LedgerStore:
             self._character_arc_tracker = CharacterArcTracker()
         return self._character_arc_tracker
 
+    @character_arc_tracker.setter
+    def character_arc_tracker(self, tracker: "CharacterArcTracker") -> None:
+        """Inject a shared tracker instance (single-source fix).
+
+        The pipeline owns the canonical tracker (``state["_arc_tracker"]``):
+        it restores from ``novel.json.character_arc_states`` on resume and
+        persists after every chapter. The lazy default above has no
+        persistence/restore path, so a LedgerStore left on its own default
+        would report empty ``active_characters`` / ``list_character_arcs()``
+        forever. The pipeline therefore injects its instance here; the lazy
+        default remains as a fallback for standalone (non-pipeline) use.
+        """
+        self._character_arc_tracker = tracker
+
     @property
     def milestone_tracker(self) -> "MilestoneTracker | None":
         """Return the wrapped MilestoneTracker, or ``None`` if no novel_data."""

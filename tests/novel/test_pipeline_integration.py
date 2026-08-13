@@ -612,11 +612,17 @@ class TestPipelineFullIntegration:
         assert 1 in result["chapters_generated"]
         assert 2 in result["chapters_generated"]
 
-        # Reload state from checkpoint to verify chapters_text
+        # Reload state from checkpoint to verify chapters_text handling.
+        # chapters_text is deliberately NOT persisted (O(n^2) checkpoint bloat
+        # fix): full texts live in the per-chapter .txt files and the generate
+        # flows rebuild chapters_text from disk after load.
         with open(novel_dir / "checkpoint.json") as f:
             saved_state = json.load(f)
 
-        # chapters_text should have been saved (if serializable)
-        # Note: chapters_text uses int keys which become strings in JSON
-        chapters_text = saved_state.get("chapters_text", {})
-        assert len(chapters_text) == 2
+        assert "chapters_text" not in saved_state
+
+        # The rebuild source: both chapter .txt files must exist on disk.
+        fm = pipe._get_file_manager()
+        for ch_num in (1, 2):
+            text = fm.load_chapter_text(novel_id, ch_num)
+            assert text and f"第{ch_num}章的内容" in text

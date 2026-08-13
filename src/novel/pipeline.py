@@ -280,6 +280,45 @@ class NovelPipeline:
             self.file_manager = FileManager(self.workspace)
         return self.file_manager
 
+    def _build_ledger_store(
+        self,
+        novel_id: str,
+        novel_data: dict | None = None,
+        memory: Any | None = None,
+    ):
+        """Construct a LedgerStore for *novel_id* (generate / polish 共用).
+
+        LedgerStore wraps live handles (SQLite / KnowledgeGraph / Chroma)
+        and is NOT JSON-serializable, so ``_save_checkpoint`` always drops
+        it — every entry path must rebuild it on demand instead of reading
+        it back from checkpoint state.
+
+        Args:
+            novel_id: Project id (directory name under ``workspace/novels``).
+            novel_data: Optional novel.json dict (milestone queries degrade
+                to empty when ``None``).
+            memory: Optional existing ``NovelMemory`` to borrow db/kg/vector
+                handles from; a fresh one is created when ``None``.
+
+        Returns:
+            A ``LedgerStore`` instance (possibly in degraded mode if the
+            underlying memory stores are unavailable).
+        """
+        from src.novel.services.ledger_store import LedgerStore
+        from src.novel.storage.novel_memory import NovelMemory
+
+        if memory is None:
+            memory = NovelMemory(novel_id, self.workspace)
+        if novel_data is None:
+            novel_data = self._get_file_manager().load_novel(novel_id) or {}
+        return LedgerStore(
+            project_path=str(self._novel_dir(novel_id)),
+            db=getattr(memory, "structured_db", None),
+            kg=getattr(memory, "knowledge_graph", None),
+            vector_store=getattr(memory, "vector_store", None),
+            novel_data=novel_data,
+        )
+
     def _novel_dir(self, novel_id: str) -> Path:
         return Path(self.workspace) / "novels" / novel_id
 
@@ -411,7 +450,14 @@ class NovelPipeline:
 
         # Filter out non-serializable fields
         serializable = {}
-        skip_keys = {"memory"}
+        # chapters_text carries every chapter's full text (O(total_words))
+        # and is fully rebuildable from the on-disk .txt files — the
+        # chapters_text init blocks in the generate flows repopulate it
+        # from disk whenever it is missing/empty after _load_checkpoint.
+        # Persisting it would rewrite the entire novel text on each
+        # per-chapter checkpoint save (O(n^2) disk growth), so strip it
+        # here just like chapters[*].full_text below.
+        skip_keys = {"memory", "chapters_text"}
         for k, v in state.items():
             if k in skip_keys:
                 continue
@@ -1339,15 +1385,10 @@ class NovelPipeline:
         # Reviewer, if enabled) can pull a per-chapter ledger snapshot
         # without re-deriving it from the scattered tracker services.
         try:
-            from src.novel.services.ledger_store import LedgerStore as _LedgerStore
-
-            _novel_data_for_ledger = fm.load_novel(novel_id) or {}
-            state["ledger_store"] = _LedgerStore(
-                project_path=str(Path(self.workspace) / "novels" / novel_id),
-                db=getattr(self.memory, "structured_db", None) if self.memory else None,
-                kg=getattr(self.memory, "knowledge_graph", None) if self.memory else None,
-                vector_store=getattr(self.memory, "vector_store", None) if self.memory else None,
-                novel_data=_novel_data_for_ledger,
+            state["ledger_store"] = self._build_ledger_store(
+                novel_id,
+                novel_data=fm.load_novel(novel_id) or {},
+                memory=self.memory,
             )
             log.info("LedgerStore 已写入 state (Phase 2-δ)")
         except Exception as exc:
@@ -1664,6 +1705,15 @@ class NovelPipeline:
                     if persisted:
                         arc_tracker.from_dict({"states": persisted})
                     state["_arc_tracker"] = arc_tracker
+
+                # Share the canonical tracker with LedgerStore so
+                # snapshot_for_chapter()/list_character_arcs() see the same
+                # arc states. LedgerStore's own lazy default has no restore
+                # path and would otherwise stay empty forever (dual-source
+                # bug). Idempotent — re-assigns the same instance per chapter.
+                _ledger_for_arc = state.get("ledger_store")
+                if _ledger_for_arc is not None:
+                    _ledger_for_arc.character_arc_tracker = arc_tracker
 
                 # Get characters that will appear in this chapter
                 involved_names = ch_outline.get("involved_characters", []) if ch_outline else []
@@ -2303,7 +2353,27 @@ class NovelPipeline:
         # build_and_review_node），把 ledger + watchlist 接进来；
         # 没有这两项 Reviewer 会静默退化（ledger consistency / style_overuse 失效）。
         # TODO(polish): 接 StyleProfile 进一步丰富 watchlist 与节拍命中
-        ledger = state.get("ledger_store")
+        #
+        # LedgerStore 不可 JSON 序列化，_save_checkpoint 必然丢弃它，
+        # 因此 state.get("ledger_store") 在 checkpoint 恢复后恒为 None。
+        # 这里与 generate 主流程一致，经 _build_ledger_store 按需重建。
+        ledger = None
+        polish_memory = None
+        try:
+            from src.novel.storage.novel_memory import NovelMemory
+
+            polish_memory = NovelMemory(novel_id, self.workspace)
+            ledger = self._build_ledger_store(
+                novel_id,
+                novel_data=fm.load_novel(novel_id) or {},
+                memory=polish_memory,
+            )
+        except Exception as exc:
+            log.warning(
+                "polish: LedgerStore 重建失败，Reviewer consistency 维度降级: %s",
+                exc,
+            )
+            ledger = None
         quality_cfg = (state.get("config") or {}).get("quality", {}) or {}
         watchlist = quality_cfg.get("ai_flavor_watchlist") or None
         reviewer = Reviewer(llm, ledger=ledger, watchlist=watchlist)
@@ -2518,6 +2588,13 @@ class NovelPipeline:
         novel_data = fm.load_novel(novel_id) or {}
         novel_data["status"] = "polished"
         fm.save_novel(novel_id, novel_data)
+
+        # Close the NovelMemory opened for LedgerStore rebuild (if any)
+        if polish_memory is not None:
+            try:
+                polish_memory.close()
+            except Exception:
+                pass
 
         if progress_callback:
             progress_callback(1.0, "精修完成!")

@@ -571,3 +571,71 @@ def test_resolve_character_id_handles_malformed_entries(tmp_path):
     store = LedgerStore(project_path=tmp_path, novel_data=novel_data)
     assert store._resolve_character_id("主角") is None
     assert store._resolve_character_id("小师妹") == "cid_9"
+
+
+# ---------------------------------------------------------------------------
+# Shared CharacterArcTracker injection (dual-source fix)
+# ---------------------------------------------------------------------------
+
+
+def test_character_arc_tracker_setter_shares_instance(tmp_path):
+    """The pipeline injects its canonical tracker (``state["_arc_tracker"]``,
+    persisted to novel.json); the store must use that exact instance
+    instead of its private lazy default."""
+    from src.novel.services.character_arc_tracker import CharacterArcTracker
+
+    store = LedgerStore(project_path=tmp_path)
+    shared = CharacterArcTracker()
+    store.character_arc_tracker = shared
+
+    assert store.character_arc_tracker is shared
+    assert store._character_arc_tracker is shared
+
+
+def test_character_arc_tracker_setter_overrides_lazy_default(tmp_path):
+    """Injection must also win when the lazy default was already built."""
+    from src.novel.services.character_arc_tracker import CharacterArcTracker
+
+    store = LedgerStore(project_path=tmp_path)
+    default = store.character_arc_tracker  # force lazy build
+
+    shared = CharacterArcTracker()
+    store.character_arc_tracker = shared
+
+    assert store.character_arc_tracker is shared
+    assert store.character_arc_tracker is not default
+
+
+def test_snapshot_sees_pipeline_arc_updates_after_injection(tmp_path):
+    """Integration: pipeline writes arcs through its own tracker instance;
+    after setter injection, LedgerStore snapshot / list_character_arcs
+    must reflect those writes.
+
+    Regression: previously the store's private lazy tracker had no
+    restore path and stayed empty forever, so ``active_characters`` and
+    ``list_character_arcs()`` were always empty in production.
+    """
+    from src.novel.services.character_arc_tracker import CharacterArcTracker
+
+    store = LedgerStore(project_path=tmp_path)
+
+    # --- Simulate the pipeline wiring (pipeline.generate_chapters) ---
+    # state["_arc_tracker"] is the canonical instance; it is injected
+    # into the LedgerStore living in the same state bag.
+    pipeline_tracker = CharacterArcTracker()
+    store.character_arc_tracker = pipeline_tracker
+
+    # --- Simulate the pipeline write path (per-chapter arc update) ---
+    pipeline_tracker.update_from_chapter(
+        chapter_number=7,
+        actual_summary="林渊在试炼中觉醒异能，击败强敌。",
+        characters=[{"name": "林渊"}, {"name": "苏雪"}],
+    )
+
+    arcs = store.list_character_arcs()
+    assert [a["name"] for a in arcs] == ["林渊"]  # 苏雪未出现在摘要中
+    assert arcs[0]["last_appearance"] == 7
+
+    snap = store.snapshot_for_chapter(chapter_number=8)
+    active_names = {c["name"] for c in snap["active_characters"]}
+    assert "林渊" in active_names
