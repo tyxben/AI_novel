@@ -773,3 +773,110 @@ class TestPolishPipeline:
             "quote": "一段对白片段",
             "reason": "角色语气与设定不符",
         }
+
+
+    def test_polish_chapters_rebuilds_ledger_store(self, tmp_path: Path) -> None:
+        """checkpoint 恢复后 state 里不可能有 ledger_store（LedgerStore 不可
+        JSON 序列化，_save_checkpoint 必然丢弃），polish 必须按需重建并把
+        实例传给 Reviewer——否则 consistency 维度静默退化（恒 None bug）。
+        """
+        from src.novel.pipeline import NovelPipeline
+
+        novel_id = "novel_ledger_rebuild"
+        novel_dir = tmp_path / "novels" / novel_id
+        novel_dir.mkdir(parents=True)
+
+        checkpoint = {
+            "config": {"llm": {}, "quality": {"ai_flavor_watchlist": ["仿佛"]}},
+            "outline": {
+                "chapters": [
+                    {
+                        "chapter_number": 1,
+                        "title": "测试章",
+                        "goal": "测试目标",
+                        "key_events": ["关键事件 1"],
+                        "estimated_words": 2500,
+                    }
+                ],
+            },
+            "characters": [],
+            "world_setting": {"era": "2180年", "location": "深空"},
+            "style_name": "webnovel.shuangwen",
+        }
+        with open(novel_dir / "checkpoint.json", "w", encoding="utf-8") as f:
+            json.dump(checkpoint, f, ensure_ascii=False)
+
+        chapters_dir = novel_dir / "chapters"
+        chapters_dir.mkdir()
+        with open(chapters_dir / "chapter_001.txt", "w", encoding="utf-8") as f:
+            f.write("这是原始章节的内容。")
+
+        mock_llm = _make_llm("精修后的章节内容。")
+        sentinel_ledger = MagicMock(name="LedgerStore")
+        critique = _make_critique_needs_refine(chapter_number=1)
+        pipe = NovelPipeline(workspace=str(tmp_path))
+
+        with patch(
+            "src.llm.llm_client.create_llm_client", return_value=mock_llm
+        ), patch(
+            "src.novel.storage.novel_memory.NovelMemory"
+        ) as mock_nm, patch.object(
+            NovelPipeline, "_build_ledger_store", return_value=sentinel_ledger
+        ) as mock_build, patch(
+            "src.novel.agents.reviewer.Reviewer"
+        ) as mock_reviewer_cls:
+            mock_reviewer_cls.return_value.review.return_value = critique
+            result = pipe.polish_chapters(str(novel_dir))
+
+        # ledger 按需重建（不走 checkpoint state），且传入 Reviewer
+        mock_build.assert_called_once()
+        reviewer_kwargs = mock_reviewer_cls.call_args.kwargs
+        assert reviewer_kwargs["ledger"] is sentinel_ledger
+        assert reviewer_kwargs["watchlist"] == ["仿佛"]
+        # 为重建而打开的 NovelMemory 在结束后被关闭
+        mock_nm.return_value.close.assert_called_once()
+        assert result["errors"] == []
+
+    def test_build_ledger_store_wires_memory_handles(
+        self, tmp_path: Path
+    ) -> None:
+        """_build_ledger_store：显式传入 memory 时直接借用其 db/kg/vector。"""
+        from src.novel.pipeline import NovelPipeline
+
+        pipe = NovelPipeline(workspace=str(tmp_path))
+        fake_memory = MagicMock(name="NovelMemory")
+
+        with patch(
+            "src.novel.services.ledger_store.LedgerStore"
+        ) as mock_ls:
+            result = pipe._build_ledger_store(
+                "novel_x", novel_data={"k": 1}, memory=fake_memory
+            )
+
+        assert result is mock_ls.return_value
+        kwargs = mock_ls.call_args.kwargs
+        assert kwargs["db"] is fake_memory.structured_db
+        assert kwargs["kg"] is fake_memory.knowledge_graph
+        assert kwargs["vector_store"] is fake_memory.vector_store
+        assert kwargs["novel_data"] == {"k": 1}
+        assert kwargs["project_path"].endswith("novel_x")
+
+    def test_build_ledger_store_creates_memory_when_absent(
+        self, tmp_path: Path
+    ) -> None:
+        """_build_ledger_store：memory=None 时自行创建 NovelMemory。"""
+        from src.novel.pipeline import NovelPipeline
+
+        pipe = NovelPipeline(workspace=str(tmp_path))
+
+        with patch(
+            "src.novel.storage.novel_memory.NovelMemory"
+        ) as mock_nm, patch(
+            "src.novel.services.ledger_store.LedgerStore"
+        ) as mock_ls:
+            result = pipe._build_ledger_store("novel_y", novel_data={})
+
+        mock_nm.assert_called_once_with("novel_y", pipe.workspace)
+        assert result is mock_ls.return_value
+        kwargs = mock_ls.call_args.kwargs
+        assert kwargs["db"] is mock_nm.return_value.structured_db

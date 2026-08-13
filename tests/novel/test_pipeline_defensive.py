@@ -647,7 +647,10 @@ class TestCheckpointSaveRestoreRoundTrip:
         assert loaded["decisions"][0]["agent"] == "Writer"
         assert len(loaded["errors"]) == 1
         assert loaded["completed_nodes"] == ["writer", "quality_reviewer"]
-        assert loaded["chapters_text"]["1"] == "chapter 1 text"  # JSON keys become strings
+        # chapters_text is intentionally stripped from checkpoints (O(n^2)
+        # bloat fix: full chapter texts live in .txt files and are rebuilt
+        # from disk by the generate flows after load).
+        assert "chapters_text" not in loaded
 
     def test_checkpoint_empty_state(self, tmp_path):
         """Save/load a minimal state without crashing."""

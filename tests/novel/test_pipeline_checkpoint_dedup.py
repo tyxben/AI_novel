@@ -383,3 +383,66 @@ class TestUpsertRewrittenChapter:
         )
         numbers = [c["chapter_number"] for c in result]
         assert numbers == [3, 5, 7, 10]
+
+
+# ---------------------------------------------------------------------------
+# _save_checkpoint: chapters_text strip (O(n^2) checkpoint bloat fix)
+# ---------------------------------------------------------------------------
+
+
+def test_save_checkpoint_strips_chapters_text(pipeline):
+    """chapters_text holds every chapter's full text; persisting it would
+    rewrite the whole novel on each per-chapter checkpoint save (O(n^2)
+    growth). It must be stripped like chapters[*].full_text — the generate
+    flows rebuild it from the on-disk .txt files after load."""
+    novel_id = "novel_ckpt_text"
+    ch1_text = "第一章全文内容。" * 50
+    ch2_text = "第二章全文内容。" * 50
+    state = {
+        "novel_id": novel_id,
+        "chapters": [
+            {
+                "chapter_number": 1,
+                "full_text": ch1_text,
+                "word_count": len(ch1_text),
+            },
+        ],
+        "chapters_text": {1: ch1_text, 2: ch2_text},
+        "retry_counts": {1: 0},
+    }
+    pipeline._save_checkpoint(novel_id, state)
+
+    ckpt_path = Path(pipeline.workspace) / "novels" / novel_id / "checkpoint.json"
+    raw = ckpt_path.read_text(encoding="utf-8")
+    # No chapter full text anywhere in the persisted file
+    assert ch1_text not in raw
+    assert ch2_text not in raw
+
+    data = json.loads(raw)
+    assert "chapters_text" not in data
+    # chapters metadata survives; full_text still stripped (pre-existing)
+    assert data["chapters"][0]["chapter_number"] == 1
+    assert "full_text" not in data["chapters"][0]
+    assert data["chapters"][0]["word_count"] == len(ch1_text)
+    # In-memory state must not be mutated by the save
+    assert state["chapters_text"][1] == ch1_text
+
+
+def test_checkpoint_roundtrip_without_chapters_text(pipeline):
+    """After the strip fix, a save→load roundtrip simply lacks
+    chapters_text; consumers use ``state.get("chapters_text", {})`` and
+    the generate flows repopulate it from disk, so absence is tolerated."""
+    novel_id = "novel_ckpt_roundtrip"
+    state = {
+        "novel_id": novel_id,
+        "chapters": [{"chapter_number": 1, "word_count": 100}],
+        "chapters_text": {1: "正文" * 100},
+        "retry_counts": {},
+    }
+    pipeline._save_checkpoint(novel_id, state)
+
+    loaded = pipeline._load_checkpoint(novel_id)
+    assert loaded is not None
+    assert "chapters_text" not in loaded
+    assert loaded.get("chapters_text") or {} == {}
+    assert loaded["chapters"][0]["chapter_number"] == 1
