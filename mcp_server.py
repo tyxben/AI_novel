@@ -1095,6 +1095,7 @@ def video_generate(
             pipe = AgentPipeline(
                 input_file=input_path,
                 resume=resume,
+                config=config_overrides if config_overrides else None,
             )
         else:
             from src.pipeline import Pipeline

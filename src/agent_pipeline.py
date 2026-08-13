@@ -167,8 +167,12 @@ class AgentPipeline:
             )
         except Exception as e:
             log.error("Agent 流水线失败: %s", e)
-            # 注意: 此处保存的是输入 state（非部分进度），仅供调试参考
-            self._save_state(dict(state))
+            # 断点续传: graph 节点 wrapper 已在每个节点完成后增量保存进度，
+            # 这里不能用输入 state 覆盖 checkpoint（会丢掉 completed_nodes，
+            # 导致 resume 从零开始）。仅在还没有任何 checkpoint 时保存输入 state
+            # 供调试参考。
+            if not self.state_file.exists():
+                self._save_state(dict(state))
             raise
 
         # 保存最终状态和决策日志

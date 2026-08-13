@@ -591,3 +591,63 @@ class TestPlanChaptersEdgeCases:
 
         assert len(result["planned_chapters"]) == 1
         assert result["planned_chapters"][0]["chapter_number"] == 5
+
+
+# ---------------------------------------------------------------------------
+# NovelMemory cleanup (SQLite connection leak fix)
+# ---------------------------------------------------------------------------
+
+
+class TestPlanChaptersMemoryCleanup:
+    """plan_chapters must close NovelMemory on every exit path."""
+
+    @patch("src.novel.agents.chapter_planner.chapter_planner_node", _noop_dynamic_outline)
+    def test_memory_closed_on_success(self, tmp_workspace):
+        ws, novel_id = tmp_workspace
+        project_path = str(Path(ws) / "novels" / novel_id)
+
+        from src.novel.pipeline import NovelPipeline
+
+        mock_memory = MagicMock()
+        with patch(
+            "src.novel.storage.novel_memory.NovelMemory",
+            return_value=mock_memory,
+        ):
+            pipe = NovelPipeline(workspace=ws)
+            result = pipe.plan_chapters(
+                project_path=project_path,
+                start_chapter=1,
+                end_chapter=2,
+            )
+
+        assert result["context"]["total_planned"] == 2
+        mock_memory.close.assert_called_once()
+        assert pipe.memory is None
+
+    @patch("src.novel.agents.chapter_planner.chapter_planner_node", _noop_dynamic_outline)
+    def test_memory_closed_on_exception(self, tmp_workspace):
+        """close() runs even when planning blows up mid-way (try/finally)."""
+        ws, novel_id = tmp_workspace
+        project_path = str(Path(ws) / "novels" / novel_id)
+
+        from src.novel.pipeline import NovelPipeline
+
+        mock_memory = MagicMock()
+        with patch(
+            "src.novel.storage.novel_memory.NovelMemory",
+            return_value=mock_memory,
+        ):
+            pipe = NovelPipeline(workspace=ws)
+            with patch.object(
+                pipe, "_save_checkpoint",
+                side_effect=RuntimeError("disk full"),
+            ):
+                with pytest.raises(RuntimeError, match="disk full"):
+                    pipe.plan_chapters(
+                        project_path=project_path,
+                        start_chapter=1,
+                        end_chapter=2,
+                    )
+
+        mock_memory.close.assert_called_once()
+        assert pipe.memory is None
