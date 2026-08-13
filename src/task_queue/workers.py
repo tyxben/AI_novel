@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import sqlite3
-import threading
 import traceback
 from pathlib import Path
 
@@ -13,6 +12,8 @@ from .db import TaskDB
 
 log = logging.getLogger(__name__)
 
+# 允许通过 X-Api-Keys 头注入的 key 白名单（注入方式见 run_task：
+# 线程本地覆盖层 src.utils.api_keys，不写 os.environ）
 _ALLOWED_ENV_KEYS = frozenset({
     "GEMINI_API_KEY",
     "DEEPSEEK_API_KEY",
@@ -28,8 +29,6 @@ _ALLOWED_ENV_KEYS = frozenset({
     "TOGETHER_API_KEY",
 })
 
-_env_lock = threading.Lock()
-
 
 class TaskCancelled(Exception):
     """Raised when a task is cancelled via progress callback."""
@@ -37,16 +36,19 @@ class TaskCancelled(Exception):
 
 def run_task(task_id: str, task_type: TaskType, params: dict, db: TaskDB):
     """Execute a task. Called in a thread by the server."""
+    from src.utils.api_keys import set_thread_keys, clear_thread_keys
+
     keys = params.pop("_keys", {})
-    injected: dict[str, str | None] = {}  # key -> original value (None if not pre-existing)
-    with _env_lock:
-        for k, v in keys.items():
-            if k not in _ALLOWED_ENV_KEYS:
-                log.warning("忽略非白名单环境变量: %s", k)
-                continue
-            if v:
-                injected[k] = os.environ.get(k)  # Save original value
-                os.environ[k] = v
+    # 不再写进程级 os.environ（并发任务的不同 key 会互相覆盖/串号）；
+    # 改为线程本地覆盖层，各后端经 src.utils.api_keys.get_api_key 读取。
+    task_keys: dict[str, str] = {}
+    for k, v in keys.items():
+        if k not in _ALLOWED_ENV_KEYS:
+            log.warning("忽略非白名单环境变量: %s", k)
+            continue
+        if v:
+            task_keys[k] = v
+    set_thread_keys(task_keys)
 
     db.update_status(task_id, TaskStatus.running)
 
@@ -67,12 +69,7 @@ def run_task(task_id: str, task_type: TaskType, params: dict, db: TaskDB):
         error_msg = f"{e}\n\n{traceback.format_exc()}"
         db.update_status(task_id, TaskStatus.failed, error=error_msg)
     finally:
-        with _env_lock:
-            for k, original in injected.items():
-                if original is not None:
-                    os.environ[k] = original  # Restore pre-existing value
-                else:
-                    os.environ.pop(k, None)
+        clear_thread_keys()
 
 
 def _dispatch(task_type: TaskType, params: dict, progress_cb) -> dict:

@@ -265,6 +265,7 @@ class TestWorkers:
 
     def test_keys_injected_and_cleaned_up(self, db):
         from src.task_queue.workers import run_task
+        from src.utils.api_keys import get_api_key, get_thread_keys
         import os
 
         env_key = "SILICONFLOW_API_KEY"  # Must be in _ALLOWED_ENV_KEYS whitelist
@@ -278,15 +279,19 @@ class TestWorkers:
             captured = {}
 
             def mock_create(params, progress_cb):
-                captured["key"] = os.environ.get(env_key)
+                captured["key"] = get_api_key(env_key)
+                captured["env"] = os.environ.get(env_key)
                 return {}
 
             with patch("src.task_queue.workers._run_novel_create", side_effect=mock_create):
                 run_task(task.task_id, task.task_type, task.params.copy(), db)
 
-            # Key was available during execution
+            # Key was available during execution via the thread-local overlay
             assert captured["key"] == "secret_val"
-            # Key is cleaned up after execution
+            # ...and never touched the process-wide environment
+            assert captured["env"] is None
+            # Overlay is cleared after execution
+            assert get_thread_keys() == {}
             assert os.environ.get(env_key) is None
         finally:
             if old_val is not None:

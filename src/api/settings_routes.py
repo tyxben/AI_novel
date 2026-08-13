@@ -59,9 +59,17 @@ _KEY_ENV_NAMES = {
 }
 
 
+_SENSITIVE_KEYWORDS = ("KEY", "SECRET", "TOKEN", "PASSWORD")
+
+
+def _is_sensitive_key(key: str) -> bool:
+    """Return True if a config field name looks sensitive (api_key 等)。"""
+    return any(kw in key.upper() for kw in _SENSITIVE_KEYWORDS)
+
+
 def _mask_value(key: str, value: Any) -> Any:
     """Mask sensitive values (API keys)."""
-    if isinstance(value, str) and any(kw in key.upper() for kw in ("KEY", "SECRET", "TOKEN", "PASSWORD")):
+    if isinstance(value, str) and _is_sensitive_key(key):
         if len(value) > 8:
             return value[:4] + "****" + value[-4:]
         elif value:
@@ -80,18 +88,69 @@ def _sanitize_config(config: dict) -> dict:
     return sanitized
 
 
-def _load_config() -> dict:
-    """Load config.yaml."""
-    if not _CONFIG_PATH.exists():
+def _local_config_path() -> Path:
+    """gitignored 的本地覆盖配置路径（与 config.yaml 同目录）。
+
+    敏感字段（api_key 等）写到这个文件而不是被 git 跟踪的 config.yaml。
+    """
+    return _CONFIG_PATH.with_name(f"{_CONFIG_PATH.stem}.local.yaml")
+
+
+def _read_yaml(path: Path) -> dict:
+    if not path.exists():
         return {}
-    with open(_CONFIG_PATH, encoding="utf-8") as f:
+    with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
 
 
+def _write_yaml_atomic(path: Path, data: dict) -> None:
+    """原子写入 YAML（先写临时文件再 os.replace，避免半截文件）。"""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        yaml.dump(data, f, allow_unicode=True, default_flow_style=False)
+    os.replace(tmp, path)
+
+
+def _deep_merge(dst: dict, src: dict) -> dict:
+    """递归合并 src 到 dst（dst 被就地修改并返回）。"""
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _deep_merge(dst[k], v)
+        else:
+            dst[k] = v
+    return dst
+
+
+def _split_updates(values: dict) -> tuple[dict, dict]:
+    """把更新拆成 (非敏感, 敏感) 两个同构嵌套 dict。"""
+    base: dict = {}
+    local: dict = {}
+    for k, v in values.items():
+        if isinstance(v, dict):
+            sub_base, sub_local = _split_updates(v)
+            if sub_base:
+                base[k] = sub_base
+            if sub_local:
+                local[k] = sub_local
+        elif _is_sensitive_key(k):
+            local[k] = v
+        else:
+            base[k] = v
+    return base, local
+
+
+def _load_config() -> dict:
+    """Load config.yaml merged with the local (gitignored) override."""
+    config = _read_yaml(_CONFIG_PATH)
+    local = _read_yaml(_local_config_path())
+    if local:
+        _deep_merge(config, local)
+    return config
+
+
 def _save_config(config: dict) -> None:
-    """Save config.yaml."""
-    with open(_CONFIG_PATH, "w", encoding="utf-8") as f:
-        yaml.dump(config, f, allow_unicode=True, default_flow_style=False)
+    """Save config.yaml (atomic write)."""
+    _write_yaml_atomic(_CONFIG_PATH, config)
 
 
 # ---------------------------------------------------------------------------
@@ -121,20 +180,31 @@ def get_settings():
 
 @router.put("")
 def update_settings(req: SettingsUpdateRequest):
-    """Update settings. Merges into existing config."""
-    config = _load_config()
+    """Update settings. Merges into existing config.
 
+    敏感字段（api_key 等）写入 gitignored 的 config.local.yaml，
+    其余字段仍写入 config.yaml，避免密钥随 git 入库。
+    """
     updates = req.model_dump(exclude_none=True)
-    for section, values in updates.items():
-        if isinstance(values, dict):
-            if section not in config:
-                config[section] = {}
-            config[section].update(values)
-        else:
-            config[section] = values
+    base_updates, local_updates = _split_updates(updates)
 
-    _save_config(config)
-    return {"status": "ok", "config": _sanitize_config(config)}
+    if base_updates:
+        config = _read_yaml(_CONFIG_PATH)
+        for section, values in base_updates.items():
+            if isinstance(values, dict):
+                if section not in config:
+                    config[section] = {}
+                config[section].update(values)
+            else:
+                config[section] = values
+        _save_config(config)
+
+    if local_updates:
+        local_config = _read_yaml(_local_config_path())
+        _deep_merge(local_config, local_updates)
+        _write_yaml_atomic(_local_config_path(), local_config)
+
+    return {"status": "ok", "config": _sanitize_config(_load_config())}
 
 
 @router.post("/test-key")

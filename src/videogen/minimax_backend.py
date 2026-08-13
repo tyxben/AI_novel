@@ -8,9 +8,9 @@
 
 import base64
 import logging
-import os
 from pathlib import Path
 
+from src.utils.api_keys import get_api_key
 from src.videogen.base_backend import BaseVideoBackend
 
 log = logging.getLogger("novel")
@@ -25,7 +25,7 @@ class MinimaxBackend(BaseVideoBackend):
         super().__init__(config)
         self._model = config.get("model", "MiniMax-Hailuo-02")
         self._resolution = config.get("resolution", "768P")
-        self._api_key = config.get("api_key") or os.environ.get("MINIMAX_API_KEY")
+        self._api_key = config.get("api_key") or get_api_key("MINIMAX_API_KEY")
         if not self._api_key:
             raise RuntimeError(
                 "MiniMax 需要 API Key。请设置环境变量 MINIMAX_API_KEY。"

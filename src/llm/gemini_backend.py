@@ -1,9 +1,9 @@
 """Google Gemini 后端 (免费 1000次/天)。"""
 
 import logging
-import os
 
 from src.llm.llm_client import LLMClient, LLMResponse
+from src.utils.api_keys import get_api_key
 
 log = logging.getLogger("novel")
 
@@ -13,7 +13,7 @@ class GeminiBackend(LLMClient):
 
     def __init__(self, config: dict) -> None:
         self._model = config.get("model", "gemini-2.0-flash-lite")
-        self._api_key = config.get("api_key") or os.environ.get("GEMINI_API_KEY")
+        self._api_key = config.get("api_key") or get_api_key("GEMINI_API_KEY")
         if not self._api_key:
             raise RuntimeError(
                 "未找到 Gemini API Key。请设置环境变量 GEMINI_API_KEY "

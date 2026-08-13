@@ -2,12 +2,12 @@
 
 import io
 import logging
-import os
 import time
 
 from PIL import Image
 
 from src.imagegen.image_generator import ImageGenerator
+from src.utils.api_keys import get_api_key
 
 log = logging.getLogger("novel")
 
@@ -30,7 +30,7 @@ class SiliconFlowBackend(ImageGenerator):
         width = config.get("width", 1024)
         height = config.get("height", 1792)
         self._image_size = config.get("image_size", f"{width}x{height}")
-        self._api_key = config.get("api_key") or os.environ.get("SILICONFLOW_API_KEY")
+        self._api_key = config.get("api_key") or get_api_key("SILICONFLOW_API_KEY")
         if not self._api_key:
             raise RuntimeError(
                 "SiliconFlow 需要 API Key。请设置环境变量 SILICONFLOW_API_KEY。"

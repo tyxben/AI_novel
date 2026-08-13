@@ -1103,6 +1103,70 @@ class TestSettingsEndpoints:
             assert r.status_code == 200
             data = r.json()
             assert data["config"]["llm"]["provider"] == "gemini"
+            # 非敏感更新不应产生本地覆盖文件
+            assert not (tmp_path / "config.local.yaml").exists()
+
+    def test_update_settings_api_key_goes_to_local_override(self, client, tmp_path):
+        """api_key 等敏感字段必须写入 gitignored 的 config.local.yaml，
+        不能落进被 git 跟踪的 config.yaml。"""
+        import yaml
+
+        with patch("src.api.settings_routes._CONFIG_PATH", tmp_path / "config.yaml"):
+            (tmp_path / "config.yaml").write_text("llm:\n  provider: auto\n")
+            r = client.put("/api/settings", json={
+                "llm": {"provider": "gemini", "api_key": "sk-secret-1234567890"},
+            })
+            assert r.status_code == 200
+            # 响应中是掩码后的 key
+            assert r.json()["config"]["llm"]["api_key"] == "sk-s****7890"
+            assert r.json()["config"]["llm"]["provider"] == "gemini"
+
+            # config.yaml 不含明文 key（provider 仍写在这里）
+            base = yaml.safe_load((tmp_path / "config.yaml").read_text())
+            assert base["llm"]["provider"] == "gemini"
+            assert "sk-secret-1234567890" not in (tmp_path / "config.yaml").read_text()
+
+            # 明文 key 落在 config.local.yaml
+            local = yaml.safe_load((tmp_path / "config.local.yaml").read_text())
+            assert local["llm"]["api_key"] == "sk-secret-1234567890"
+
+            # 再次 GET 能读到掩码后的 key（前端"已保存"状态不回归）
+            r2 = client.get("/api/settings")
+            assert r2.status_code == 200
+            assert r2.json()["config"]["llm"]["api_key"] == "sk-s****7890"
+
+    def test_local_override_not_committed(self):
+        """config.local.yaml 必须被 .gitignore 忽略。"""
+        gitignore = Path(".gitignore").read_text(encoding="utf-8")
+        assert "config.local.yaml" in gitignore
+
+    def test_load_config_merges_local_override(self, tmp_path):
+        """config_manager.load_config 默认路径加载时应合并 config.local.yaml。"""
+        import src.config_manager as cm
+
+        (tmp_path / "config.yaml").write_text(
+            "segmenter: {}\n"
+            "promptgen: {}\n"
+            "imagegen: {}\n"
+            "tts: {}\n"
+            "video:\n  resolution: [1080, 1920]\n"
+            "llm:\n  provider: auto\n"
+        )
+        (tmp_path / "config.local.yaml").write_text(
+            "llm:\n  api_key: sk-local-override-key\n"
+        )
+        with patch.object(cm, "_DEFAULT_CONFIG", tmp_path / "config.yaml"):
+            cfg = cm.load_config()
+        assert cfg["llm"]["api_key"] == "sk-local-override-key"
+        assert cfg["llm"]["provider"] == "auto"
+        # 显式路径不合并本地覆盖
+        (tmp_path / "other.yaml").write_text(
+            "segmenter: {}\npromptgen: {}\nimagegen: {}\ntts: {}\n"
+            "video:\n  resolution: [1080, 1920]\n"
+        )
+        with patch.object(cm, "_DEFAULT_CONFIG", tmp_path / "config.yaml"):
+            cfg2 = cm.load_config(tmp_path / "other.yaml")
+        assert "llm" not in cfg2
 
     def test_test_key_empty(self, client):
         r = client.post("/api/settings/test-key", json={

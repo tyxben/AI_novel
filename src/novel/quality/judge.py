@@ -96,7 +96,7 @@ _PROVIDER_DEFAULT_MODEL: dict[str, str] = {
 
 def _provider_key_available(provider: str) -> bool:
     """检查 provider 对应的 API key / 环境变量是否已设置。"""
-    import os
+    from src.utils.api_keys import get_api_key
 
     env_name = _PROVIDER_ENV_KEY.get(provider)
     if not env_name:
@@ -110,7 +110,7 @@ def _provider_key_available(provider: str) -> bool:
         except ImportError:
             return False
         return True
-    return bool(os.environ.get(env_name, "").strip())
+    return bool((get_api_key(env_name) or "").strip())
 
 
 def auto_select_judge(writer_provider: str) -> JudgeConfig:
