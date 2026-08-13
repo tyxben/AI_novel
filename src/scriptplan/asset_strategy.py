@@ -13,12 +13,12 @@ BUDGET_PROFILES = {
         "max_i2v_segments": 0,
     },
     "low": {
-        # 最多1段AI视频，2段图生视频
+        # 不用AI视频，最多2段图生视频
         "max_video_segments": 0,
         "max_i2v_segments": 2,
     },
     "medium": {
-        # 最多2段AI视频，其余图生视频
+        # 最多1段AI视频，3段图生视频
         "max_video_segments": 1,
         "max_i2v_segments": 3,
     },

@@ -1346,6 +1346,41 @@ class TestStateWritebackNode:
         # Should still have a decision about the failure
         assert len(result.get("decisions", [])) >= 1
 
+    @patch("src.llm.llm_client.create_llm_client")
+    def test_node_closes_memory_on_success(self, mock_create_llm):
+        """memory.close() runs on the success path (SQLite connection leak fix)."""
+        mock_create_llm.side_effect = RuntimeError("no LLM")
+
+        mock_memory = MagicMock()
+        state = _make_base_state(novel_id="novel_test", workspace="/tmp/ws")
+        with patch(
+            "src.novel.storage.novel_memory.NovelMemory",
+            return_value=mock_memory,
+        ):
+            result = state_writeback_node(state)
+
+        assert "state_writeback" in result["completed_nodes"]
+        mock_memory.close.assert_called_once()
+
+    @patch("src.llm.llm_client.create_llm_client")
+    def test_node_closes_memory_on_writeback_failure(self, mock_create_llm):
+        """memory.close() runs even when write_back raises (SQLite connection leak fix)."""
+        mock_create_llm.side_effect = RuntimeError("no LLM")
+
+        mock_memory = MagicMock()
+        state = _make_base_state(novel_id="novel_test", workspace="/tmp/ws")
+        with patch(
+            "src.novel.storage.novel_memory.NovelMemory",
+            return_value=mock_memory,
+        ), patch.object(
+            StateWriteback, "write_back",
+            side_effect=RuntimeError("persistence error"),
+        ):
+            result = state_writeback_node(state)
+
+        assert any("Writeback failed" in e["message"] for e in result["errors"])
+        mock_memory.close.assert_called_once()
+
 
 # ---------------------------------------------------------------------------
 # Test: Memory persistence

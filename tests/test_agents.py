@@ -1246,6 +1246,57 @@ class TestAgentPipeline:
 
         assert pipe.cfg["agent"]["quality_check"]["threshold"] == 7.5
 
+    def _make_pipe(self, mock_load_config, tmp_path):
+        input_file = tmp_path / "novel.txt"
+        input_file.write_text("内容", encoding="utf-8")
+        mock_load_config.return_value = {
+            "segmenter": {}, "promptgen": {}, "imagegen": {},
+            "tts": {}, "video": {"resolution": [1080, 1920]},
+            "project": {"default_workspace": str(tmp_path / "ws"), "default_output": str(tmp_path / "out")},
+        }
+        from src.agent_pipeline import AgentPipeline
+        return AgentPipeline(input_file=input_file)
+
+    @patch("src.agent_pipeline.load_config")
+    def test_run_failure_preserves_checkpoint(self, mock_load_config, tmp_path):
+        """graph.invoke 抛异常时不得用输入 state 覆盖已有 checkpoint
+        （否则 completed_nodes 丢失，断点续传失效）。"""
+        pipe = self._make_pipe(mock_load_config, tmp_path)
+
+        # 模拟 graph wrapper 增量保存的进度
+        progressed = dict(pipe._init_state())
+        progressed["completed_nodes"] = ["director", "content_analyzer"]
+        pipe._save_state(progressed)
+
+        mock_graph = MagicMock()
+        mock_graph.invoke.side_effect = RuntimeError("node exploded")
+
+        with patch("src.agents.graph.create_agent_graph", return_value=mock_graph):
+            with pytest.raises(RuntimeError, match="node exploded"):
+                pipe.run()
+
+        loaded = pipe._load_state()
+        assert loaded is not None
+        assert loaded["completed_nodes"] == ["director", "content_analyzer"]
+
+    @patch("src.agent_pipeline.load_config")
+    def test_run_failure_without_checkpoint_saves_input_state(
+        self, mock_load_config, tmp_path
+    ):
+        """没有任何 checkpoint 时（首个节点就失败），保存输入 state 供调试。"""
+        pipe = self._make_pipe(mock_load_config, tmp_path)
+
+        mock_graph = MagicMock()
+        mock_graph.invoke.side_effect = RuntimeError("first node exploded")
+
+        with patch("src.agents.graph.create_agent_graph", return_value=mock_graph):
+            with pytest.raises(RuntimeError, match="first node exploded"):
+                pipe.run()
+
+        loaded = pipe._load_state()
+        assert loaded is not None
+        assert loaded["completed_nodes"] == []
+
 
 # ===================================================================
 # TestCLI

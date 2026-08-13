@@ -472,6 +472,50 @@ class TestVideoGenerate:
         assert result["status"] == "success"
         assert result["output_path"] == "/tmp/output.mp4"
 
+    def test_generate_agent_passes_config_overrides(self, tmp_path):
+        """agent 分支必须把 style/voice/rate 组装的 config_overrides 传给 AgentPipeline。"""
+        import mcp_server
+        input_file = tmp_path / "novel.txt"
+        input_file.write_text("一段小说文本", encoding="utf-8")
+
+        pipe_mock = MagicMock()
+        pipe_mock.run.return_value = Path("/tmp/output.mp4")
+
+        with patch("src.agent_pipeline.AgentPipeline", return_value=pipe_mock) as cls:
+            result = mcp_server.video_generate(
+                str(input_file),
+                mode="agent",
+                style="cyberpunk",
+                voice="zh-CN-XiaoxiaoNeural",
+                rate="+20%",
+            )
+
+        assert result["status"] == "success"
+        _, kwargs = cls.call_args
+        assert kwargs["config"] == {
+            "promptgen": {"style": "cyberpunk"},
+            "tts": {"voice": "zh-CN-XiaoxiaoNeural", "rate": "+20%"},
+        }
+
+    def test_generate_agent_default_overrides(self, tmp_path):
+        """默认 style/voice/rate 也会组装成 config 传入 agent 分支。"""
+        import mcp_server
+        input_file = tmp_path / "novel.txt"
+        input_file.write_text("一段小说文本", encoding="utf-8")
+
+        pipe_mock = MagicMock()
+        pipe_mock.run.return_value = Path("/tmp/output.mp4")
+
+        with patch("src.agent_pipeline.AgentPipeline", return_value=pipe_mock) as cls:
+            result = mcp_server.video_generate(str(input_file), mode="agent")
+
+        assert result["status"] == "success"
+        _, kwargs = cls.call_args
+        assert kwargs["config"] == {
+            "promptgen": {"style": "anime"},
+            "tts": {"voice": "zh-CN-YunxiNeural", "rate": "+0%"},
+        }
+
 
 # ---------------------------------------------------------------------------
 # MCP server meta

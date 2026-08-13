@@ -1331,7 +1331,7 @@ def writer_node(state: dict) -> dict:
             parts.append(f"上章钩子：{end_hook}")
         context = "\n".join(parts)
 
-    # 如果没有 scene_plans，生成默认 4 场景
+    # 如果没有 scene_plans，生成默认 3 场景
     if not scene_plans:
         scene_plans = [
             {"scene_number": i + 1, "target_words": chapter_outline.estimated_words // 3}

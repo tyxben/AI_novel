@@ -473,7 +473,7 @@ class NovelPipeline:
 
         Mutates ``state`` in place.
         """
-        import os
+        from src.utils.api_keys import get_api_key
 
         llm_cfg = state.get("config", {}).get("llm")
         if not isinstance(llm_cfg, dict):
@@ -485,6 +485,8 @@ class NovelPipeline:
             "openai": "OPENAI_API_KEY",
             "deepseek": "DEEPSEEK_API_KEY",
             "gemini": "GEMINI_API_KEY",
+            "kimi": "MOONSHOT_API_KEY",
+            "zhipu": "ZHIPU_API_KEY",
         }
         env_key = env_key_map.get(provider)
         # Unknown providers (e.g. ollama) and explicit api_key entries are
@@ -494,7 +496,7 @@ class NovelPipeline:
             return
         if llm_cfg.get("api_key"):
             return
-        if os.environ.get(env_key):
+        if get_api_key(env_key):
             return
         log.info(
             "Checkpoint provider %r has no %s in env; reverting to auto-detect.",
@@ -962,171 +964,181 @@ class NovelPipeline:
             log.warning("NovelMemory 初始化失败: %s", exc)
             self.memory = None
 
-        # Initialize narrative control services
-        obligation_tracker = None
         try:
-            from src.novel.services.obligation_tracker import ObligationTracker
-            if hasattr(self, 'memory') and self.memory and hasattr(self.memory, 'structured_db'):
-                obligation_tracker = ObligationTracker(self.memory.structured_db)
-            else:
-                obligation_tracker = ObligationTracker(db=None)
-        except Exception as e:
-            log.warning("ObligationTracker init failed: %s", e)
 
-        planned_chapters = []
-        overdue_debts = 0
-        active_arcs = 0
-
-        # Collect debt/arc stats
-        if obligation_tracker:
+            # Initialize narrative control services
+            obligation_tracker = None
             try:
-                stats = obligation_tracker.get_debt_statistics()
-                overdue_debts = stats.get("overdue_count", 0)
-            except Exception:
-                pass
-        try:
-            story_arcs = state.get("story_arcs", [])
-            active_arcs = sum(
-                1 for a in story_arcs
-                if a.get("status") in ("active", "in_progress", "planning")
-            )
-        except Exception:
-            pass
+                from src.novel.services.obligation_tracker import ObligationTracker
+                if hasattr(self, 'memory') and self.memory and hasattr(self.memory, 'structured_db'):
+                    obligation_tracker = ObligationTracker(self.memory.structured_db)
+                else:
+                    obligation_tracker = ObligationTracker(db=None)
+            except Exception as e:
+                log.warning("ObligationTracker init failed: %s", e)
 
-        # Track events planned in this batch to prevent repetition
-        batch_planned_events = []
+            planned_chapters = []
+            overdue_debts = 0
+            active_arcs = 0
 
-        for ch_num in range(start_chapter, end_chapter + 1):
-            if progress_callback:
-                total_in_batch = end_chapter - start_chapter + 1
-                done_in_batch = ch_num - start_chapter
-                pct = done_in_batch / total_in_batch
-                progress_callback(pct, f"正在规划第{ch_num}章大纲...")
-
-            # Get or create chapter outline entry
-            ch_outline = self._get_chapter_outline(outline, ch_num)
-            if ch_outline is None:
-                log.warning("第%d章大纲条目不存在，跳过", ch_num)
-                continue
-
-            # plan_chapters is an explicit user action — always re-plan
-            log.info("第%d章大纲重新规划中...", ch_num)
-            state["_batch_planned_context"] = batch_planned_events
-            ch_outline = self._fill_placeholder_outline(state, ch_outline, ch_num)
-            for i, existing_ch in enumerate(outline.get("chapters", [])):
-                if existing_ch.get("chapter_number") == ch_num:
-                    outline["chapters"][i] = ch_outline
-                    break
-
-            # Set up state context for dynamic_outline_node
-            state["current_chapter"] = ch_num
-            state["current_chapter_outline"] = ch_outline
-
-            # Generate debt summary
+            # Collect debt/arc stats
             if obligation_tracker:
                 try:
-                    obligation_tracker.escalate_debts(ch_num)
-                    state["debt_summary"] = obligation_tracker.get_summary_for_writer(ch_num)
+                    stats = obligation_tracker.get_debt_statistics()
+                    overdue_debts = stats.get("overdue_count", 0)
                 except Exception:
-                    state["debt_summary"] = ""
-            else:
-                state["debt_summary"] = ""
-
-            # Generate continuity brief via BriefAssembler (Ledger-first +
-            # inherited rule-based sections). Phase 3 swap — the returned
-            # assembler is stashed on state so ChapterPlanner can reuse it.
+                    pass
             try:
-                from src.novel.services.brief_assembler import BriefAssembler
-                _mem = getattr(self, "memory", None)
-                brief_assembler = BriefAssembler(
-                    db=getattr(_mem, "structured_db", None) if _mem else None,
-                    obligation_tracker=obligation_tracker,
-                    knowledge_graph=getattr(_mem, "knowledge_graph", None) if _mem else None,
-                    ledger=state.get("ledger_store"),
+                story_arcs = state.get("story_arcs", [])
+                active_arcs = sum(
+                    1 for a in story_arcs
+                    if a.get("status") in ("active", "in_progress", "planning")
                 )
-                continuity_brief = brief_assembler.generate_brief(
-                    chapter_number=ch_num,
-                    chapters=state.get("chapters") or [],
-                    chapter_brief=ch_outline.get("chapter_brief", {}),
-                    story_arcs=state.get("story_arcs", []),
-                    characters=state.get("characters", []),
-                    style_bible=state.get("style_bible"),
-                    current_volume=state.get("current_volume"),
-                )
-                state["continuity_brief"] = brief_assembler.format_for_prompt(continuity_brief)
-            except Exception as exc:
-                log.warning("连续性摘要生成失败: %s", exc)
-                state["continuity_brief"] = ""
-
-            # Provide real novel_data so ChapterPlanner/BriefAssembler can
-            # fall back to the persisted roster when the Ledger lacks active chars.
-            try:
-                state["novel_data"] = fm.load_novel(novel_id) or {}
             except Exception:
-                state["novel_data"] = {}
+                pass
 
-            # Run chapter_planner_node to revise outline (and plan scenes).
-            # We only keep the revised outline + reason; scenes generated here
-            # are discarded because plan_chapters does not write text.
-            revision_reason = ""
-            try:
-                result = chapter_planner_node(state)
-                revised = result.get("current_chapter_outline")
-                if revised:
-                    ch_outline = revised
-                    # Update outline in state
-                    for i, existing_ch in enumerate(outline.get("chapters", [])):
-                        if existing_ch.get("chapter_number") == ch_num:
-                            outline["chapters"][i] = ch_outline
-                            break
+            # Track events planned in this batch to prevent repetition
+            batch_planned_events = []
 
-                # Extract revision reason from decisions
-                for d in result.get("decisions", []):
-                    if d.get("step") == "propose_chapter_brief":
-                        revision_reason = d.get("reason", "")
+            for ch_num in range(start_chapter, end_chapter + 1):
+                if progress_callback:
+                    total_in_batch = end_chapter - start_chapter + 1
+                    done_in_batch = ch_num - start_chapter
+                    pct = done_in_batch / total_in_batch
+                    progress_callback(pct, f"正在规划第{ch_num}章大纲...")
+
+                # Get or create chapter outline entry
+                ch_outline = self._get_chapter_outline(outline, ch_num)
+                if ch_outline is None:
+                    log.warning("第%d章大纲条目不存在，跳过", ch_num)
+                    continue
+
+                # plan_chapters is an explicit user action — always re-plan
+                log.info("第%d章大纲重新规划中...", ch_num)
+                state["_batch_planned_context"] = batch_planned_events
+                ch_outline = self._fill_placeholder_outline(state, ch_outline, ch_num)
+                for i, existing_ch in enumerate(outline.get("chapters", [])):
+                    if existing_ch.get("chapter_number") == ch_num:
+                        outline["chapters"][i] = ch_outline
                         break
-            except Exception as exc:
-                log.warning("第%d章大纲修订失败: %s", ch_num, exc)
 
-            # Track this chapter's planned events for dedup in next iteration
-            batch_planned_events.append(
-                f"第{ch_num}章「{ch_outline.get('title', '')}」: {ch_outline.get('goal', '')}"
-            )
+                # Set up state context for dynamic_outline_node
+                state["current_chapter"] = ch_num
+                state["current_chapter_outline"] = ch_outline
 
-            # Build planned chapter entry
-            planned_entry = {
-                "chapter_number": ch_num,
-                "title": ch_outline.get("title", f"第{ch_num}章"),
-                "goal": ch_outline.get("goal", ""),
-                "key_events": ch_outline.get("key_events", []),
-                "mood": ch_outline.get("mood", ""),
-                "involved_characters": ch_outline.get("involved_characters", []),
-                "chapter_brief": ch_outline.get("chapter_brief", {}),
-                "revision_reason": revision_reason,
+                # Generate debt summary
+                if obligation_tracker:
+                    try:
+                        obligation_tracker.escalate_debts(ch_num)
+                        state["debt_summary"] = obligation_tracker.get_summary_for_writer(ch_num)
+                    except Exception:
+                        state["debt_summary"] = ""
+                else:
+                    state["debt_summary"] = ""
+
+                # Generate continuity brief via BriefAssembler (Ledger-first +
+                # inherited rule-based sections). Phase 3 swap — the returned
+                # assembler is stashed on state so ChapterPlanner can reuse it.
+                try:
+                    from src.novel.services.brief_assembler import BriefAssembler
+                    _mem = getattr(self, "memory", None)
+                    brief_assembler = BriefAssembler(
+                        db=getattr(_mem, "structured_db", None) if _mem else None,
+                        obligation_tracker=obligation_tracker,
+                        knowledge_graph=getattr(_mem, "knowledge_graph", None) if _mem else None,
+                        ledger=state.get("ledger_store"),
+                    )
+                    continuity_brief = brief_assembler.generate_brief(
+                        chapter_number=ch_num,
+                        chapters=state.get("chapters") or [],
+                        chapter_brief=ch_outline.get("chapter_brief", {}),
+                        story_arcs=state.get("story_arcs", []),
+                        characters=state.get("characters", []),
+                        style_bible=state.get("style_bible"),
+                        current_volume=state.get("current_volume"),
+                    )
+                    state["continuity_brief"] = brief_assembler.format_for_prompt(continuity_brief)
+                except Exception as exc:
+                    log.warning("连续性摘要生成失败: %s", exc)
+                    state["continuity_brief"] = ""
+
+                # Provide real novel_data so ChapterPlanner/BriefAssembler can
+                # fall back to the persisted roster when the Ledger lacks active chars.
+                try:
+                    state["novel_data"] = fm.load_novel(novel_id) or {}
+                except Exception:
+                    state["novel_data"] = {}
+
+                # Run chapter_planner_node to revise outline (and plan scenes).
+                # We only keep the revised outline + reason; scenes generated here
+                # are discarded because plan_chapters does not write text.
+                revision_reason = ""
+                try:
+                    result = chapter_planner_node(state)
+                    revised = result.get("current_chapter_outline")
+                    if revised:
+                        ch_outline = revised
+                        # Update outline in state
+                        for i, existing_ch in enumerate(outline.get("chapters", [])):
+                            if existing_ch.get("chapter_number") == ch_num:
+                                outline["chapters"][i] = ch_outline
+                                break
+
+                    # Extract revision reason from decisions
+                    for d in result.get("decisions", []):
+                        if d.get("step") == "propose_chapter_brief":
+                            revision_reason = d.get("reason", "")
+                            break
+                except Exception as exc:
+                    log.warning("第%d章大纲修订失败: %s", ch_num, exc)
+
+                # Track this chapter's planned events for dedup in next iteration
+                batch_planned_events.append(
+                    f"第{ch_num}章「{ch_outline.get('title', '')}」: {ch_outline.get('goal', '')}"
+                )
+
+                # Build planned chapter entry
+                planned_entry = {
+                    "chapter_number": ch_num,
+                    "title": ch_outline.get("title", f"第{ch_num}章"),
+                    "goal": ch_outline.get("goal", ""),
+                    "key_events": ch_outline.get("key_events", []),
+                    "mood": ch_outline.get("mood", ""),
+                    "involved_characters": ch_outline.get("involved_characters", []),
+                    "chapter_brief": ch_outline.get("chapter_brief", {}),
+                    "revision_reason": revision_reason,
+                }
+                planned_chapters.append(planned_entry)
+
+            # Save updated outlines to checkpoint and novel.json
+            state["outline"] = outline
+            self._save_checkpoint(novel_id, state)
+
+            # Also update novel.json
+            novel_data = fm.load_novel(novel_id) or {}
+            novel_data["outline"] = outline
+            fm.save_novel(novel_id, novel_data)
+
+            if progress_callback:
+                progress_callback(1.0, f"大纲规划完成，共规划 {len(planned_chapters)} 章")
+
+            return {
+                "novel_id": novel_id,
+                "planned_chapters": planned_chapters,
+                "context": {
+                    "overdue_debts": overdue_debts,
+                    "active_arcs": active_arcs,
+                    "total_planned": len(planned_chapters),
+                },
             }
-            planned_chapters.append(planned_entry)
-
-        # Save updated outlines to checkpoint and novel.json
-        state["outline"] = outline
-        self._save_checkpoint(novel_id, state)
-
-        # Also update novel.json
-        novel_data = fm.load_novel(novel_id) or {}
-        novel_data["outline"] = outline
-        fm.save_novel(novel_id, novel_data)
-
-        if progress_callback:
-            progress_callback(1.0, f"大纲规划完成，共规划 {len(planned_chapters)} 章")
-
-        return {
-            "novel_id": novel_id,
-            "planned_chapters": planned_chapters,
-            "context": {
-                "overdue_debts": overdue_debts,
-                "active_arcs": active_arcs,
-                "total_planned": len(planned_chapters),
-            },
-        }
+        finally:
+            # --- Cleanup: close NovelMemory (mirrors generate_chapters) ---
+            if getattr(self, "memory", None):
+                try:
+                    self.memory.close()
+                except Exception:
+                    pass
+                self.memory = None
 
     # ------------------------------------------------------------------
     # generate_chapters

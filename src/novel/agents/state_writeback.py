@@ -981,6 +981,13 @@ def state_writeback_node(state: NovelState) -> dict[str, Any]:
                 data={"changes_keys": list(changes.keys())},
             )],
         }
+    finally:
+        # Close memory on every exit path (success AND write_back failure)
+        if memory:
+            try:
+                memory.close()
+            except Exception:
+                pass
 
     decisions.append(
         _make_decision(
@@ -994,13 +1001,6 @@ def state_writeback_node(state: NovelState) -> dict[str, Any]:
             data=summary,
         )
     )
-
-    # Close memory if we created it
-    if memory:
-        try:
-            memory.close()
-        except Exception:
-            pass
 
     return {
         "decisions": decisions,
