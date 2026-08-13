@@ -1,6 +1,6 @@
 # API Mapping
 
-This frontend was added without modifying the Python backend. It assumes an HTTP adapter layer can be exposed later.
+This frontend consumes the HTTP API exposed by the Python backend (`src/api/`); the mapping below reflects the endpoints it calls.
 
 ## Shared surfaces
 
@@ -42,4 +42,4 @@ This frontend was added without modifying the Python backend. It assumes an HTTP
 
 ## Integration note
 
-The current frontend uses mocked data in `frontend/lib/mock-data.ts`. Replacing the mocks should be done in feature-level hooks rather than page components.
+The current frontend talks to the backend through `frontend/lib/api-client.ts` (base URL defaults to `http://localhost:8000`, overridable via `NEXT_PUBLIC_API_BASE_URL`) with `@tanstack/react-query` hooks in `frontend/lib/hooks.ts`. The old `frontend/lib/mock-data.ts` mocks have been removed.

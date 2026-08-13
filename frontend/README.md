@@ -19,17 +19,11 @@ This directory contains an isolated Next.js frontend shell for the AI Novel work
 - `/tasks`
 - `/settings`
 
-## API integration plan
+## API integration
 
-The frontend expects a future HTTP layer exposed by the Python backend. Suggested endpoints:
+The frontend is wired to the Python backend's HTTP API (`src/api/`) via `lib/api-client.ts` and `@tanstack/react-query` hooks in `lib/hooks.ts`. It covers projects, tasks, novels, videos, PPT and settings endpoints.
 
-- `GET /api/projects`
-- `GET /api/tasks`
-- `GET /api/novels/:id`
-- `GET /api/videos/:id`
-- `GET /api/ppt/:id`
-
-Set `NEXT_PUBLIC_API_BASE_URL` when the API layer is ready.
+The base URL defaults to `http://localhost:8000`; set `NEXT_PUBLIC_API_BASE_URL` to override it. Per-user API keys are forwarded to the backend through the `X-Api-Keys` request header.
 
 ## Local development
 

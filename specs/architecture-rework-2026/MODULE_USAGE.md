@@ -2,6 +2,31 @@
 
 非测试代码中模块被引用次数。`used by N` 是排除自身和 tests/ 后的导入计数。
 
+## 现状校准（2026-08）
+
+本节为后补：下表"处理"列是 2026-04 重构的**计划结论**，以下为 2026-08 对照代码现状核实出的差异。原文档其余部分保留为历史记录，不再修改。
+
+**结论与现状不符的条目：**
+
+- `state_writeback.py`（"合并入 ChapterFlow"）→ 实际仍是章节图 5 节点之一（`chapter_planner → writer → post_writer → reviewer → state_writeback`），未合并。
+- `feedback_analyzer.py`（"合并入 Writer.refine()"）→ 实际文件仍在 `src/novel/agents/`，`FeedbackAnalyzer` 类保留；仅 `feedback_analyzer_node` 图节点已删。反馈分析逻辑由 `pipeline.apply_feedback` 直接 LLM 调用承担。
+- `health_service.py`（"拆……删合成评分"）→ 实际仍是独立 service，合成评分未删：`_compute_overall_score` / `overall_health_score` 仍在（health_service.py:79、373）。
+- `character_service.py` / `world_service.py` / `entity_service.py` / `foreshadowing_service.py` / `obligation_tracker.py` / `debt_extractor.py` / `character_arc_tracker.py` / `milestone_tracker.py` / `entity_extractor.py` / `global_director.py`（均标"合并入 LedgerStore"）→ 实际全部仍是 `src/novel/services/` 下的独立文件，未物理合并；`LedgerStore` 是 facade 包装层，内部委托这些 service。
+- `continuity_service.py`（"重构为 BriefAssembler"）→ 实际两者并存：`BriefAssembler` 继承 `ContinuityService`（shim），旧类未删。
+- `reflexion_memory.py`（"保留"）→ 文件存在，但仅被 `agent_chat.py` 的只读工具 `get_reflexion_log` 引用；Writer/Reviewer 未写入，Reflexion 闭环未接线。
+- `dedup_dialogue.py`（"合并入 Verifier"）→ 实际仍独立存在。
+- `setting_impact_analyzer.py`（"合并入 ImpactAnalyzer"）→ 实际与 `impact_analyzer.py` 并存，未合并。
+- `proofreader.py`（"改为 Reviewer 的一个维度"）→ 实际仍独立存在。
+- `refine_loop.py`（"升级为 ChapterFlow 一部分"）→ 实际仍独立存在。
+- `volume_settlement.py`（"升级为 VolumeAnalyzer 一部分"）→ 实际仍独立存在，代码中无 VolumeAnalyzer 模块。
+- `novel_director.py`（"拆 → ProjectArchitect + VolumeDirector"）→ 实际文件仍在，仅保留 `plan_next_chapter` / `generate_volume_outline` / `generate_volume_milestones` 三个卷级工具方法。
+- `style_analysis_tool.py`（"升级为 StyleProfileService"）→ 实际两者并存；`pipeline.py` polish_chapters（约 2278 行）仍直接使用 `StyleAnalysisTool`。
+- `brief_validator.py`（"合并入 ChapterPlanner"）→ 实际仍在 `src/novel/tools/`，`pipeline.py:1368` 在用。
+
+**已按计划落实的条目（抽查确认）：** `narrative_rebuild.py` / `import_service.py` / `consistency_service.py` / `writer_react.py` / `react_writer_tools.py` / `bm25_retriever.py` / `quality_check_tool.py` / `consistency_tool.py` / `foreshadowing_tool.py` / `character_tool.py` / `world_setting_tool.py` 已删除；agents 侧 `dynamic_outline` / `plot_planner` / `consistency_checker` / `quality_reviewer` / `chapter_critic` / `character_designer` / `world_builder` / `style_keeper` 已删除。`feedback_analyzer_node` 图节点亦已删（类保留，见上）。
+
+"总账"一节的文件数 / LOC 目标值因上述未落实项而**未达成**，仅供参考。
+
 ## Agents (15 个) — 砍 9，留 5
 
 | 模块 | LOC | used by | 处理 |

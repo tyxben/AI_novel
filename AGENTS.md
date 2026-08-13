@@ -20,7 +20,6 @@
 - `src/agents/graph.py` - LangGraph StateGraph 构建 + 断点续传
 - `src/agents/state.py` - AgentState TypedDict
 - `src/agents/utils.py` - 决策记录、JSON 提取
-- `src/agents/cost_tracker.py` - 费用追踪
 - `src/tools/` - Tool 层（SegmentTool, PromptGenTool, ImageGenTool, VideoGenTool, TTSTool, VideoAssembleTool, EvaluateQualityTool）
 
 ## 小说 Agent 系统 (src/novel/agents/)
@@ -32,7 +31,7 @@
 | ProjectArchitect | `project_architect.py` | 项目骨架（synopsis / main_outline / characters / world / arcs / volume_breakdown），全部 propose/accept/regenerate 三段式 | NovelDirector / WorldBuilder / CharacterDesigner |
 | VolumeDirector | `volume_director.py` | 单卷细纲 + 卷结算（propose_volume_outline + settle_volume + plan_volume_breakdown） | — |
 | ChapterPlanner | `chapter_planner.py` | 单章 brief 组装（消费 LedgerStore snapshot），吸收 hook_generator + dynamic_outline | PlotPlanner |
-| Writer | `writer.py` | 逐场景章节生成（2000-3000 字/章，one-shot + ReAct 双模式） | — |
+| Writer | `writer.py` | 逐场景章节生成（2000-3000 字/章，单趟 one-shot 生成；writer_react 已删） | — |
 | Reviewer | `reviewer.py` | 单入口审稿（quality + consistency + style 三维度联合报告，**不打分只标问题**），吃 LedgerStore + StyleProfile | ConsistencyChecker + StyleKeeper + QualityReviewer + ChapterCritic |
 
 > FeedbackAnalyzer 逻辑下放到 `pipeline.apply_feedback` 直接 LLM 调用，不再作为独立 Agent。
@@ -40,7 +39,7 @@
 
 **编排**:
 - 初始化图（5 Agent 前）→ **简化为 ProjectArchitect 多方法 propose/accept 链**（MCP / CLI / agent_chat 各自驱动）
-- 章节生成图：`chapter_planner → writer → reviewer → state_writeback`（**5 节点精简为 4 节点**，零自动重写）
+- 章节生成图：`chapter_planner → writer → post_writer → reviewer → state_writeback`（**5 节点**，`post_writer` 为 chapter-level sanitize 兜底，零自动重写）
 - 反馈重写：`pipeline.apply_feedback` → `Writer.rewrite_chapter()`
 
 **关键文件**:
@@ -51,7 +50,7 @@
 - `src/novel/services/brief_assembler.py` - BriefAssembler（继承 ContinuityService shim，逐步替代）
 - `src/novel/services/prev_tail_summarizer.py` - **PrevTailSummarizer**（C3 真修，commit `15095b3`）：上章末 500 字 → ≤200 字结构化摘要 + 15-char verbatim 后校验。pipeline 所有 Writer 通道（generate / polish / apply_feedback / rewrite_affected）共用；ChapterPlanner 内部 wrapper 委托
 - `src/novel/quality/` - **Phase 5** 质量评估（7 维度 + LLM-as-judge + A/B pairwise）
-- `src/novel/tools/` - ChapterDigest（BM25/ConsistencyTool/QualityCheckTool/StyleAnalysisTool 已删）
+- `src/novel/tools/` - ChapterDigest / BriefValidator / StyleAnalysisTool / writer_postprocess（BM25Retriever / CharacterTool / WorldSettingTool / ConsistencyTool / QualityCheckTool / ForeshadowingTool / react_writer_tools 已删；StyleAnalysisTool 仍在，`pipeline.py` polish_chapters 在用）
 - 规划文档 `specs/architecture-rework-2026/`（AUDIT / DESIGN / PHASE4 / PHASE5 / README）
 
 ## AI 导演系统 (src/scriptplan/)
@@ -69,7 +68,8 @@
 
 ## 共同特性
 
-- LangGraph 为可选依赖，未安装时自动 fallback 为顺序执行
+- LangGraph 依赖：仅小说侧（`src/novel/agents/graph.py`）为可选，未安装时自动 fallback 为顺序执行；视频侧（`src/agents/graph.py` + `src/agent_pipeline.py`）硬依赖，langgraph 缺失直接报错
+- API key 注入：通过 `src/utils/api_keys.py` 线程本地覆盖层（任务 worker 经 `X-Api-Keys` 头注入，不写进程级 `os.environ`，多用户并发安全）；敏感配置写 `config.local.yaml`（`src/config_manager.py` + `src/api/settings_routes.py`，已 gitignore）
 - 省钱模式 (`--budget-mode`): 规则替代 LLM，降低成本约 40%
 - 断点续传: 中断后从上次进度继续
 - 决策日志: 全流程审计追踪

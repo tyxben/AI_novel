@@ -11,13 +11,10 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
-from datetime import datetime, timezone
 from typing import Any
 
-from src.novel.agents.state import Decision
 from src.novel.utils import extract_json_from_llm
 
 log = logging.getLogger("novel")
@@ -38,23 +35,6 @@ _VALID_SEVERITIES = {"low", "medium", "high"}
 # ---------------------------------------------------------------------------
 # 辅助函数
 # ---------------------------------------------------------------------------
-
-
-def _make_decision(
-    step: str,
-    decision: str,
-    reason: str,
-    data: dict[str, Any] | None = None,
-) -> Decision:
-    """创建 FeedbackAnalyzer 的决策记录。"""
-    return Decision(
-        agent="FeedbackAnalyzer",
-        step=step,
-        decision=decision,
-        reason=reason,
-        data=data,
-        timestamp=datetime.now(timezone.utc).isoformat(),
-    )
 
 
 def _keyword_search(text: str, keywords: list[str]) -> list[dict]:
@@ -599,112 +579,3 @@ class FeedbackAnalyzer:
         data["diagnosis"] = diagnosis
 
         return data
-
-
-# ---------------------------------------------------------------------------
-# LangGraph 节点函数
-# ---------------------------------------------------------------------------
-
-
-def feedback_analyzer_node(state: dict) -> dict:
-    """LangGraph 节点：FeedbackAnalyzer。
-
-    分析待处理的读者反馈，生成重写指令和影响范围。
-
-    从 state 中读取:
-    - feedback_entries: 反馈条目列表
-    - config.llm: LLM 配置
-    - outline.chapters: 大纲章节列表
-    - characters: 角色列表
-
-    更新 state:
-    - feedback_analysis: 反馈分析结果
-    - rewrite_queue: 需要重写的章节队列
-    - rewrite_instructions: 逐章重写指令
-    - decisions: 添加决策记录
-    - errors: 添加错误信息（如有）
-    - completed_nodes: 添加 "feedback_analyzer"
-    """
-    from src.llm.llm_client import create_llm_client
-
-    from src.novel.llm_utils import get_stage_llm_config
-
-    decisions: list[Decision] = []
-    errors: list[dict] = []
-
-    feedback_entries = state.get("feedback_entries", [])
-    pending = [f for f in feedback_entries if f.get("status") == "pending"]
-
-    if not pending:
-        return {
-            "errors": [
-                {"agent": "FeedbackAnalyzer", "message": "没有待处理的反馈"}
-            ],
-            "completed_nodes": ["feedback_analyzer"],
-        }
-
-    llm_config = get_stage_llm_config(state, "quality_review")
-    try:
-        llm = create_llm_client(llm_config)
-    except Exception as exc:
-        return {
-            "errors": [
-                {
-                    "agent": "FeedbackAnalyzer",
-                    "message": f"LLM 初始化失败: {exc}",
-                }
-            ],
-            "completed_nodes": ["feedback_analyzer"],
-        }
-
-    analyzer = FeedbackAnalyzer(llm)
-    outline_chapters = state.get("outline", {}).get("chapters", [])
-    characters = state.get("characters", [])
-
-    # Process the first pending feedback
-    entry = pending[0]
-    analysis = analyzer.analyze(
-        feedback_text=entry["content"],
-        chapter_number=entry.get("chapter_number"),
-        outline_chapters=outline_chapters,
-        characters=characters,
-    )
-
-    # Update feedback entry status
-    entry["status"] = "analyzed"
-    entry["feedback_type"] = analysis.get("feedback_type")
-
-    # Build rewrite queue: target chapters first, then propagation
-    rewrite_queue = sorted(
-        set(
-            analysis.get("target_chapters", [])
-            + analysis.get("propagation_chapters", [])
-        )
-    )
-
-    decisions.append(
-        _make_decision(
-            step="analyze_feedback",
-            decision=f"反馈分析完成: {analysis.get('feedback_type', 'other')}",
-            reason=analysis.get("summary", ""),
-            data={
-                "target_count": len(analysis.get("target_chapters", [])),
-                "propagation_count": len(
-                    analysis.get("propagation_chapters", [])
-                ),
-                "severity": analysis.get("severity"),
-            },
-        )
-    )
-
-    return {
-        "feedback_analysis": analysis,
-        "rewrite_queue": rewrite_queue,
-        "rewrite_instructions": {
-            int(k): v
-            for k, v in analysis.get("rewrite_instructions", {}).items()
-        },
-        "decisions": decisions,
-        "errors": errors,
-        "completed_nodes": ["feedback_analyzer"],
-    }
