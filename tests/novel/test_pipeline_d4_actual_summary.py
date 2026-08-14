@@ -537,7 +537,10 @@ class TestPolishPathPassesPreviousText:
         import inspect
         from src.novel.pipeline import NovelPipeline
 
+        # Phase A2: generate_chapters 拆分为 3 个 private helper，backfill 块
+        # 现位于 _prepare_generation_state；拼接主方法 + helper 源码做契约校验。
         src = inspect.getsource(NovelPipeline.generate_chapters)
+        src += inspect.getsource(NovelPipeline._prepare_generation_state)
         # 找到 backfill 段落（"自动补全 actual_summary" 注释或 log）
         backfill_idx = src.find("发现 %d 章需要补全 actual_summary")
         assert backfill_idx > 0, "找不到 backfill 块标记"
