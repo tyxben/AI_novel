@@ -28,6 +28,7 @@ from src.novel.pipeline_ops.titles import (
     _title_from_outline,
 )
 from src.novel.services.prev_tail_summarizer import summarize_previous_tail
+from src.novel.services.scale_profile import ScaleProfile
 from src.novel.storage.file_manager import FileManager
 
 log = logging.getLogger("novel")
@@ -882,6 +883,7 @@ class NovelPipeline:
         obligation_tracker = ctx["obligation_tracker"]
         chapter_graph = ctx["chapter_graph"]
         chapters_generated = ctx["chapters_generated"]
+        scale_profile = ctx["scale_profile"]
         consecutive_failures = 0
 
         try:
@@ -908,7 +910,7 @@ class NovelPipeline:
                     # Save checkpoint even on failure
                     self._save_checkpoint(novel_id, state)
                     consecutive_failures += 1
-                    if consecutive_failures >= 3:
+                    if consecutive_failures >= scale_profile.max_consecutive_failures:
                         log.error("连续 %d 章生成失败，中止批量生成", consecutive_failures)
                         break
                     continue
@@ -1005,6 +1007,16 @@ class NovelPipeline:
         if end_chapter is None:
             end_chapter = total_chapters
 
+        # Phase A3: 规模自适应阈值。须在 _extend_outline 之前写入 state，
+        # 让扩卷路径（_build_previous_summary 等）也能读到正确档位。
+        # asdict 存入 state 保证 checkpoint JSON 可序列化；
+        # ctx 中放运行时对象供主循环/helper 直接使用。
+        scale_profile = ScaleProfile.from_project(
+            total_chapters=total_chapters,
+            target_words=state.get("target_words"),
+        )
+        state["scale_profile"] = scale_profile.to_state()
+
         # 超长篇支持：当请求的章节范围超出当前大纲时，自动扩展大纲
         if end_chapter > total_chapters:
             log.info(
@@ -1082,7 +1094,7 @@ class NovelPipeline:
 
         # --- Style Bible migration (Intervention D) ---
         # If no style_bible exists yet (legacy project), auto-generate one
-        # from the first 5 existing chapters.
+        # from the first N existing chapters (N = scale_profile 采样数).
         if not state.get("style_bible"):
             try:
                 existing_chapters = state.get("chapters") or []
@@ -1101,10 +1113,10 @@ class NovelPipeline:
                         chapters_with_text.append(ch_copy)
 
                 if chapters_with_text:
-                    # Use first 5 chapters for baseline
+                    # Use first N chapters for baseline (N = scale-adaptive)
                     sample = sorted(
                         chapters_with_text, key=lambda c: c.get("chapter_number", 0)
-                    )[:5]
+                    )[:scale_profile.style_bible_sample_chapters]
                     from src.novel.services.style_bible_generator import StyleBibleGenerator
                     from src.llm.llm_client import create_llm_client as _create_llm_sb
 
@@ -1213,6 +1225,7 @@ class NovelPipeline:
             "brief_validator": brief_validator,
             "chapter_graph": chapter_graph,
             "chapters_generated": [],
+            "scale_profile": scale_profile,
         }
 
     def _assemble_chapter_context(
@@ -1236,6 +1249,7 @@ class NovelPipeline:
         obligation_tracker = ctx["obligation_tracker"]
         brief_validator = ctx["brief_validator"]
         debt_extractor = ctx["debt_extractor"]
+        scale_profile = ctx.get("scale_profile") or ScaleProfile.short()
 
         # Report progress
         if progress_callback:
@@ -1452,7 +1466,7 @@ class NovelPipeline:
                         "title": _och.get("title", ""),
                         "actual_summary": _och.get("actual_summary", ""),
                     })
-            director_brief = director.analyze(ch_num, recent_summaries[-5:])
+            director_brief = director.analyze(ch_num, recent_summaries[-scale_profile.recent_window:])
             director_prompt = director.format_for_prompt(director_brief)
             if director_prompt:
                 # Append to continuity_brief so Writer sees it
@@ -1506,7 +1520,7 @@ class NovelPipeline:
                     "\n\n## 【强制里程碑约束 — 系统级，不可忽略】\n"
                     f"以下里程碑已逾期，本章**必须**安排至少一个场景直接推进：\n"
                 )
-                for _od in _overdue_descs[:3]:
+                for _od in _overdue_descs[:scale_profile.milestone_inject_max]:
                     _enforce_text += f"  - {_od}\n"
                 _enforce_text += (
                     "ChapterPlanner 必须将第一个场景设定为推进上述里程碑。\n"
@@ -1517,7 +1531,7 @@ class NovelPipeline:
                 state["continuity_brief"] = (state.get("continuity_brief", "") or "") + _enforce_text
                 log.warning(
                     "里程碑强制约束注入: %d 个逾期里程碑写入 ChapterPlanner+Writer 约束",
-                    len(_overdue_descs[:3]),
+                    len(_overdue_descs[:scale_profile.milestone_inject_max]),
                 )
 
         return ch_outline
@@ -1534,6 +1548,7 @@ class NovelPipeline:
         state = ctx["state"]
         outline = ctx["outline"]
         chapters_generated = ctx["chapters_generated"]
+        scale_profile = ctx.get("scale_profile") or ScaleProfile.short()
 
         # Save chapter
         chapter_text = state.get("current_chapter_text", "")
@@ -1750,8 +1765,8 @@ class NovelPipeline:
                     if _entity_result.get("new_count", 0) > 0:
                         log.info("第%d章实体提取: %d 新实体, %d 更新", ch_num, _entity_result["new_count"], _entity_result["updated_count"])
 
-                    # 每5章做一次别名清理
-                    if ch_num % 5 == 0:
+                    # 每 N 章做一次别名清理（N = scale 档位节拍）
+                    if ch_num % scale_profile.entity_merge_interval == 0:
                         _merged = entity_svc.merge_aliases(dry_run=False)
                         if _merged > 0:
                             log.info("实体别名合并: %d 组", _merged)
