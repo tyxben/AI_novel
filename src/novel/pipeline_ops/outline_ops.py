@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 from typing import Callable
 
+from src.novel.services.scale_profile import ScaleProfile, resolve_scale
+
 log = logging.getLogger("novel")
 
 
@@ -60,14 +62,25 @@ def _is_placeholder_outline(ch_outline: dict) -> bool:
     return False
 
 
-def _is_stale_outline(ch_outline: dict, ch_num: int, state: dict) -> bool:
+def _is_stale_outline(
+    ch_outline: dict,
+    ch_num: int,
+    state: dict,
+    *,
+    scale: ScaleProfile | None = None,
+) -> bool:
     """Check if a chapter outline is stale (references outdated context).
 
     Detects:
     1. Outline explicitly references chapter numbers far behind current progress
     2. Outline's storyline_progress or goal references events from much earlier
+
+    ``scale`` 缺省时从 state["scale_profile"] 恢复，再缺省落短篇档
+    （stale_outline_gap=5，与历史硬编码一致）。
     """
     import re
+
+    sp = resolve_scale(state, scale)
 
     # Combine text fields for analysis
     text_fields = " ".join(filter(None, [
@@ -84,8 +97,9 @@ def _is_stale_outline(ch_outline: dict, ch_num: int, state: dict) -> bool:
     refs = re.findall(r"(?:承接|接续|延续|紧接|上接|第)(\d+)章", text_fields)
     if refs:
         max_ref = max(int(r) for r in refs)
-        # If the outline references a chapter more than 5 chapters behind, it's stale
-        if max_ref > 0 and ch_num - max_ref > 5:
+        # If the outline references a chapter more than stale_outline_gap
+        # chapters behind, it's stale (短篇档=5，与历史硬编码一致)
+        if max_ref > 0 and ch_num - max_ref > sp.stale_outline_gap:
             return True
 
     # Detect if actual_summary exists on prior chapters that contradict outline assumptions
@@ -123,14 +137,21 @@ def _fill_placeholder_outline(
     ch_outline: dict,
     ch_num: int,
     workspace: str | None = None,
+    *,
+    scale: ScaleProfile | None = None,
 ) -> dict:
     """Use LLM to fill in a placeholder chapter outline with proper details.
 
     Generates title, goal, key_events, mood based on the overall story arc,
     previous chapters, and main storyline.
+
+    ``scale`` 缺省时从 state["scale_profile"] 恢复，再缺省落短篇档
+    （各窗口阈值与历史硬编码一致）。
     """
     from src.llm.llm_client import create_llm_client
     from src.novel.llm_utils import get_stage_llm_config
+
+    sp = resolve_scale(state, scale)
 
     try:
         llm_config = get_stage_llm_config(state, "outline_generation")
@@ -161,13 +182,13 @@ def _fill_placeholder_outline(
         if ch_n >= ch_num or (ch.get("goal", "") == "待规划" and ch_n < ch_num):
             continue
 
-        # Try to load actual chapter text for recent chapters (last 5)
-        if fm and novel_id and ch_n >= ch_num - 5:
+        # Try to load actual chapter text for recent chapters
+        if fm and novel_id and ch_n >= ch_num - sp.recent_window:
             try:
                 txt = fm.load_chapter_text(novel_id, ch_n)
                 if txt and len(txt) > 100:
-                    # Extract ending (last 300 chars) for continuity
-                    ending = txt[-300:].strip()
+                    # Extract ending for continuity
+                    ending = txt[-sp.tail_excerpt_chars:].strip()
                     prev_summaries.append(
                         f"第{ch_n}章「{ch.get('title', '')}」\n"
                         f"  大纲目标: {ch.get('goal', '')[:60]}\n"
@@ -187,7 +208,7 @@ def _fill_placeholder_outline(
                 f"第{ch_n}章「{ch.get('title', '')}」({label}): {summary_text}"
             )
 
-    recent_context = "\n\n".join(prev_summaries[-5:]) if prev_summaries else "暂无前文"
+    recent_context = "\n\n".join(prev_summaries[-sp.recent_window:]) if prev_summaries else "暂无前文"
 
     # Volume info
     volume_info = ""
@@ -215,7 +236,7 @@ def _fill_placeholder_outline(
                     "title": _ch.get("title", ""),
                     "actual_summary": _ch.get("actual_summary", ""),
                 })
-        d_brief = director.analyze(ch_num, recent_for_dir[-5:])
+        d_brief = director.analyze(ch_num, recent_for_dir[-sp.recent_window:])
         d_prompt = director.format_for_prompt(d_brief)
         if d_prompt:
             director_section = "\n" + d_prompt + "\n"
@@ -258,22 +279,23 @@ def _fill_placeholder_outline(
     recent_titles = []
     for ch in outline_data.get("chapters", []):
         cn = ch.get("chapter_number", 0)
-        if 0 < cn < ch_num and cn >= ch_num - 5:
+        if 0 < cn < ch_num and cn >= ch_num - sp.scene_repeat_window:
             t = ch.get("title", "")
             if t:
                 recent_titles.append(t)
     # Check single-char overlap (e.g., '矿' appearing in 3+ recent titles)
-    if len(recent_titles) >= 3:
+    if len(recent_titles) >= sp.scene_repeat_min_char_freq:
         char_counts: dict = {}
-        for t in recent_titles[-5:]:
+        for t in recent_titles[-sp.scene_repeat_window:]:
             for ch in set(t):
                 if '一' <= ch <= '龥':
                     char_counts[ch] = char_counts.get(ch, 0) + 1
-        common = [c for c, n in char_counts.items() if n >= 3]
+        common = [c for c, n in char_counts.items() if n >= sp.scene_repeat_min_char_freq]
         if common:
             scene_repetition_warning = (
                 f"\n## ⚠️ 场景重复警告 ⚠️\n"
-                f"最近 5 章标题中「{','.join(common)}」相关字符出现 3 次以上。\n"
+                f"最近 {sp.scene_repeat_window} 章标题中「{','.join(common)}」相关字符"
+                f"出现 {sp.scene_repeat_min_char_freq} 次以上。\n"
                 f"本章必须强制切换到完全不同的场景/视角/冲突类型，不允许再写：\n"
                 f"- 包含「{','.join(common)}」相关元素的场景\n"
                 f"- 与前几章相同的事件类型（守矿/立威/查内鬼/迎敌等）\n"
@@ -295,7 +317,7 @@ def _fill_placeholder_outline(
 1. 仔细阅读上方"实际结尾"，本章必须从那里接续，推进到新的情节
 2. 前面章节已完成的事件（如制度落地、内鬼抓获、矿道封锁等）严禁重复
 3. 本章必须让故事产生实质性进展，不能在同一场景重复同样的事
-4. 标题必须具体且与最近 5 章不同，不能用"第N章"格式
+4. 标题必须具体且与最近 {sp.scene_repeat_window} 章不同，不能用"第N章"格式
 5. 已死亡角色（见上方列表）严禁作为活人活动；其势力名称作为帮派指代时也应改用"余部/残部/旧部"形式
 6. 严格遵守"全局导演视角"中的阶段指引
 7. ⚠️ 如果上方有"场景重复警告"，必须强制切换场景，不接受任何借口
@@ -465,6 +487,7 @@ def _extend_outline(
         (ch.get("chapter_number", 0) for ch in chapters), default=0
     )
     chapters_per_volume = _CHAPTERS_PER_VOLUME
+    sp = resolve_scale(state)
 
     while outline_max < target_chapter:
         # Determine which volume to generate next.
@@ -482,7 +505,7 @@ def _extend_outline(
 
         # Build a summary of previously written content
         previous_summary = _build_previous_summary(
-            novel_id, fm, outline_max
+            novel_id, fm, outline_max, max_chapters=sp.previous_summary_window
         )
 
         # Load full novel data so the director can see world/character info
@@ -561,13 +584,20 @@ def _extend_outline(
 
 
 def _build_previous_summary(
-    novel_id: str, fm, up_to_chapter: int
+    novel_id: str,
+    fm,
+    up_to_chapter: int,
+    *,
+    max_chapters: int | None = None,
 ) -> str:
     """Build a concise summary of previously written chapters.
 
     Reads chapter texts (up to *up_to_chapter*) and condenses each into
     a short excerpt to stay within reasonable token limits.
+
+    ``max_chapters`` 缺省落短篇档常量（30，与历史硬编码一致）。
     """
+    cap = max_chapters or ScaleProfile.short().previous_summary_window
     summaries: list[str] = []
     written_chapters = fm.list_chapters(novel_id)
     for ch_num in sorted(written_chapters):
@@ -578,7 +608,7 @@ def _build_previous_summary(
             # Take the first ~200 chars as a summary
             preview = text.replace("\n", " ").strip()[:200]
             summaries.append(f"第{ch_num}章: {preview}")
-        if len(summaries) >= 30:
+        if len(summaries) >= cap:
             # Cap to avoid token explosion
             summaries.append("...（更早章节省略）")
             break
