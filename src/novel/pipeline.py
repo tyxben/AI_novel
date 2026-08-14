@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
-import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -18,233 +16,28 @@ from typing import Any, Callable
 from src.novel.agents.graph import build_chapter_graph, _merge_state
 from src.novel.config import NovelConfig, load_novel_config
 from src.novel.llm_utils import get_stage_llm_config
+from src.novel.pipeline_ops import chapter_record as _chapter_record_ops
+from src.novel.pipeline_ops import checkpoint as _checkpoint_ops
+from src.novel.pipeline_ops import outline_ops as _outline_ops
+from src.novel.pipeline_ops.titles import (
+    _DIALOGUE_OPENERS,
+    _extract_title_from_text,
+    _is_dialogue_line,
+    _is_onomatopoeia,
+    _sanitize_title,
+    _title_from_outline,
+)
 from src.novel.services.prev_tail_summarizer import summarize_previous_tail
 from src.novel.storage.file_manager import FileManager
-from src.novel.utils import count_words
 
 log = logging.getLogger("novel")
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Helpers — 标题族纯函数已抽出到 src/novel/pipeline_ops/titles.py，
+# 并在本模块顶部 re-export（保持 src.novel.pipeline._sanitize_title 等
+# import / patch 路径继续有效）。
 # ---------------------------------------------------------------------------
-
-
-def _sanitize_title(title: str, ch_num: int) -> str:
-    """Sanitize a chapter title, rejecting garbage and prompt fragments.
-
-    Applied to both extracted and outline-provided titles so that no
-    garbage leaks into saved chapter metadata.
-    """
-    # Check the raw input (pre-strip) for dialogue openers so we don't
-    # accidentally sanitize a stripped dialogue fragment into a "title".
-    # Uses the module-level _DIALOGUE_OPENERS (left quotes only).
-    _raw = title if isinstance(title, str) else ""
-    _raw_stripped = _raw.strip()
-    if _raw_stripped and _raw_stripped[0] in _DIALOGUE_OPENERS:
-        return f"第{ch_num}章"
-
-    # Strip raw escape sequences that sometimes appear in LLM output
-    title = title.replace("\\n", "").replace("\\t", "").replace("\\r", "")
-    # Also strip actual whitespace / newlines
-    title = title.strip().strip("\n\r\t ")
-
-    # Strip leading/trailing quotation marks (Chinese & ASCII)
-    _QUOTE_CHARS = '"\'\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f\u3010\u3011'
-    title = title.strip(_QUOTE_CHARS)
-    title = title.strip()
-
-    # Reject titles that look like prompt instructions or meta-text
-    _BAD_PATTERNS = [
-        "字数", "场景", "目标", "要求", "注意", "提示", "格式",
-        "左右", "以上", "以下", "不超过", "大约",
-    ]
-    if any(p in title for p in _BAD_PATTERNS):
-        return f"第{ch_num}章"
-
-    # Reject if still contains control-ish characters
-    if "\n" in title or "\t" in title or "\r" in title:
-        return f"第{ch_num}章"
-
-    # Reject overly long titles (likely a full sentence leaked through).
-    # Relaxed from 15 to 25 chars: legitimate Chinese chapter titles can run
-    # up to 15-20 chars (e.g. "林辰首战定州之——群山开疆始"). Anything beyond
-    # 25 chars is almost certainly a full sentence leak.
-    if len(title) > 25:
-        return f"第{ch_num}章"
-
-    # Reject titles that are just punctuation
-    import re as _re_san
-    if _re_san.fullmatch(r"[\s\W_]+", title):
-        return f"第{ch_num}章"
-
-    # Reject too short or empty
-    if not title or len(title) < 2:
-        return f"第{ch_num}章"
-
-    return title
-
-
-# Only LEFT-quote openers count as "start of a dialogue line".  U+201D (right
-# double quote) and U+300D/U+300F (right corner brackets) at the start of a
-# paragraph usually mean a closing quote got orphaned by a line break —
-# typically a dialogue attribution fragment, not a new dialogue line.
-_DIALOGUE_OPENERS = ('"', "\u201c", "\u300c", "\u300e")
-
-
-def _is_dialogue_line(line: str) -> bool:
-    """Return True if the line looks like pure dialogue (starts with a quote)."""
-    s = line.strip()
-    if not s:
-        return False
-    if s[0] in _DIALOGUE_OPENERS:
-        return True
-    return False
-
-
-def _is_onomatopoeia(line: str) -> bool:
-    """Return True if the line is a short sound effect / exclamation.
-
-    e.g. "轰！", "咔嚓——", "砰！" — single/double Chinese char followed by
-    onomatopoeia-style punctuation, no narrative content.
-
-    NB: ``。`` (Chinese full stop) and ``…`` (ellipsis) are NOT sound-effect
-    punctuation — every narrative sentence ends in ``。``.  Including them
-    in the trigger set would misclassify short narrative lines like
-    "启程。" or "林辰死了。" as onomatopoeia.  Only ``！`` / ``!`` / ``——``
-    qualify.
-    """
-    import re as _re_o
-
-    s = line.strip().strip("——!！？?。.…\u3000 ")
-    if not s:
-        return False
-    # 1-3 Chinese chars only, plus trailing punctuation in the original
-    if len(s) <= 3 and _re_o.fullmatch(r"[\u4e00-\u9fa5]+", s):
-        # And the original line had trailing exclamation / dash punctuation
-        orig = line.strip()
-        if any(p in orig for p in ("！", "!", "——")):
-            return True
-    return False
-
-
-def _extract_title_from_text(
-    chapter_text: str, ch_num: int, ch_outline: dict | None = None
-) -> str:
-    """Extract a short, meaningful title from chapter text.
-
-    Uses heuristics: finds the most "interesting" short phrase from the
-    first few paragraphs — a character action, a location reveal, or a
-    key event.
-
-    Skips:
-    - markdown headers (lines starting with ``#``)
-    - chapter-number headers (``第N章 ...``)
-    - pure dialogue lines (start with ``"``, ``"``, ``「``, ``『``)
-    - short onomatopoeia / sound-effect lines (e.g. ``轰！``)
-
-    Fallback chain:
-    1. Narrative phrase from first ~5 lines (4-15 chars).
-    2. Phrase derived from ``ch_outline["goal"]`` or ``key_events[0]``.
-    3. Placeholder ``第N章`` as absolute last resort.
-    """
-    import re
-
-    if not chapter_text or not chapter_text.strip():
-        return _title_from_outline(ch_outline, ch_num)
-
-    lines = [ln.strip() for ln in chapter_text.split("\n") if ln.strip()]
-    if not lines:
-        return _title_from_outline(ch_outline, ch_num)
-
-    # Pass 1: pick a narrative phrase from first 5 non-skipped lines.
-    narrative_lines: list[str] = []
-    for line in lines[:8]:
-        if line.startswith("#"):
-            continue
-        if re.match(r"^第\d+章", line):
-            continue
-        if _is_dialogue_line(line):
-            continue
-        if _is_onomatopoeia(line):
-            continue
-        if len(line) < 2:
-            continue
-        narrative_lines.append(line)
-        if len(narrative_lines) >= 5:
-            break
-
-    for line in narrative_lines:
-        # Split into sentences
-        sentences = re.split(r"[。！？]", line)
-        for sent in sentences:
-            sent = sent.strip().strip("\"'\u201c\u201d\u300c\u300d\u300e\u300f")
-            # Good narrative title candidate: 4-15 chars
-            if 4 <= len(sent) <= 15:
-                candidate = _sanitize_title(sent, ch_num)
-                if candidate != f"第{ch_num}章":
-                    return candidate
-
-    # Pass 2: narrative line truncated at natural boundary.
-    for line in narrative_lines:
-        if len(line) > 10:
-            for sep in ("，", "。", "！", "？", "、"):
-                idx = line.find(sep)
-                if 3 <= idx <= 15:
-                    candidate = _sanitize_title(line[:idx], ch_num)
-                    if candidate != f"第{ch_num}章":
-                        return candidate
-            candidate = _sanitize_title(line[:12], ch_num)
-            if candidate != f"第{ch_num}章":
-                return candidate
-        if len(line) >= 4:
-            candidate = _sanitize_title(line, ch_num)
-            if candidate != f"第{ch_num}章":
-                return candidate
-
-    # Pass 3: outline-derived fallback.
-    return _title_from_outline(ch_outline, ch_num)
-
-
-def _title_from_outline(ch_outline: dict | None, ch_num: int) -> str:
-    """Derive a short title from a chapter outline's goal or first key event.
-
-    Used as the final non-placeholder fallback before returning ``第N章``.
-    """
-    import re as _re_o
-
-    if not isinstance(ch_outline, dict):
-        return f"第{ch_num}章"
-
-    # Try goal first
-    goal = (ch_outline.get("goal") or "").strip()
-    if goal:
-        # Cut to first natural phrase
-        phrase = _re_o.split(r"[，,。.！!？?；;、]", goal)[0].strip()
-        if 2 <= len(phrase) <= 12:
-            candidate = _sanitize_title(phrase, ch_num)
-            if candidate != f"第{ch_num}章":
-                return candidate
-        # Or take first 8 chars of goal
-        candidate = _sanitize_title(goal[:8], ch_num)
-        if candidate != f"第{ch_num}章":
-            return candidate
-
-    # Try key_events[0]
-    key_events = ch_outline.get("key_events") or []
-    if isinstance(key_events, list) and key_events:
-        first = str(key_events[0] or "").strip()
-        if first:
-            phrase = _re_o.split(r"[，,。.！!？?；;、]", first)[0].strip()
-            if 2 <= len(phrase) <= 12:
-                candidate = _sanitize_title(phrase, ch_num)
-                if candidate != f"第{ch_num}章":
-                    return candidate
-            candidate = _sanitize_title(first[:8], ch_num)
-            if candidate != f"第{ch_num}章":
-                return candidate
-
-    return f"第{ch_num}章"
 
 
 # ---------------------------------------------------------------------------
@@ -332,57 +125,11 @@ class NovelPipeline:
     def _dedupe_chapters_list(self, chapters: list) -> list:
         """Deduplicate ``state['chapters']`` by ``chapter_number``.
 
-        Background: earlier runs could append regenerated chapter records on
-        top of a stale list without upserting, leaving two or three entries
-        per chapter number in a single checkpoint file. This helper is the
-        single healing pass invoked on every checkpoint load and at the top
-        of ``generate_chapters``, so any historical duplication self-heals
-        automatically — it is idempotent and safe to run repeatedly.
-
-        Rules:
-        - Group entries by ``chapter_number``.
-        - When a group has more than one entry, keep the one with the highest
-          ``word_count`` (the most complete/most recently regenerated copy).
-        - Sort the deduped result by ``chapter_number`` ascending.
-        - Entries missing or with ``None`` ``chapter_number`` are preserved
-          unchanged at the end of the list (defensive — do not drop weird
-          data, just do not dedupe it).
-        - The input list is not mutated.
+        实现已抽出到 ``pipeline_ops.checkpoint._dedupe_chapters_list``；
+        本方法为 thin wrapper，保持 ``NovelPipeline._dedupe_chapters_list``
+        调用/patch 路径不变。
         """
-        if not isinstance(chapters, list) or not chapters:
-            return list(chapters or [])
-
-        with_num: dict[int, dict] = {}
-        without_num: list = []
-
-        for entry in chapters:
-            if not isinstance(entry, dict):
-                without_num.append(entry)
-                continue
-            ch_num = entry.get("chapter_number")
-            if ch_num is None:
-                without_num.append(entry)
-                continue
-            existing = with_num.get(ch_num)
-            if existing is None:
-                with_num[ch_num] = entry
-                continue
-            existing_wc = existing.get("word_count") or 0
-            new_wc = entry.get("word_count") or 0
-            if new_wc > existing_wc:
-                with_num[ch_num] = entry
-
-        deduped = sorted(
-            with_num.values(),
-            key=lambda c: c.get("chapter_number") or 0,
-        )
-        result = deduped + without_num
-
-        before = len(chapters)
-        after = len(result)
-        if after < before:
-            log.info("chapters 列表去重：%d → %d 条", before, after)
-        return result
+        return _checkpoint_ops._dedupe_chapters_list(chapters)
 
     @staticmethod
     def _upsert_rewritten_chapter(
@@ -393,164 +140,28 @@ class NovelPipeline:
     ) -> list:
         """Upsert a freshly-rewritten chapter into ``state['chapters']``.
 
-        Used by ``apply_feedback`` when a chapter is rewritten from reader
-        feedback. Wipes all existing entries for ``ch_num`` (defensively
-        handling stale duplicates), builds a canonical new entry with
-        invalidated quality fields, and returns a new sorted list.
-
-        If no pre-existing entry is found for ``ch_num`` (e.g. the chapter
-        exists on disk but ``state['chapters']`` was cleared/corrupted),
-        a fresh entry is still constructed so the rewrite lands in state.
-
-        Quality fields are explicitly nulled because the old scores were
-        computed against the old text — ``rule_checked=False`` marks the
-        chapter as "needs re-scoring".
-
-        This helper is pure: ``existing_chapters`` is not mutated.
+        实现见 ``pipeline_ops.checkpoint._upsert_rewritten_chapter``。
         """
-        # Preserve any carry-over fields from the first existing entry
-        # (e.g. chapter_id, generated_at), but we'll overwrite all the
-        # content/quality fields below.
-        new_entry: dict | None = None
-        for ch_data in existing_chapters or []:
-            if isinstance(ch_data, dict) and ch_data.get("chapter_number") == ch_num:
-                new_entry = dict(ch_data)
-                break
-        if new_entry is None:
-            new_entry = {"chapter_number": ch_num, "status": "draft"}
-            log.info("第%d章在 state.chapters 中无原记录，新建条目", ch_num)
-
-        new_entry["full_text"] = new_text
-        new_entry["word_count"] = len(new_text)
-        new_entry["title"] = new_title
-        new_entry["quality_score"] = None
-        new_entry["quality_scores"] = None
-        new_entry["retention_scores"] = None
-        new_entry["rule_passed"] = True
-        new_entry["rule_checked"] = False
-        new_entry["scored_by_llm"] = False
-
-        remaining = [
-            ch
-            for ch in (existing_chapters or [])
-            if not (isinstance(ch, dict) and ch.get("chapter_number") == ch_num)
-        ]
-        result = remaining + [new_entry]
-        result.sort(
-            key=lambda c: (c.get("chapter_number") or 0)
-            if isinstance(c, dict)
-            else 0
+        return _checkpoint_ops._upsert_rewritten_chapter(
+            existing_chapters, ch_num, new_text, new_title
         )
-        return result
 
     def _save_checkpoint(self, novel_id: str, state: dict) -> None:
         """Save pipeline state as checkpoint JSON (atomic write)."""
-        ckpt_path = self._checkpoint_path(novel_id)
-        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Filter out non-serializable fields
-        serializable = {}
-        # chapters_text carries every chapter's full text (O(total_words))
-        # and is fully rebuildable from the on-disk .txt files — the
-        # chapters_text init blocks in the generate flows repopulate it
-        # from disk whenever it is missing/empty after _load_checkpoint.
-        # Persisting it would rewrite the entire novel text on each
-        # per-chapter checkpoint save (O(n^2) disk growth), so strip it
-        # here just like chapters[*].full_text below.
-        skip_keys = {"memory", "chapters_text"}
-        for k, v in state.items():
-            if k in skip_keys:
-                continue
-            try:
-                json.dumps(v, ensure_ascii=False)
-                serializable[k] = v
-            except (TypeError, ValueError):
-                log.debug("跳过不可序列化字段: %s", k)
-
-        # Strip full_text from chapters before saving (content lives in .txt files)
-        if "chapters" in serializable:
-            serializable["chapters"] = [
-                {k: v for k, v in ch.items() if k != "full_text"}
-                for ch in serializable["chapters"]
-            ]
-
-        # Atomic write: temp file + rename to prevent corruption on crash
-        fd, tmp_path = tempfile.mkstemp(
-            dir=str(ckpt_path.parent), suffix=".tmp"
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(serializable, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, str(ckpt_path))
-        except BaseException:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+        _checkpoint_ops.save_checkpoint(self._checkpoint_path(novel_id), state)
 
     def _load_checkpoint(self, novel_id: str) -> dict | None:
         """Load checkpoint JSON. Returns None if not found."""
-        ckpt_path = self._checkpoint_path(novel_id)
-        if not ckpt_path.exists():
-            return None
-        with open(ckpt_path, encoding="utf-8") as f:
-            data = json.load(f)
-        # JSON round-trip converts int dict keys to strings; restore retry_counts
-        if "retry_counts" in data and isinstance(data["retry_counts"], dict):
-            data["retry_counts"] = {
-                int(k): v for k, v in data["retry_counts"].items()
-            }
-        # Heal any historical duplication in the chapters list on every load.
-        if "chapters" in data and isinstance(data["chapters"], list):
-            data["chapters"] = self._dedupe_chapters_list(data["chapters"])
-        # Drop stale LLM provider/model whose API key is no longer available
-        # in the current environment.  Without this, every LLM call first
-        # tries the stale provider, fails, prints a warning, and falls back
-        # to auto-detect — wasting time and polluting logs.
-        self._drop_stale_llm_provider(data)
-        return data
+        return _checkpoint_ops.load_checkpoint(self._checkpoint_path(novel_id))
 
     @staticmethod
     def _drop_stale_llm_provider(state: dict) -> None:
-        """If the checkpoint's LLM provider has no usable API key in env,
-        strip ``provider`` / ``model`` / ``api_key`` so ``create_llm_client``
-        falls back to current ``config.yaml`` and env-based auto-detection.
+        """Strip checkpoint LLM provider whose API key is no longer in env.
 
-        Mutates ``state`` in place.
+        实现见 ``pipeline_ops.checkpoint._drop_stale_llm_provider``
+        （原地修改 state）。
         """
-        from src.utils.api_keys import get_api_key
-
-        llm_cfg = state.get("config", {}).get("llm")
-        if not isinstance(llm_cfg, dict):
-            return
-        provider = llm_cfg.get("provider")
-        if not provider or provider == "auto":
-            return
-        env_key_map = {
-            "openai": "OPENAI_API_KEY",
-            "deepseek": "DEEPSEEK_API_KEY",
-            "gemini": "GEMINI_API_KEY",
-            "kimi": "MOONSHOT_API_KEY",
-            "zhipu": "ZHIPU_API_KEY",
-        }
-        env_key = env_key_map.get(provider)
-        # Unknown providers (e.g. ollama) and explicit api_key entries are
-        # left alone — only purge when we *know* the env-key is required
-        # and missing.
-        if env_key is None:
-            return
-        if llm_cfg.get("api_key"):
-            return
-        if get_api_key(env_key):
-            return
-        log.info(
-            "Checkpoint provider %r has no %s in env; reverting to auto-detect.",
-            provider,
-            env_key,
-        )
-        for k in ("provider", "model", "api_key", "api_key_env", "base_url"):
-            llm_cfg.pop(k, None)
+        _checkpoint_ops._drop_stale_llm_provider(state)
 
     # ------------------------------------------------------------------
     # Refresh state from novel.json (canonical source of truth)
@@ -560,39 +171,10 @@ class NovelPipeline:
     def _refresh_state_from_novel(state: dict, novel_data: dict | None) -> dict:
         """Merge authoritative fields from novel.json into runtime state.
 
-        Edit operations (via edit_service) write to novel.json only.
-        The checkpoint may still contain stale data.  This method brings
-        outline / characters / world_setting / style_name up-to-date so
-        that generate_chapters() and apply_feedback() see the latest edits.
-
-        Args:
-            state: Runtime state loaded from checkpoint.json.
-            novel_data: Dict loaded from novel.json (may be None).
-
-        Returns:
-            The *same* state dict, mutated in-place for convenience.
+        实现见 ``pipeline_ops.checkpoint._refresh_state_from_novel``
+        （原地修改 state 并返回同一 dict）。
         """
-        if not novel_data:
-            return state
-
-        for key in ("outline", "characters", "world_setting"):
-            if key in novel_data:
-                state[key] = novel_data[key]
-
-        # Refresh main_storyline from outline
-        if "outline" in novel_data and isinstance(novel_data["outline"], dict):
-            if "main_storyline" in novel_data["outline"]:
-                state["main_storyline"] = novel_data["outline"]["main_storyline"]
-
-        # Refresh style_name
-        if "style_name" in novel_data:
-            state["style_name"] = novel_data["style_name"]
-
-        # Refresh style_bible (Intervention D)
-        if "style_bible" in novel_data:
-            state["style_bible"] = novel_data["style_bible"]
-
-        return state
+        return _checkpoint_ops._refresh_state_from_novel(state, novel_data)
 
     # ------------------------------------------------------------------
     # create_novel
@@ -3388,104 +2970,6 @@ class NovelPipeline:
     # ``generate_chapters`` 主流程暂未走 VolumeDirector。
     # ------------------------------------------------------------------
 
-    def propose_volume_outline(
-        self,
-        project_path: str,
-        volume_number: int,
-        previous_settlement: dict | None = None,
-    ) -> dict:
-        """进入新卷时生成 proposal（不落盘）。
-
-        Args:
-            project_path: 小说项目路径（workspace/novels/novel_xxx）。
-            volume_number: 要规划的卷号。
-            previous_settlement: 可选，上一卷的 settlement dict。
-
-        Returns:
-            ``VolumeOutlineProposal.to_dict()`` — 调用方 accept 后自行落盘。
-        """
-        from src.llm.llm_client import create_llm_client
-        from src.novel.agents.volume_director import VolumeDirector
-
-        novel_id = Path(project_path).name
-        fm = self._get_file_manager()
-        novel_data = fm.load_novel(novel_id)
-        if novel_data is None:
-            raise FileNotFoundError(f"找不到项目: {project_path}")
-
-        # 用 outline_generation 阶段的 LLM 配置
-        state: dict = {"config": self.config.model_dump()}
-        llm_config = get_stage_llm_config(state, "outline_generation")
-        llm = create_llm_client(llm_config)
-        director = VolumeDirector(
-            llm=llm, workspace=self.workspace, config=self.config
-        )
-        proposal = director.propose_volume_outline(
-            novel=novel_data,
-            volume_number=volume_number,
-            previous_settlement=previous_settlement,
-        )
-        return proposal.to_dict()
-
-    def settle_volume(
-        self,
-        project_path: str,
-        volume_number: int,
-        use_ledger: bool = True,
-    ) -> dict:
-        """出卷结算。
-
-        Args:
-            project_path: 小说项目路径。
-            volume_number: 要结算的卷号。
-            use_ledger: 是否尝试构造 LedgerStore（需要 db/kg 可达）。
-
-        Returns:
-            ``VolumeSettlementReport.to_dict()``。
-        """
-        from src.llm.llm_client import create_llm_client
-        from src.novel.agents.volume_director import VolumeDirector
-
-        novel_id = Path(project_path).name
-        fm = self._get_file_manager()
-        novel_data = fm.load_novel(novel_id)
-        if novel_data is None:
-            raise FileNotFoundError(f"找不到项目: {project_path}")
-
-        ledger = None
-        if use_ledger:
-            try:
-                from src.novel.services.ledger_store import LedgerStore
-                from src.novel.storage.novel_memory import NovelMemory
-
-                memory = NovelMemory(novel_id, self.workspace)
-                ledger = LedgerStore(
-                    project_path=project_path,
-                    db=getattr(memory, "structured_db", None),
-                    kg=getattr(memory, "knowledge_graph", None),
-                    vector_store=getattr(memory, "vector_store", None),
-                    novel_data=novel_data,
-                )
-            except Exception as exc:
-                log.warning("settle_volume: 无法构造 LedgerStore (%s)，降级", exc)
-                ledger = None
-
-        state: dict = {"config": self.config.model_dump()}
-        llm_config = get_stage_llm_config(state, "outline_generation")
-        try:
-            llm = create_llm_client(llm_config)
-        except Exception:
-            llm = None  # settle_volume 不强依赖 LLM
-        director = VolumeDirector(
-            llm=llm, workspace=self.workspace, config=self.config
-        )
-        report = director.settle_volume(
-            novel=novel_data,
-            volume_number=volume_number,
-            ledger=ledger,
-        )
-        return report.to_dict()
-
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -3494,339 +2978,35 @@ class NovelPipeline:
     def _chapter_to_volume(chapter_number: int, outline: dict) -> int | None:
         """Determine which volume a chapter belongs to.
 
-        Scans ``outline["volumes"]`` for chapter range membership.
-        Returns ``None`` if no volume information is available.
+        实现见 ``pipeline_ops.outline_ops._chapter_to_volume``。
         """
-        volumes = outline.get("volumes", [])
-        if not volumes:
-            return None
-        for vol in volumes:
-            vol_num = vol.get("volume_number", 0)
-            ch_start = vol.get("start_chapter", 0)
-            ch_end = vol.get("end_chapter", 0)
-            if ch_start <= chapter_number <= ch_end:
-                return vol_num
-        # Fallback: assign based on position
-        return None
+        return _outline_ops._chapter_to_volume(chapter_number, outline)
 
     def _get_chapter_outline(self, outline: dict, chapter_number: int) -> dict | None:
         """Get chapter outline by chapter number."""
-        for ch in outline.get("chapters", []):
-            if ch.get("chapter_number") == chapter_number:
-                return ch
-        return None
+        return _outline_ops._get_chapter_outline(outline, chapter_number)
 
     @staticmethod
     def _is_placeholder_outline(ch_outline: dict) -> bool:
         """Check if a chapter outline is a placeholder (not yet planned)."""
-        goal = ch_outline.get("goal", "")
-        key_events = ch_outline.get("key_events", [])
-        title = ch_outline.get("title", "")
-        # Placeholder patterns: goal is "待规划", key_events is ["待规划"], or title is just "第N章"
-        if goal == "待规划":
-            return True
-        if key_events == ["待规划"]:
-            return True
-        if not goal and not key_events:
-            return True
-        # Generic title + no actual_summary + no meaningful goal = placeholder
-        import re
-        if (re.match(r"^第\d+章\s*$", title.strip())
-                and not ch_outline.get("actual_summary")
-                and not goal):
-            return True
-        return False
+        return _outline_ops._is_placeholder_outline(ch_outline)
 
     @staticmethod
     def _is_stale_outline(ch_outline: dict, ch_num: int, state: dict) -> bool:
         """Check if a chapter outline is stale (references outdated context).
 
-        Detects:
-        1. Outline explicitly references chapter numbers far behind current progress
-        2. Outline's storyline_progress or goal references events from much earlier
+        实现见 ``pipeline_ops.outline_ops._is_stale_outline``。
         """
-        import re
-
-        # Combine text fields for analysis
-        text_fields = " ".join(filter(None, [
-            ch_outline.get("goal", ""),
-            ch_outline.get("storyline_progress", ""),
-            ch_outline.get("chapter_summary", ""),
-            str(ch_outline.get("chapter_brief", {}).get("main_conflict", "")),
-        ]))
-
-        if not text_fields:
-            return False
-
-        # Detect references to chapter numbers far behind
-        refs = re.findall(r"(?:承接|接续|延续|紧接|上接|第)(\d+)章", text_fields)
-        if refs:
-            max_ref = max(int(r) for r in refs)
-            # If the outline references a chapter more than 5 chapters behind, it's stale
-            if max_ref > 0 and ch_num - max_ref > 5:
-                return True
-
-        # Detect if actual_summary exists on prior chapters that contradict outline assumptions
-        # (lightweight: just check if outline was never updated after actual writing)
-
-        # If this chapter's outline references the previous chapter but that chapter
-        # has actual_summary that diverges significantly, mark as stale
-        outline_data = state.get("outline", {})
-        prev_ch_outline = None
-        for c in outline_data.get("chapters", []):
-            if c.get("chapter_number") == ch_num - 1:
-                prev_ch_outline = c
-                break
-
-        if prev_ch_outline and prev_ch_outline.get("actual_summary"):
-            # Previous chapter has been written - check if our outline assumes
-            # something about the previous chapter that's contradicted
-            prev_goal = prev_ch_outline.get("goal", "")
-            prev_actual = prev_ch_outline.get("actual_summary", "")
-            # If prev chapter had a goal that's completely different from actual,
-            # and our outline references it, it's likely stale
-            if prev_goal and prev_actual and ch_outline.get("goal", ""):
-                # Simple heuristic: if outline goal starts with "承接" and prev
-                # chapter's actual outcome differs from its planned goal
-                if any(kw in text_fields for kw in ["承接", "延续", "紧接"]):
-                    # Check if the referenced content matches actual or planned
-                    if prev_goal not in text_fields and prev_actual not in text_fields:
-                        return True
-
-        return False
+        return _outline_ops._is_stale_outline(ch_outline, ch_num, state)
 
     def _fill_placeholder_outline(self, state: dict, ch_outline: dict, ch_num: int) -> dict:
         """Use LLM to fill in a placeholder chapter outline with proper details.
 
-        Generates title, goal, key_events, mood based on the overall story arc,
-        previous chapters, and main storyline.
+        实现见 ``pipeline_ops.outline_ops._fill_placeholder_outline``。
         """
-        from src.llm.llm_client import create_llm_client
-        from src.novel.llm_utils import get_stage_llm_config
-
-        try:
-            llm_config = get_stage_llm_config(state, "outline_generation")
-            llm = create_llm_client(llm_config)
-        except Exception as exc:
-            log.warning("LLM 不可用，无法补全大纲: %s", exc)
-            return ch_outline
-
-        outline_data = state.get("outline", {})
-        main_storyline = outline_data.get("main_storyline", {}) or state.get("main_storyline", {})
-        total_chapters = len(outline_data.get("chapters", []))
-
-        # Gather previous chapter context — prefer actual text over outline goals
-        prev_summaries = []
-        novel_id = state.get("novel_id")
-        fm = None
-        if novel_id:
-            try:
-                from src.novel.storage.file_manager import FileManager
-                ws = state.get("workspace") or getattr(self, "workspace", None)
-                if ws:
-                    fm = FileManager(ws)
-            except Exception:
-                fm = None
-
-        for ch in outline_data.get("chapters", []):
-            ch_n = ch.get("chapter_number", 0)
-            if ch_n >= ch_num or (ch.get("goal", "") == "待规划" and ch_n < ch_num):
-                continue
-
-            # Try to load actual chapter text for recent chapters (last 5)
-            if fm and novel_id and ch_n >= ch_num - 5:
-                try:
-                    txt = fm.load_chapter_text(novel_id, ch_n)
-                    if txt and len(txt) > 100:
-                        # Extract ending (last 300 chars) for continuity
-                        ending = txt[-300:].strip()
-                        prev_summaries.append(
-                            f"第{ch_n}章「{ch.get('title', '')}」\n"
-                            f"  大纲目标: {ch.get('goal', '')[:60]}\n"
-                            f"  实际结尾: ...{ending}"
-                        )
-                        continue
-                except Exception:
-                    pass
-
-            # Fallback: use outline goal or actual_summary
-            actual = ch.get("actual_summary", "")
-            goal = ch.get("goal", "")
-            summary_text = actual if actual else goal
-            if summary_text:
-                label = "实际发生" if actual else "计划目标"
-                prev_summaries.append(
-                    f"第{ch_n}章「{ch.get('title', '')}」({label}): {summary_text}"
-                )
-
-        recent_context = "\n\n".join(prev_summaries[-5:]) if prev_summaries else "暂无前文"
-
-        # Volume info
-        volume_info = ""
-        for vol in outline_data.get("volumes", []):
-            vol_chapters = vol.get("chapters", [])
-            if ch_num in vol_chapters:
-                volume_info = (
-                    f"当前卷: {vol.get('title', '')} "
-                    f"(核心冲突: {vol.get('core_conflict', '')})"
-                )
-                break
-
-        # GlobalDirector: whole-book directorial guidance
-        director_section = ""
-        try:
-            from src.novel.services.global_director import GlobalDirector
-            novel_for_dir = (fm.load_novel(novel_id) if fm and novel_id else {}) or {}
-            director = GlobalDirector(novel_for_dir, outline_data)
-            recent_for_dir = []
-            for _ch in outline_data.get("chapters", []):
-                _cn = _ch.get("chapter_number", 0)
-                if 0 < _cn < ch_num:
-                    recent_for_dir.append({
-                        "chapter_number": _cn,
-                        "title": _ch.get("title", ""),
-                        "actual_summary": _ch.get("actual_summary", ""),
-                    })
-            d_brief = director.analyze(ch_num, recent_for_dir[-5:])
-            d_prompt = director.format_for_prompt(d_brief)
-            if d_prompt:
-                director_section = "\n" + d_prompt + "\n"
-        except Exception as exc:
-            log.debug("规划阶段 GlobalDirector 失败 (非关键): %s", exc)
-
-        # Dead characters: from previous chapters' actual_summaries
-        dead_chars_section = ""
-        try:
-            from src.novel.services.continuity_service import ContinuityService
-            _svc = ContinuityService()
-            _tmp_brief = {"forbidden_breaks": []}
-            # Extract protagonist names from novel data to avoid false-positives
-            _novel_for_chars = (fm.load_novel(novel_id) if fm and novel_id else {}) or {}
-            _all_chars = _novel_for_chars.get("characters", [])
-            _proto_names = ContinuityService._extract_protagonist_names(_all_chars)
-            _svc._extract_dead_characters(
-                _tmp_brief,
-                outline_data.get("chapters", []),
-                ch_num,
-                protagonist_names=_proto_names,
-            )
-            if _tmp_brief["forbidden_breaks"]:
-                dead_chars_section = (
-                    "\n## 已死亡/已离场角色（禁止当作活人使用）\n"
-                    + "\n".join(f"- {x}" for x in _tmp_brief["forbidden_breaks"])
-                    + "\n"
-                )
-        except Exception as exc:
-            log.debug("规划阶段死亡检测失败 (非关键): %s", exc)
-
-        # Anti-repetition: events already planned in this batch
-        batch_ctx = state.get("_batch_planned_context", [])
-        batch_section = ""
-        if batch_ctx:
-            batch_section = "\n已规划章节（不要重复这些事件）:\n" + "\n".join(batch_ctx)
-
-        # Detect scene repetition by analyzing recent chapter titles
-        scene_repetition_warning = ""
-        recent_titles = []
-        for ch in outline_data.get("chapters", []):
-            cn = ch.get("chapter_number", 0)
-            if 0 < cn < ch_num and cn >= ch_num - 5:
-                t = ch.get("title", "")
-                if t:
-                    recent_titles.append(t)
-        # Check single-char overlap (e.g., '矿' appearing in 3+ recent titles)
-        if len(recent_titles) >= 3:
-            from collections import Counter
-            char_counts: dict = {}
-            for t in recent_titles[-5:]:
-                for ch in set(t):
-                    if '\u4e00' <= ch <= '\u9fa5':
-                        char_counts[ch] = char_counts.get(ch, 0) + 1
-            common = [c for c, n in char_counts.items() if n >= 3]
-            if common:
-                scene_repetition_warning = (
-                    f"\n## ⚠️ 场景重复警告 ⚠️\n"
-                    f"最近 5 章标题中「{','.join(common)}」相关字符出现 3 次以上。\n"
-                    f"本章必须强制切换到完全不同的场景/视角/冲突类型，不允许再写：\n"
-                    f"- 包含「{','.join(common)}」相关元素的场景\n"
-                    f"- 与前几章相同的事件类型（守矿/立威/查内鬼/迎敌等）\n"
-                    f"必须开拓新地点、新角色互动或新势力冲突。\n"
-                )
-
-        prompt = f"""请为第{ch_num}章（共{total_chapters}章）补全详细大纲。
-
-{f"主线信息: 主角目标={main_storyline.get('protagonist_goal', '')}, 核心冲突={main_storyline.get('core_conflict', '')}" if main_storyline else ""}
-{volume_info}
-{director_section}
-{dead_chars_section}
-{scene_repetition_warning}
-前文概要（注意区分"大纲目标"和"实际结尾"——以实际结尾为准）:
-{recent_context}
-{batch_section}
-
-【重要约束 — 必须严格遵守】
-1. 仔细阅读上方"实际结尾"，本章必须从那里接续，推进到新的情节
-2. 前面章节已完成的事件（如制度落地、内鬼抓获、矿道封锁等）严禁重复
-3. 本章必须让故事产生实质性进展，不能在同一场景重复同样的事
-4. 标题必须具体且与最近 5 章不同，不能用"第N章"格式
-5. 已死亡角色（见上方列表）严禁作为活人活动；其势力名称作为帮派指代时也应改用"余部/残部/旧部"形式
-6. 严格遵守"全局导演视角"中的阶段指引
-7. ⚠️ 如果上方有"场景重复警告"，必须强制切换场景，不接受任何借口
-8. 当卷已进入新阶段（如从卷一进入卷二），必须开启全新主题，不继续写卷一的残留情节
-
-请严格按 JSON 格式返回:
-{{
-  "title": "具体的章节标题（不要用'第N章'这种格式）",
-  "goal": "本章要推进的核心目标（一句话）",
-  "key_events": ["关键事件1", "关键事件2", "关键事件3"],
-  "mood": "蓄力/小爽/大爽/过渡/虐心/反转/日常（选一个）",
-  "chapter_summary": "本章概要（2-3句话）"
-}}"""
-
-        try:
-            response = llm.chat(
-                messages=[
-                    {"role": "system", "content": "你是一位专业的网文大纲规划师。根据前文和主线信息，为指定章节补全详细大纲。"},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0.7,
-                json_mode=True,
-                max_tokens=1024,
-            )
-
-            from src.novel.utils.json_extract import extract_json_obj
-            result = extract_json_obj(response.content)
-            if result:
-                title = result.get("title") or ch_outline.get("title") or f"第{ch_num}章"
-                goal = result.get("goal") or ch_outline.get("goal") or "承接前文，推进主线"
-                key_events = result.get("key_events") or ch_outline.get("key_events") or ["承接前文"]
-                mood = result.get("mood") or ch_outline.get("mood") or "蓄力"
-                # Validate: ChapterOutline requires min_length=1 for title/goal, and key_events non-empty
-                if not title or title == f"第{ch_num}章":
-                    title = goal[:20] if goal else f"第{ch_num}章·续"
-                if isinstance(key_events, list) and len(key_events) == 0:
-                    key_events = [goal or "推进主线"]
-                # Validate mood is a valid literal
-                valid_moods = {"蓄力", "小爽", "大爽", "过渡", "虐心", "反转", "日常"}
-                if mood not in valid_moods:
-                    mood = "蓄力"
-                ch_outline["title"] = title
-                ch_outline["goal"] = goal
-                ch_outline["key_events"] = key_events
-                ch_outline["mood"] = mood
-                ch_outline["chapter_summary"] = result.get("chapter_summary", "")
-                log.info("第%d章大纲补全成功: 「%s」", ch_num, ch_outline["title"])
-            else:
-                log.warning("第%d章大纲补全失败: LLM 返回无法解析", ch_num)
-                # Set safe defaults so pipeline can still proceed
-                if not ch_outline.get("goal") or ch_outline["goal"] == "待规划":
-                    ch_outline["goal"] = "承接前文，推进主线"
-                if not ch_outline.get("key_events") or ch_outline["key_events"] == ["待规划"]:
-                    ch_outline["key_events"] = ["承接前文"]
-        except Exception as exc:
-            log.warning("第%d章大纲补全异常: %s", ch_num, exc)
-
-        return ch_outline
+        return _outline_ops._fill_placeholder_outline(
+            state, ch_outline, ch_num, workspace=self.workspace
+        )
 
     # ------------------------------------------------------------------
     # resize_novel — change total chapter count
@@ -3840,61 +3020,17 @@ class NovelPipeline:
     ) -> dict:
         """Resize a novel's outline to *new_total* chapters.
 
-        - **Expand** (new_total > current): uses ``_extend_outline()`` to
-          generate additional volume outlines via LLM.
-        - **Shrink** (new_total < current): truncates the outline, keeping
-          only the first *new_total* chapter entries.  Already-written
-          chapter files are **not** deleted (they remain on disk for safety).
-
-        Returns a summary dict with old/new counts.
+        实现见 ``pipeline_ops.outline_ops.resize_novel``。
         """
-        novel_id = Path(project_path).name
-        fm = self._get_file_manager()
-        state = self._load_checkpoint(novel_id)
-        if state is None:
-            raise FileNotFoundError(f"找不到项目检查点: {project_path}")
-
-        outline = state.get("outline")
-        if not outline:
-            raise ValueError("项目大纲不存在")
-
-        chapters = outline.get("chapters", [])
-        old_total = len(chapters)
-
-        if new_total < 1:
-            raise ValueError("目标章节数必须 >= 1")
-
-        if new_total == old_total:
-            return {"novel_id": novel_id, "old_total": old_total, "new_total": old_total, "action": "none"}
-
-        if new_total > old_total:
-            # Expand
-            self._extend_outline(novel_id, state, new_total, progress_callback)
-            action = "expanded"
-        else:
-            # Shrink — truncate outline entries beyond new_total
-            outline["chapters"] = chapters[:new_total]
-            state["outline"] = outline
-            action = "shrunk"
-
-        # Update novel.json
-        novel_data = fm.load_novel_json(novel_id)
-        novel_data["outline"] = state["outline"]
-        novel_data["total_chapters"] = len(state["outline"].get("chapters", []))
-        fm.save_novel_json(novel_id, novel_data)
-
-        # Save checkpoint
-        self._save_checkpoint(novel_id, state)
-
-        final_total = len(state["outline"].get("chapters", []))
-        log.info("小说 %s 章节数调整: %d → %d (%s)", novel_id, old_total, final_total, action)
-
-        return {
-            "novel_id": novel_id,
-            "old_total": old_total,
-            "new_total": final_total,
-            "action": action,
-        }
+        return _outline_ops.resize_novel(
+            project_path,
+            new_total,
+            file_manager=self._get_file_manager(),
+            load_checkpoint=self._load_checkpoint,
+            save_checkpoint=self._save_checkpoint,
+            extend_outline=self._extend_outline,
+            progress_callback=progress_callback,
+        )
 
     # ------------------------------------------------------------------
     # Outline extension (volume-based generation for long novels)
@@ -3909,147 +3045,26 @@ class NovelPipeline:
     ) -> None:
         """Extend the outline to cover up to *target_chapter*.
 
-        For long novels whose initial outline only covers the first volume,
-        this method dynamically generates chapter outlines for subsequent
-        volumes using ``NovelDirector.generate_volume_outline``.
-
-        The *state* dict is mutated in-place (outline.chapters extended) and
-        the checkpoint + novel.json are saved after each volume expansion.
+        实现见 ``pipeline_ops.outline_ops._extend_outline``
+        （原地扩展 state["outline"] 并逐卷落盘）。
         """
-        from src.novel.agents.novel_director import NovelDirector, _CHAPTERS_PER_VOLUME
-        from src.llm.llm_client import create_llm_client
-
-        llm_config = get_stage_llm_config(state, "outline_generation")
-        llm = create_llm_client(llm_config)
-        director = NovelDirector(llm)
-        fm = self._get_file_manager()
-
-        outline = state.get("outline", {})
-        chapters = outline.get("chapters", [])
-        outline_max = max(
-            (ch.get("chapter_number", 0) for ch in chapters), default=0
+        _outline_ops._extend_outline(
+            novel_id,
+            state,
+            target_chapter,
+            file_manager=self._get_file_manager(),
+            save_checkpoint=self._save_checkpoint,
+            progress_callback=progress_callback,
         )
-        chapters_per_volume = _CHAPTERS_PER_VOLUME
-
-        while outline_max < target_chapter:
-            # Determine which volume to generate next.
-            # outline_max is the highest chapter number we already have.
-            # E.g. outline_max=30 with 30 chapters/vol means volume 1 is
-            # complete, so the next volume is 2.
-            current_volume = ((outline_max - 1) // chapters_per_volume) + 1 if outline_max > 0 else 0
-            next_volume = current_volume + 1
-
-            if progress_callback:
-                progress_callback(
-                    0.0,
-                    f"正在生成第{next_volume}卷大纲 (第{outline_max + 1}章起)...",
-                )
-
-            # Build a summary of previously written content
-            previous_summary = self._build_previous_summary(
-                novel_id, fm, outline_max
-            )
-
-            # Load full novel data so the director can see world/character info
-            novel_data = fm.load_novel(novel_id) or {}
-            # Ensure the latest outline is in novel_data (state may be more recent)
-            novel_data["outline"] = outline
-
-            # Generate new volume outline
-            new_chapters = director.generate_volume_outline(
-                novel_data=novel_data,
-                volume_number=next_volume,
-                previous_summary=previous_summary,
-            )
-
-            # --- Auto-generate milestones for the new volume ---
-            try:
-                # Find the volume dict for next_volume
-                _vol_for_ms = None
-                for _v in outline.get("volumes", []):
-                    if _v.get("volume_number") == next_volume:
-                        _vol_for_ms = _v
-                        break
-                if _vol_for_ms is None:
-                    # Build minimal volume dict from new_chapters
-                    _nc_nums = [c.get("chapter_number", 0) for c in new_chapters]
-                    _vol_for_ms = {
-                        "volume_number": next_volume,
-                        "title": f"第{next_volume}卷",
-                        "start_chapter": min(_nc_nums) if _nc_nums else outline_max + 1,
-                        "end_chapter": max(_nc_nums) if _nc_nums else outline_max + chapters_per_volume,
-                    }
-                if not _vol_for_ms.get("narrative_milestones"):
-                    _ms = director.generate_volume_milestones(
-                        volume=_vol_for_ms,
-                        chapter_outlines=new_chapters,
-                        genre=novel_data.get("genre", ""),
-                    )
-                    if _ms:
-                        _vol_for_ms["narrative_milestones"] = _ms
-                        # Update in outline volumes list (or append if not found)
-                        _ms_found = False
-                        for _vi, _vv in enumerate(outline.get("volumes", [])):
-                            if _vv.get("volume_number") == next_volume:
-                                outline["volumes"][_vi] = _vol_for_ms
-                                _ms_found = True
-                                break
-                        if not _ms_found:
-                            outline.setdefault("volumes", []).append(_vol_for_ms)
-                        log.info("卷%d 自动生成 %d 个里程碑", next_volume, len(_ms))
-            except Exception as exc:
-                log.warning("卷%d 里程碑自动生成失败 (非关键): %s", next_volume, exc)
-
-            # Append to outline chapters
-            existing_nums = {ch.get("chapter_number", 0) for ch in chapters}
-            for ch_data in new_chapters:
-                ch_num = ch_data.get("chapter_number", 0)
-                if ch_num not in existing_nums:
-                    chapters.append(ch_data)
-                    existing_nums.add(ch_num)
-
-            # Re-sort
-            chapters.sort(key=lambda c: c.get("chapter_number", 0))
-            outline["chapters"] = chapters
-            state["outline"] = outline
-
-            outline_max = max(
-                (ch.get("chapter_number", 0) for ch in chapters), default=0
-            )
-
-            # Persist
-            self._save_checkpoint(novel_id, state)
-            novel_data["outline"] = outline
-            fm.save_novel(novel_id, novel_data)
-
-            log.info("大纲已扩展至第 %d 章 (卷%d)", outline_max, next_volume)
 
     def _build_previous_summary(
         self, novel_id: str, fm: "FileManager", up_to_chapter: int
     ) -> str:
         """Build a concise summary of previously written chapters.
 
-        Reads chapter texts (up to *up_to_chapter*) and condenses each into
-        a short excerpt to stay within reasonable token limits.
+        实现见 ``pipeline_ops.outline_ops._build_previous_summary``。
         """
-        summaries: list[str] = []
-        written_chapters = fm.list_chapters(novel_id)
-        for ch_num in sorted(written_chapters):
-            if ch_num > up_to_chapter:
-                break
-            text = fm.load_chapter_text(novel_id, ch_num)
-            if text:
-                # Take the first ~200 chars as a summary
-                preview = text.replace("\n", " ").strip()[:200]
-                summaries.append(f"第{ch_num}章: {preview}")
-            if len(summaries) >= 30:
-                # Cap to avoid token explosion
-                summaries.append("...（更早章节省略）")
-                break
-
-        if not summaries:
-            return "（尚未生成任何章节）"
-        return "\n".join(summaries)
+        return _outline_ops._build_previous_summary(novel_id, fm, up_to_chapter)
 
     @staticmethod
     def _build_chapter_record(
@@ -4060,199 +3075,20 @@ class NovelPipeline:
     ) -> dict:
         """Build the ch_data dict persisted for a chapter.
 
-        Extracts the quality report from ``state["current_chapter_quality"]`` and
-        merges it into the chapter record. Distinguishes four cases via two
-        orthogonal flags (``rule_checked``, ``scored_by_llm``):
-
-        +-----------------+--------------+---------------+
-        | case            | rule_checked | scored_by_llm |
-        +-----------------+--------------+---------------+
-        | LLM-scored      | True         | True          |
-        | Budget mode     | True         | False         |
-        | Reviewer crash  | False        | False         |
-        | Non-dict report | False        | False         |
-        +-----------------+--------------+---------------+
-
-        ``rule_checked=False`` is the only signal that the reviewer never
-        produced a structured report. Downstream code that wants to re-score
-        a chapter must check this flag, not ``scored_by_llm``.
-
-        The helper is defensive against malformed reviewer output: any field
-        that is not the expected dict type is treated as missing, and the
-        ch_data dict is still built without raising.
+        实现见 ``pipeline_ops.chapter_record._build_chapter_record``。
         """
-        raw_report = state.get("current_chapter_quality")
-        quality_report = raw_report if isinstance(raw_report, dict) else {}
-
-        scores_raw = quality_report.get("scores")
-        scores = scores_raw if isinstance(scores_raw, dict) else {}
-
-        retention_raw = quality_report.get("retention_scores")
-        retention = retention_raw if isinstance(retention_raw, dict) else {}
-
-        rule_check_raw = quality_report.get("rule_check")
-        rule_check = rule_check_raw if isinstance(rule_check_raw, dict) else {}
-
-        # Average only numeric values; silently drop strings/None/etc. so one
-        # bad entry doesn't poison the whole score.
-        quality_score: float | None = None
-        if scores:
-            numeric = [v for v in scores.values() if isinstance(v, (int, float))]
-            if numeric:
-                quality_score = sum(numeric) / len(numeric)
-
-        scenes_raw = state.get("current_scenes")
-        scenes = scenes_raw if isinstance(scenes_raw, list) else []
-
-        return {
-            "chapter_number": ch_num,
-            "title": ch_title,
-            "full_text": chapter_text,
-            "word_count": count_words(chapter_text),
-            "status": "draft",
-            "quality_score": quality_score,
-            "quality_scores": scores or None,
-            "retention_scores": retention or None,
-            "rule_passed": rule_check.get("passed", True),
-            "rule_checked": bool(rule_check),
-            "scored_by_llm": bool(scores),
-            "scenes": scenes,
-        }
-
-    @staticmethod
-    def _extract_character_snapshot(char_name: str, text: str) -> dict[str, str]:
-        """Heuristic: extract character state (location, health, emotion) from chapter text.
-
-        Scans sentences containing *char_name* and matches keyword lists.
-        Prefers later occurrences (closer to chapter end = more current state).
-        """
-        import re
-
-        sentences = re.split(r'[。！？\n]', text)
-        # Collect sentences that mention the character (reversed = last first)
-        relevant = [s for s in reversed(sentences) if char_name in s]
-
-        result: dict[str, str] = {
-            "location": "",
-            "health": "",
-            "emotional_state": "",
-            "power_level": "",
-        }
-
-        _LOCATION_KW = (
-            "客栈", "酒楼", "山洞", "广场", "大殿", "密室", "街道", "城门",
-            "书房", "卧室", "花园", "市集", "学院", "宫殿", "战场", "森林",
-            "河边", "山顶", "谷底", "码头", "府邸", "府中", "院中", "门口",
-            "城中", "城外", "山下", "洞中", "阵前", "殿中", "房间", "帐篷",
-            "城池", "村庄", "小巷", "客房", "厅堂", "密道", "湖边", "崖边",
+        return _chapter_record_ops._build_chapter_record(
+            state, ch_num, ch_title, chapter_text
         )
-        _INJURY_KW = (
-            "重伤", "轻伤", "受伤", "吐血", "昏迷", "中毒", "虚弱",
-            "伤势", "断臂", "失血", "濒死", "瘫倒",
-        )
-        _HEALTHY_KW = ("痊愈", "恢复", "无恙", "康复", "好转")
-        _EMOTION_KW = {
-            "愤怒": ("怒", "暴怒", "愤怒", "恼怒", "大怒"),
-            "悲伤": ("悲", "痛哭", "泪", "哀", "悲伤", "悲痛", "哭泣"),
-            "恐惧": ("恐惧", "害怕", "惊恐", "颤抖", "胆寒"),
-            "喜悦": ("喜", "笑", "高兴", "欣慰", "开心", "大喜"),
-            "焦虑": ("焦虑", "不安", "忧虑", "担忧", "焦急"),
-            "坚定": ("坚定", "决心", "下定决心", "毅然", "义无反顾"),
-            "震惊": ("震惊", "惊讶", "愕然", "大惊", "骇然"),
-            "平静": ("平静", "淡然", "冷静", "从容"),
-        }
-        _POWER_KW = (
-            "突破", "晋级", "进阶", "升级", "觉醒", "领悟", "化神",
-            "筑基", "金丹", "元婴", "渡劫", "飞升", "凝气", "结丹",
-        )
-
-        for sent in relevant:
-            # Location (first match wins since we iterate latest-first)
-            if not result["location"]:
-                for kw in _LOCATION_KW:
-                    if kw in sent:
-                        result["location"] = kw
-                        break
-
-            # Health
-            if not result["health"]:
-                for kw in _INJURY_KW:
-                    if kw in sent:
-                        result["health"] = kw
-                        break
-                if not result["health"]:
-                    for kw in _HEALTHY_KW:
-                        if kw in sent:
-                            result["health"] = kw
-                            break
-
-            # Emotional state
-            if not result["emotional_state"]:
-                for emotion, keywords in _EMOTION_KW.items():
-                    if any(kw in sent for kw in keywords):
-                        result["emotional_state"] = emotion
-                        break
-
-            # Power level changes
-            if not result["power_level"]:
-                for kw in _POWER_KW:
-                    if kw in sent:
-                        result["power_level"] = kw
-                        break
-
-            # Stop early if all filled
-            if all(result.values()):
-                break
-
-        return result
 
     def _generate_actual_summary(self, chapter_text: str, chapter_number: int, title: str, state: dict | None = None) -> str:
         """Generate a brief summary of what actually happened in a chapter.
 
-        Used to backfill the outline so future planning has accurate context
-        instead of relying on the planned goal which may diverge from reality.
+        实现见 ``pipeline_ops.chapter_record._generate_actual_summary``。
         """
-        if not chapter_text or len(chapter_text) < 50:
-            return ""
-
-        from src.llm.llm_client import create_llm_client
-        from src.novel.llm_utils import get_stage_llm_config
-
-        try:
-            llm_config = get_stage_llm_config(state or {}, "outline_generation")
-            llm = create_llm_client(llm_config)
-        except Exception:
-            # Fallback: use last 200 chars as summary
-            return chapter_text[-200:].strip()
-
-        # Use the ending portion for efficiency
-        text_for_summary = chapter_text[-2000:] if len(chapter_text) > 2000 else chapter_text
-
-        try:
-            response = llm.chat(
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "你是一位小说编辑助手。请用2-3句话总结本章实际发生的关键事件、"
-                            "解决了什么问题、留下了什么悬念。重点描述结果而非过程。"
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"第{chapter_number}章「{title}」内容:\n{text_for_summary}\n\n"
-                            f"请总结本章实际发生了什么（2-3句话）:"
-                        ),
-                    },
-                ],
-                temperature=0.3,
-                max_tokens=256,
-            )
-            return response.content.strip() if response.content else ""
-        except Exception:
-            # Fallback
-            return chapter_text[-200:].strip()
+        return _chapter_record_ops._generate_actual_summary(
+            chapter_text, chapter_number, title, state=state
+        )
 
     def _persist_chapter_actual_summary(
         self,
@@ -4266,78 +3102,16 @@ class NovelPipeline:
     ) -> str:
         """生成 actual_summary 并同步到 state.outline + novel.json.outline 两处。
 
-        D4 修复：原主循环只写 state.outline，novel.json 持久化只同步
-        characters/world_setting，导致 novel.json.outline.actual_summary 永远空。
-        重写路径 (apply_feedback / rewrite_affected_chapters / polish_chapters)
-        完全跳过 actual_summary 回填。本 helper 提供统一入口，确保两处一致。
-
-        H2 成本优化（D4 follow-up）：``previous_text`` 显式传入"重写前的原文"。
-        如与 ``chapter_text`` 字节完全相同，跳过 LLM 调用 + outline 写入（沿用
-        现有 actual_summary）。polish 100 章中部分章未实质改动时省 LLM call。
-        主循环新章不传 previous_text，永远生成。
-
-        L1 关于 ``state.outline``：本 helper 仅 in-memory 修改 state.outline；
-        polish/rewrite 路径不会显式 checkpoint state.outline 到磁盘。一致性靠
-        novel.json 的同步写入承担（保存到 ``novel.json.outline``）。callers
-        重启后从 novel.json 重建 state 即可拿到最新 actual_summary。
-
-        失败仅 log warning，不 raise — actual_summary 是辅助字段，缺失不阻塞主流程。
-        返回 summary 字符串（失败或跳过 LLM 返回沿用值；无值时 ""）。
+        实现见 ``pipeline_ops.chapter_record._persist_chapter_actual_summary``。
+        显式把 self 的 ``_generate_actual_summary`` / ``_lookup_actual_summary``
+        作为 callable 传入，保证实例级 patch 继续生效。
         """
-        if not chapter_text or len(chapter_text) < 50:
-            return ""
-        # H2 成本优化：文本未变时不重新生成 LLM summary（直接复用 outline 现值）
-        if previous_text is not None and previous_text == chapter_text:
-            existing = self._lookup_actual_summary(state, fm, novel_id, ch_num)
-            if existing:
-                log.debug(
-                    "第%d章文本未变，跳过 actual_summary 重新生成（沿用现有 %d 字摘要）",
-                    ch_num, len(existing),
-                )
-                return existing
-            # 无现值：仍走 LLM 生成兜底（首次回填路径）
-        try:
-            summary = self._generate_actual_summary(
-                chapter_text, ch_num, title, state=state
-            )
-        except Exception as exc:
-            log.warning("第%d章 actual_summary 生成失败: %s", ch_num, exc)
-            return ""
-        # 防御：_generate_actual_summary 在 mock/异常路径下可能返回非 str
-        # （比如测试里 LLM 是 MagicMock，response.content.strip() 也是 MagicMock）。
-        # 写入 outline 后 save_novel 会触发 JSON 序列化失败 → 直接拒绝。
-        if not isinstance(summary, str) or not summary:
-            return ""
-
-        # 同步到 state.outline
-        if state is not None:
-            outline = state.get("outline") or {}
-            if isinstance(outline, dict):
-                for ch in outline.get("chapters", []) or []:
-                    if isinstance(ch, dict) and ch.get("chapter_number") == ch_num:
-                        ch["actual_summary"] = summary
-                        break
-
-        # 同步到 novel.json.outline。fm.save_novel 内部用 _novel_lock 保护
-        # 单次写；这里不嵌套外层锁（同 fd 重申请会抛 BlockingIOError）。
-        # NOTE: load → mutate → save 仍非原子；与 fm 内其它单点写共享相同
-        # "best-effort 单线程" 假设（pipeline 模块本来就没保护过 outline 写）。
-        # 真并发场景由调用方（CLI / MCP / agent_chat）通过 session 串行规避。
-        try:
-            novel_data = fm.load_novel(novel_id) or {}
-            nd_outline = novel_data.get("outline")
-            if isinstance(nd_outline, dict):
-                for ch in nd_outline.get("chapters", []) or []:
-                    if isinstance(ch, dict) and ch.get("chapter_number") == ch_num:
-                        ch["actual_summary"] = summary
-                        break
-                novel_data["outline"] = nd_outline
-                fm.save_novel(novel_id, novel_data)
-        except Exception as exc:
-            log.warning(
-                "第%d章 actual_summary 持久化到 novel.json 失败: %s", ch_num, exc
-            )
-        return summary
+        return _chapter_record_ops._persist_chapter_actual_summary(
+            fm, novel_id, ch_num, chapter_text, title,
+            state=state, previous_text=previous_text,
+            generate_summary=self._generate_actual_summary,
+            lookup_summary=self._lookup_actual_summary,
+        )
 
     @staticmethod
     def _lookup_actual_summary(
@@ -4348,84 +3122,15 @@ class NovelPipeline:
     ) -> str:
         """查 state.outline → novel.json.outline 顺序找已有 actual_summary。
 
-        H2 成本优化：``_persist_chapter_actual_summary`` 在 previous_text 与
-        chapter_text 相同时调用本方法复用旧值，避免重新调 LLM。
+        实现见 ``pipeline_ops.chapter_record._lookup_actual_summary``。
         """
-        if state is not None:
-            outline = state.get("outline") or {}
-            if isinstance(outline, dict):
-                for ch in outline.get("chapters", []) or []:
-                    if isinstance(ch, dict) and ch.get("chapter_number") == ch_num:
-                        s = ch.get("actual_summary")
-                        if isinstance(s, str) and s:
-                            return s
-                        break
-        try:
-            novel_data = fm.load_novel(novel_id) or {}
-            outline = novel_data.get("outline") or {}
-            if isinstance(outline, dict):
-                for ch in outline.get("chapters", []) or []:
-                    if isinstance(ch, dict) and ch.get("chapter_number") == ch_num:
-                        s = ch.get("actual_summary")
-                        if isinstance(s, str) and s:
-                            return s
-                        break
-        except Exception:
-            pass
-        return ""
+        return _chapter_record_ops._lookup_actual_summary(state, fm, novel_id, ch_num)
 
     @staticmethod
     def _backfill_outline_entry(state: dict, ch_num: int, chapter_text: str) -> None:
         """Update placeholder outline entries with data from generated chapter.
 
-        When the LLM returns fewer chapters than requested during outline
-        generation, missing slots are filled with placeholder data (title=
-        "第N章", goal="待规划"). After a chapter is actually written, this
-        method patches the outline entry so it reflects real content.
-
-        IMPORTANT: Only patches title and chapter_summary. Does NOT overwrite
-        goal or key_events with raw chapter text — doing so would pollute the
-        outline and cause subsequent chapters to repeat the same content.
+        实现见 ``pipeline_ops.chapter_record._backfill_outline_entry``
+        （原地修改 state["outline"]）。
         """
-        outline = state.get("outline")
-        if not outline or not isinstance(outline, dict):
-            return
-        chapters = outline.get("chapters", [])
-        for ch in chapters:
-            if ch.get("chapter_number") != ch_num:
-                continue
-            # Only patch if it's still a placeholder
-            if ch.get("goal") not in ("待规划", ""):
-                return
-
-            # Title: prefer current_chapter_outline's title (from ChapterPlanner)
-            cur_outline = state.get("current_chapter_outline", {})
-            title = cur_outline.get("title", "")
-            # Always sanitize outline-provided titles
-            title = _sanitize_title(title, ch_num) if title else ""
-            if not title or title == f"第{ch_num}章":
-                # Extract a short title from the chapter text
-                title = _extract_title_from_text(chapter_text, ch_num, cur_outline or ch)
-            ch["title"] = title
-
-            # chapter_summary: short preview for display purposes only
-            preview = chapter_text.replace("\n", " ").strip()[:100]
-            ch["chapter_summary"] = preview + ("..." if len(chapter_text) > 100 else "")
-
-            # goal: generate a functional goal, NOT raw text
-            # Use current_chapter_outline goal if available (from _fill_placeholder)
-            cur_goal = cur_outline.get("goal", "")
-            if cur_goal and cur_goal != "待规划":
-                ch["goal"] = cur_goal
-            else:
-                ch["goal"] = f"第{ch_num}章剧情推进"
-
-            # key_events: keep existing if valid, otherwise minimal fallback
-            existing_events = ch.get("key_events", [])
-            if not existing_events or existing_events == ["待规划"]:
-                cur_events = cur_outline.get("key_events", [])
-                if cur_events and cur_events != ["待规划"]:
-                    ch["key_events"] = cur_events
-                else:
-                    ch["key_events"] = [f"第{ch_num}章核心事件"]
-            return
+        _chapter_record_ops._backfill_outline_entry(state, ch_num, chapter_text)
