@@ -565,45 +565,17 @@ class NovelPipeline:
             else:
                 state["main_storyline"] = {}
 
-        # Initialize chapters_text from existing chapters on disk
-        if "chapters_text" not in state:
-            state["chapters_text"] = {}
-        chapters_text = state["chapters_text"]
-        if not chapters_text:
-            from src.novel.storage.file_manager import FileManager as _FM
-            fm_load = _FM(self.workspace)
-            existing_nums = fm_load.list_chapters(novel_id)
-            for ch_n in existing_nums:
-                if ch_n not in chapters_text:
-                    try:
-                        chapters_dir = fm_load._chapters_dir(novel_id)
-                        txt_path = chapters_dir / f"chapter_{ch_n:03d}.txt"
-                        if txt_path.exists():
-                            chapters_text[ch_n] = txt_path.read_text(encoding="utf-8")
-                    except Exception:
-                        pass
-            state["chapters_text"] = chapters_text
+        # Initialize chapters_text from existing chapters in state + disk
+        # (Phase A2: 与 generate_chapters 共用 _init_chapters_text)
+        self._init_chapters_text(state, fm, novel_id)
 
         # Initialize NovelMemory (for continuity service + obligation tracker)
-        try:
-            from src.novel.storage.novel_memory import NovelMemory
-            self.memory = NovelMemory(novel_id, self.workspace)
-        except Exception as exc:
-            log.warning("NovelMemory 初始化失败: %s", exc)
-            self.memory = None
+        self._init_memory(novel_id)
 
         try:
 
             # Initialize narrative control services
-            obligation_tracker = None
-            try:
-                from src.novel.services.obligation_tracker import ObligationTracker
-                if hasattr(self, 'memory') and self.memory and hasattr(self.memory, 'structured_db'):
-                    obligation_tracker = ObligationTracker(self.memory.structured_db)
-                else:
-                    obligation_tracker = ObligationTracker(db=None)
-            except Exception as e:
-                log.warning("ObligationTracker init failed: %s", e)
+            obligation_tracker = self._init_obligation_tracker()
 
             planned_chapters = []
             overdue_debts = 0
@@ -667,25 +639,10 @@ class NovelPipeline:
                 # Generate continuity brief via BriefAssembler (Ledger-first +
                 # inherited rule-based sections). Phase 3 swap — the returned
                 # assembler is stashed on state so ChapterPlanner can reuse it.
+                # (Phase A2: 构造 + generate_brief + format 与 generate_chapters
+                #  共用 _build_continuity_brief)
                 try:
-                    from src.novel.services.brief_assembler import BriefAssembler
-                    _mem = getattr(self, "memory", None)
-                    brief_assembler = BriefAssembler(
-                        db=getattr(_mem, "structured_db", None) if _mem else None,
-                        obligation_tracker=obligation_tracker,
-                        knowledge_graph=getattr(_mem, "knowledge_graph", None) if _mem else None,
-                        ledger=state.get("ledger_store"),
-                    )
-                    continuity_brief = brief_assembler.generate_brief(
-                        chapter_number=ch_num,
-                        chapters=state.get("chapters") or [],
-                        chapter_brief=ch_outline.get("chapter_brief", {}),
-                        story_arcs=state.get("story_arcs", []),
-                        characters=state.get("characters", []),
-                        style_bible=state.get("style_bible"),
-                        current_volume=state.get("current_volume"),
-                    )
-                    state["continuity_brief"] = brief_assembler.format_for_prompt(continuity_brief)
+                    self._build_continuity_brief(state, ch_num, ch_outline, obligation_tracker)
                 except Exception as exc:
                     log.warning("连续性摘要生成失败: %s", exc)
                     state["continuity_brief"] = ""
@@ -761,12 +718,133 @@ class NovelPipeline:
             }
         finally:
             # --- Cleanup: close NovelMemory (mirrors generate_chapters) ---
-            if getattr(self, "memory", None):
-                try:
-                    self.memory.close()
-                except Exception:
-                    pass
-                self.memory = None
+            self._close_memory()
+
+    # ------------------------------------------------------------------
+    # generate_chapters
+    # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # generate / plan 共享初始化 helper（Phase A2）
+    #
+    # 所有 helper 保留在本模块、以 NovelPipeline 方法形式存在：运行时解析
+    # build_chapter_graph / get_stage_llm_config / load_novel_config 等模块级
+    # 名字时仍命中 src.novel.pipeline 命名空间，测试 patch 路径不变。
+    # ------------------------------------------------------------------
+
+    def _init_memory(self, novel_id: str) -> None:
+        """Initialize NovelMemory for *novel_id* (generate / plan 共用)。"""
+        try:
+            from src.novel.storage.novel_memory import NovelMemory
+            self.memory = NovelMemory(novel_id, self.workspace)
+        except Exception as exc:
+            log.warning("NovelMemory 初始化失败: %s", exc)
+            self.memory = None
+
+    def _close_memory(self) -> None:
+        """Close NovelMemory and clear the handle (idempotent)。"""
+        if getattr(self, "memory", None):
+            try:
+                self.memory.close()
+            except Exception:
+                pass
+            self.memory = None
+
+    def _init_chapters_text(self, state: dict, fm: FileManager, novel_id: str) -> None:
+        """Initialize ``state['chapters_text']`` from state metadata + disk.
+
+        generate / plan 共用。已存在的条目不覆盖，只补缺。
+        """
+        if "chapters_text" not in state:
+            state["chapters_text"] = {}
+        _chapters_text_init = state["chapters_text"]
+        # Populate from state["chapters"] metadata dicts (if they carry full_text)
+        for _ch_init in state.get("chapters") or []:
+            _ch_n_init = _ch_init.get("chapter_number")
+            _ch_t_init = _ch_init.get("full_text", "")
+            if _ch_n_init and _ch_t_init and _ch_n_init not in _chapters_text_init:
+                _chapters_text_init[_ch_n_init] = _ch_t_init
+        # Populate from disk for chapters not yet in memory
+        try:
+            _existing_on_disk = fm.list_chapters(novel_id)
+            for _ch_disk_n in _existing_on_disk:
+                if _ch_disk_n not in _chapters_text_init:
+                    _txt = fm.load_chapter_text(novel_id, _ch_disk_n)
+                    if _txt:
+                        _chapters_text_init[_ch_disk_n] = _txt
+        except Exception:
+            pass
+
+    def _init_obligation_tracker(self):
+        """Construct an ObligationTracker bound to memory's structured_db when
+        available (generate / plan 共用)。失败返回 None。"""
+        try:
+            from src.novel.services.obligation_tracker import ObligationTracker
+            if hasattr(self, 'memory') and self.memory and hasattr(self.memory, 'structured_db'):
+                return ObligationTracker(self.memory.structured_db)
+            return ObligationTracker(db=None)  # in-memory fallback
+        except Exception as e:
+            log.warning("ObligationTracker init failed: %s", e)
+            return None
+
+    def _build_continuity_brief(
+        self,
+        state: dict,
+        ch_num: int,
+        ch_outline: dict | None,
+        obligation_tracker,
+        *,
+        chapters: list | None = None,
+        current_volume: int | None = None,
+        novel_data: dict | None = None,
+    ) -> dict:
+        """BriefAssembler 构造 + generate_brief + format_for_prompt（plan / generate 共用）。
+
+        成功时写入 ``state['continuity_brief']`` 并返回结构化 brief；
+        失败抛异常，由调用方决定 fallback（plan 只置空 continuity_brief，
+        generate 还需置空 volume_progress）。
+        """
+        from src.novel.services.brief_assembler import BriefAssembler
+
+        _mem = getattr(self, "memory", None)
+        assembler = BriefAssembler(
+            db=getattr(_mem, "structured_db", None) if _mem else None,
+            obligation_tracker=obligation_tracker,
+            knowledge_graph=getattr(_mem, "knowledge_graph", None) if _mem else None,
+            ledger=state.get("ledger_store"),
+        )
+        brief = assembler.generate_brief(
+            chapter_number=ch_num,
+            chapters=chapters if chapters is not None else (state.get("chapters") or []),
+            chapter_brief=(ch_outline or {}).get("chapter_brief", {}),
+            story_arcs=state.get("story_arcs", []),
+            characters=state.get("characters", []),
+            style_bible=state.get("style_bible"),
+            current_volume=(
+                current_volume if current_volume is not None else state.get("current_volume")
+            ),
+            novel_data=novel_data,
+        )
+        state["continuity_brief"] = assembler.format_for_prompt(brief)
+        return brief
+
+    @staticmethod
+    def _prev_tail_summary(llm, prev_text: str | None) -> str:
+        """前章上下文：LLM 摘要而非生原文（C3 真修 + code review H1/M4，2026-04-26）。
+
+        直接喂上章原文（哪怕 500 字）会诱导 Writer 跨章 verbatim 复读（P0 同源
+        bug），三条 Writer 通道（polish_chapters / apply_feedback /
+        rewrite_affected_chapters）统一走 summarize_previous_tail()：
+        上章末 500 字 → ≤200 字结构化摘要 + 15-char verbatim 后校验。
+        摘要为空时 context 也为空，绝不 fallback 塞生原文。
+        必须取 [-500:] 末尾（truncate_text 从开头切，会喂错输入到 summarizer）。
+        summarizer 用调用栈里现成的 llm（polish/rewrite_affected 是
+        scene_writing 阶段，apply_feedback 是 quality_review，均与 Writer 同
+        client），每章 +1 LLM call ~300 token。
+        """
+        if not prev_text:
+            return ""
+        return summarize_previous_tail(llm, prev_text[-500:])
 
     # ------------------------------------------------------------------
     # generate_chapters
@@ -790,6 +868,119 @@ class NovelPipeline:
 
         Returns:
             Generation summary dict.
+        """
+        ctx = self._prepare_generation_state(
+            project_path, start_chapter, end_chapter, silent, budget_mode, progress_callback,
+        )
+        novel_id = ctx["novel_id"]
+        fm = ctx["fm"]
+        state = ctx["state"]
+        total_chapters = ctx["total_chapters"]
+        end_chapter = ctx["end_chapter"]
+        effective_silent = ctx["effective_silent"]
+        review_interval = ctx["review_interval"]
+        obligation_tracker = ctx["obligation_tracker"]
+        chapter_graph = ctx["chapter_graph"]
+        chapters_generated = ctx["chapters_generated"]
+        consecutive_failures = 0
+
+        try:
+            for ch_num in range(start_chapter, end_chapter + 1):
+                log.info("=== 生成第 %d/%d 章 ===", ch_num, total_chapters)
+
+                ch_outline = self._assemble_chapter_context(ctx, ch_num, progress_callback)
+                if ch_outline is None:
+                    continue
+
+                # Run chapter graph
+                try:
+                    graph_result = chapter_graph.invoke(state)
+                    # Merge graph result back, preserving non-graph-managed fields
+                    # (obligation_tracker, brief_validator, debt_extractor, memory,
+                    #  chapters_text, novel_id, workspace, etc.)
+                    for key, value in graph_result.items():
+                        state[key] = value
+                except Exception as exc:
+                    log.error("第%d章生成失败: %s", ch_num, exc)
+                    state.setdefault("errors", []).append(
+                        {"agent": "pipeline", "message": f"第{ch_num}章生成失败: {exc}"}
+                    )
+                    # Save checkpoint even on failure
+                    self._save_checkpoint(novel_id, state)
+                    consecutive_failures += 1
+                    if consecutive_failures >= 3:
+                        log.error("连续 %d 章生成失败，中止批量生成", consecutive_failures)
+                        break
+                    continue
+
+                # Reset consecutive failure counter on success
+                consecutive_failures = 0
+
+                self._postprocess_generated_chapter(ctx, ch_num, ch_outline)
+
+                # Review pause
+                if (
+                    not effective_silent
+                    and review_interval > 0
+                    and ch_num % review_interval == 0
+                    and ch_num < end_chapter
+                ):
+                    log.info("已生成 %d 章，暂停审核（静默模式可跳过）", ch_num)
+                    # In CLI mode, the caller decides whether to pause
+                    # For now, just log and continue
+
+            # Mark complete if all chapters done
+            if end_chapter >= total_chapters:
+                novel_data = fm.load_novel(novel_id) or {}
+                novel_data["status"] = "completed"
+                fm.save_novel(novel_id, novel_data)
+
+            if progress_callback:
+                progress_callback(1.0, f"章节生成完成 ({len(chapters_generated)}章)")
+
+            errors = state.get("errors", [])
+            if errors:
+                status = "partial"
+            elif chapters_generated:
+                status = "success"
+            else:
+                status = "noop"
+            result = {
+                "status": status,
+                "novel_id": novel_id,
+                "project_path": str(self._novel_dir(novel_id)),
+                "chapters_generated": chapters_generated,
+                "chapters_written": chapters_generated,  # alias
+                "total_generated": len(chapters_generated),
+                "errors": errors,
+            }
+
+            # --- Narrative Control: include debt statistics ---
+            if obligation_tracker:
+                try:
+                    result["debt_statistics"] = obligation_tracker.get_debt_statistics()
+                except Exception:
+                    pass
+
+            return result
+        finally:
+            # --- Cleanup: close NovelMemory（成功/失败/中断路径都执行） ---
+            self._close_memory()
+
+    def _prepare_generation_state(
+        self,
+        project_path: str,
+        start_chapter: int,
+        end_chapter: int | None,
+        silent: bool,
+        budget_mode: bool,
+        progress_callback: Callable[[float, str], None] | None,
+    ) -> dict:
+        """加载校验 + 占位大纲预补全 + 运行环境初始化 + actual_summary 回填。
+
+        Returns:
+            ctx dict，供 generate_chapters 主循环 / _assemble_chapter_context /
+            _postprocess_generated_chapter 共享（state / outline 等引用身份不变）。
         """
         novel_id = Path(project_path).name
         fm = self._get_file_manager()
@@ -887,25 +1078,7 @@ class NovelPipeline:
 
         # Initialize chapters_text from existing chapters in state + disk
         # Must happen BEFORE style bible migration which needs chapter text.
-        if "chapters_text" not in state:
-            state["chapters_text"] = {}
-        _chapters_text_init = state["chapters_text"]
-        # Populate from state["chapters"] metadata dicts (if they carry full_text)
-        for _ch_init in state.get("chapters") or []:
-            _ch_n_init = _ch_init.get("chapter_number")
-            _ch_t_init = _ch_init.get("full_text", "")
-            if _ch_n_init and _ch_t_init and _ch_n_init not in _chapters_text_init:
-                _chapters_text_init[_ch_n_init] = _ch_t_init
-        # Populate from disk for chapters not yet in memory
-        try:
-            _existing_on_disk = fm.list_chapters(novel_id)
-            for _ch_disk_n in _existing_on_disk:
-                if _ch_disk_n not in _chapters_text_init:
-                    _txt = fm.load_chapter_text(novel_id, _ch_disk_n)
-                    if _txt:
-                        _chapters_text_init[_ch_disk_n] = _txt
-        except Exception:
-            pass
+        self._init_chapters_text(state, fm, novel_id)
 
         # --- Style Bible migration (Intervention D) ---
         # If no style_bible exists yet (legacy project), auto-generate one
@@ -956,12 +1129,7 @@ class NovelPipeline:
                 log.warning("风格圣经迁移生成失败（非阻塞）: %s", exc)
 
         # --- Initialize NovelMemory for vector indexing + character snapshots ---
-        try:
-            from src.novel.storage.novel_memory import NovelMemory
-            self.memory = NovelMemory(novel_id, self.workspace)
-        except Exception as exc:
-            log.warning("NovelMemory 初始化失败: %s", exc)
-            self.memory = None
+        self._init_memory(novel_id)
 
         # Phase 2-δ: wire LedgerStore into state so ChapterPlanner (and
         # Reviewer, if enabled) can pull a per-chapter ledger snapshot
@@ -977,8 +1145,6 @@ class NovelPipeline:
             log.warning("LedgerStore 初始化失败 (非关键): %s", exc)
             state["ledger_store"] = None
 
-        chapters_generated = []
-        consecutive_failures = 0
         chapter_graph = build_chapter_graph()
 
         # --- Narrative Control (optional) ---
@@ -986,7 +1152,6 @@ class NovelPipeline:
         debt_extractor = None
         brief_validator = None
         try:
-            from src.novel.services.obligation_tracker import ObligationTracker
             from src.novel.services.debt_extractor import DebtExtractor
             from src.novel.tools.brief_validator import BriefValidator
             from src.llm.llm_client import create_llm_client
@@ -995,10 +1160,7 @@ class NovelPipeline:
             llm = create_llm_client(llm_config)
 
             # Use memory's structured_db if available
-            if hasattr(self, 'memory') and self.memory and hasattr(self.memory, 'structured_db'):
-                obligation_tracker = ObligationTracker(self.memory.structured_db)
-            else:
-                obligation_tracker = ObligationTracker(db=None)  # in-memory fallback
+            obligation_tracker = self._init_obligation_tracker()
 
             debt_extractor = DebtExtractor(llm)
             brief_validator = BriefValidator(llm)
@@ -1036,689 +1198,651 @@ class NovelPipeline:
         except Exception as exc:
             log.warning("自动补全 actual_summary 失败: %s", exc)
 
-        for ch_num in range(start_chapter, end_chapter + 1):
-            log.info("=== 生成第 %d/%d 章 ===", ch_num, total_chapters)
-
-            # Report progress
-            if progress_callback:
-                total_in_batch = end_chapter - start_chapter + 1
-                done_in_batch = ch_num - start_chapter
-                pct = done_in_batch / total_in_batch
-                progress_callback(pct, f"正在生成第{ch_num}/{total_chapters}章...")
-
-            # --- Narrative Control: escalate overdue debts ---
-            if obligation_tracker:
-                try:
-                    escalated = obligation_tracker.escalate_debts(ch_num)
-                    if escalated > 0:
-                        log.info("Escalated %d overdue debts for chapter %d", escalated, ch_num)
-                except Exception:
-                    pass
-
-            # Set up current chapter in state
-            ch_outline = self._get_chapter_outline(outline, ch_num)
-            if ch_outline is None:
-                log.warning("第%d章大纲不存在，跳过", ch_num)
-                continue
-
-            # Detect placeholder outline and fill it via LLM before proceeding
-            if self._is_placeholder_outline(ch_outline):
-                log.info("第%d章大纲为占位符，自动补全中...", ch_num)
-                ch_outline = self._fill_placeholder_outline(state, ch_outline, ch_num)
-                # Update outline in state so downstream nodes see the filled version
-                for i, ch in enumerate(outline.get("chapters", [])):
-                    if ch.get("chapter_number") == ch_num:
-                        outline["chapters"][i] = ch_outline
-                        break
-
-            # After fill attempt, verify the outline is no longer a placeholder
-            if self._is_placeholder_outline(ch_outline):
-                log.error(
-                    "第%d章大纲补全失败且仍为占位符，跳过生成以避免低质量输出",
-                    ch_num,
-                )
-                state.setdefault("errors", []).append({
-                    "agent": "pipeline",
-                    "message": f"第{ch_num}章大纲为占位符且补全失败，已跳过",
-                })
-                continue
-
-            # Detect stale outline and regenerate
-            if not self._is_placeholder_outline(ch_outline) and self._is_stale_outline(ch_outline, ch_num, state):
-                log.info("第%d章大纲已陈旧（引用过时上下文），自动重新规划...", ch_num)
-                ch_outline = self._fill_placeholder_outline(state, ch_outline, ch_num)
-                for i, ch in enumerate(outline.get("chapters", [])):
-                    if ch.get("chapter_number") == ch_num:
-                        outline["chapters"][i] = ch_outline
-                        break
-
-            state["current_chapter"] = ch_num
-            state["current_chapter_outline"] = ch_outline
-            state["current_chapter_text"] = None
-            state["current_chapter_quality"] = None
-            state["current_scenes"] = None
-
-            # --- Narrative Control: pass services to state ---
-            state["obligation_tracker"] = obligation_tracker
-            state["brief_validator"] = brief_validator
-            state["debt_extractor"] = debt_extractor
-            # Pass memory info for state_writeback (not the object itself — unpicklable)
-            state["novel_id"] = novel_id
-            state["workspace"] = self.workspace
-
-            # --- Narrative Control: generate debt summary for Writer ---
-            if obligation_tracker:
-                try:
-                    state["debt_summary"] = obligation_tracker.get_summary_for_writer(ch_num)
-                except Exception:
-                    state["debt_summary"] = ""
-            else:
-                state["debt_summary"] = ""
-
-            # --- Narrative Control: volume settlement + arc progression ---
-            if obligation_tracker:
-                try:
-                    from src.novel.services.volume_settlement import VolumeSettlement
-
-                    outline_data = state.get("outline", {})
-                    vs = VolumeSettlement(
-                        db=self.memory.structured_db if getattr(self, "memory", None) and getattr(self.memory, "structured_db", None) else None,
-                        outline=outline_data if isinstance(outline_data, dict) else {},
-                    )
-
-                    # Advance arc phases
-                    arc_changes = vs.advance_arc_phases(ch_num)
-                    if arc_changes:
-                        log.info(
-                            "弧线推进: %s",
-                            [f"{a['name']}: {a['old_phase']}→{a['new_phase']}" for a in arc_changes],
-                        )
-
-                    # Check volume settlement
-                    settlement = vs.get_settlement_brief(ch_num)
-                    if settlement.get("is_settlement_zone"):
-                        # Append settlement prompt to debt_summary
-                        existing_debt = state.get("debt_summary", "")
-                        arc_prompt = vs.get_arc_prompt(ch_num)
-                        state["debt_summary"] = "\n\n".join(
-                            filter(None, [existing_debt, settlement["settlement_prompt"], arc_prompt])
-                        )
-                        log.info(
-                            "卷末收束模式: %d个必须解决, %d个建议解决",
-                            len(settlement.get("must_resolve", [])),
-                            len(settlement.get("should_resolve", [])),
-                        )
-                    else:
-                        # Still add arc prompt even outside settlement zone
-                        arc_prompt = vs.get_arc_prompt(ch_num)
-                        if arc_prompt:
-                            existing_debt = state.get("debt_summary", "")
-                            state["debt_summary"] = "\n\n".join(
-                                filter(None, [existing_debt, arc_prompt])
-                            )
-                except Exception as exc:
-                    log.warning("叙事控制扩展失败: %s", exc)
-
-            # --- Narrative Control: add chapter_brief to state (Task 6.3) ---
-            if ch_outline:
-                state["current_chapter_brief"] = ch_outline.get("chapter_brief", {})
-            else:
-                state["current_chapter_brief"] = {}
-
-            # --- Narrative Control: generate continuity brief (BriefAssembler) ---
-            try:
-                from src.novel.services.brief_assembler import BriefAssembler
-
-                _mem = getattr(self, "memory", None)
-                continuity_svc = BriefAssembler(
-                    db=getattr(_mem, "structured_db", None) if _mem else None,
-                    obligation_tracker=obligation_tracker,
-                    knowledge_graph=getattr(_mem, "knowledge_graph", None) if _mem else None,
-                    ledger=state.get("ledger_store"),
-                )
-                # Ensure chapters have full_text for continuity extraction
-                _chapters_for_brief = []
-                _chapters_text = state.get("chapters_text", {})
-                for _bch in (state.get("chapters") or []):
-                    _bch_copy = dict(_bch)
-                    if not _bch_copy.get("full_text"):
-                        _bch_copy["full_text"] = _chapters_text.get(
-                            _bch_copy.get("chapter_number", 0), ""
-                        )
-                    _chapters_for_brief.append(_bch_copy)
-
-                # Compute current_volume from chapter number and outline
-                _current_volume = self._chapter_to_volume(ch_num, outline)
-                state["current_volume"] = _current_volume
-
-                # Load novel_data for milestone tracking (Intervention A)
-                _novel_data_for_milestones = None
-                try:
-                    _novel_data_for_milestones = fm.load_novel(novel_id)
-                except Exception:
-                    pass
-                # Expose to ChapterPlanner via state (Phase 3: replace stub
-                # {"characters": state["characters"]} with real novel_data).
-                state["novel_data"] = _novel_data_for_milestones or {}
-
-                # --- Auto-generate milestones if current volume has none ---
-                if _novel_data_for_milestones and _current_volume:
-                    try:
-                        _outline_for_ms = _novel_data_for_milestones.get("outline", {})
-                        for _vol_ms in _outline_for_ms.get("volumes", []):
-                            if _vol_ms.get("volume_number") == _current_volume:
-                                if not _vol_ms.get("narrative_milestones"):
-                                    from src.novel.agents.novel_director import NovelDirector as _ND
-                                    _llm_ms_cfg = get_stage_llm_config(state, "outline_generation")
-                                    from src.llm.llm_client import create_llm_client
-                                    _llm_ms = create_llm_client(_llm_ms_cfg)
-                                    _nd_ms = _ND(_llm_ms)
-                                    _vol_chapters = [
-                                        c for c in _outline_for_ms.get("chapters", [])
-                                        if c.get("chapter_number", 0) >= _vol_ms.get("start_chapter", 0)
-                                        and c.get("chapter_number", 0) <= _vol_ms.get("end_chapter", 999)
-                                    ]
-                                    _new_ms = _nd_ms.generate_volume_milestones(
-                                        volume=_vol_ms,
-                                        chapter_outlines=_vol_chapters,
-                                        genre=state.get("genre", ""),
-                                    )
-                                    if _new_ms:
-                                        _vol_ms["narrative_milestones"] = _new_ms
-                                        fm.save_novel(novel_id, _novel_data_for_milestones)
-                                        log.info("卷%d 首章自动生成 %d 个里程碑", _current_volume, len(_new_ms))
-                                break
-                    except Exception as exc:
-                        log.warning("首章里程碑自动生成失败 (非关键): %s", exc)
-
-                continuity_brief = continuity_svc.generate_brief(
-                    chapter_number=ch_num,
-                    chapters=_chapters_for_brief,
-                    chapter_brief=ch_outline.get("chapter_brief", {}),
-                    story_arcs=state.get("story_arcs", []),
-                    characters=state.get("characters", []),
-                    style_bible=state.get("style_bible"),
-                    current_volume=_current_volume,
-                    novel_data=_novel_data_for_milestones,
-                )
-                state["continuity_brief"] = continuity_svc.format_for_prompt(continuity_brief)
-
-                # Store structured volume_progress for ChapterPlanner (Intervention A)
-                state["volume_progress"] = continuity_brief.get("volume_progress", {})
-            except Exception as exc:
-                log.warning("连续性摘要生成失败: %s", exc)
-                state["continuity_brief"] = ""
-                state["volume_progress"] = {}
-
-            # --- Global Director: whole-book directorial guidance ---
-            try:
-                from src.novel.services.global_director import GlobalDirector
-                novel_data_for_dir = fm.load_novel(novel_id) or {}
-                director = GlobalDirector(novel_data_for_dir, outline)
-                # Build recent_summaries for repetition detection
-                recent_summaries = []
-                for _och in outline.get("chapters", []):
-                    _ocn = _och.get("chapter_number", 0)
-                    if _ocn > 0 and _ocn < ch_num:
-                        recent_summaries.append({
-                            "chapter_number": _ocn,
-                            "title": _och.get("title", ""),
-                            "actual_summary": _och.get("actual_summary", ""),
-                        })
-                director_brief = director.analyze(ch_num, recent_summaries[-5:])
-                director_prompt = director.format_for_prompt(director_brief)
-                if director_prompt:
-                    # Append to continuity_brief so Writer sees it
-                    existing = state.get("continuity_brief", "")
-                    state["continuity_brief"] = (
-                        existing + "\n\n" + director_prompt if existing else director_prompt
-                    )
-            except Exception as exc:
-                log.warning("全局导演分析失败: %s", exc)
-
-            # --- Character Arc Tracker: per-character growth state ---
-            try:
-                from src.novel.services.character_arc_tracker import CharacterArcTracker
-                arc_tracker = state.get("_arc_tracker")
-                if arc_tracker is None:
-                    arc_tracker = CharacterArcTracker()
-                    # Restore from outline if persisted
-                    persisted = (fm.load_novel(novel_id) or {}).get("character_arc_states", {})
-                    if persisted:
-                        arc_tracker.from_dict({"states": persisted})
-                    state["_arc_tracker"] = arc_tracker
-
-                # Share the canonical tracker with LedgerStore so
-                # snapshot_for_chapter()/list_character_arcs() see the same
-                # arc states. LedgerStore's own lazy default has no restore
-                # path and would otherwise stay empty forever (dual-source
-                # bug). Idempotent — re-assigns the same instance per chapter.
-                _ledger_for_arc = state.get("ledger_store")
-                if _ledger_for_arc is not None:
-                    _ledger_for_arc.character_arc_tracker = arc_tracker
-
-                # Get characters that will appear in this chapter
-                involved_names = ch_outline.get("involved_characters", []) if ch_outline else []
-                if not involved_names:
-                    involved_names = [c.get("name", "") for c in state.get("characters", [])]
-                arc_prompt = arc_tracker.format_for_prompt(involved_names, ch_num)
-                if arc_prompt:
-                    existing = state.get("continuity_brief", "")
-                    state["continuity_brief"] = (
-                        existing + "\n\n" + arc_prompt if existing else arc_prompt
-                    )
-            except Exception as exc:
-                log.warning("角色弧线追踪失败: %s", exc)
-
-            # --- Milestone enforcement: inject hard constraint before graph runs ---
-            _vp = state.get("volume_progress", {})
-            if _vp.get("progress_health") == "critical":
-                _overdue_descs = _vp.get("milestones_overdue", [])
-                if _overdue_descs:
-                    _enforce_text = (
-                        "\n\n## 【强制里程碑约束 — 系统级，不可忽略】\n"
-                        f"以下里程碑已逾期，本章**必须**安排至少一个场景直接推进：\n"
-                    )
-                    for _od in _overdue_descs[:3]:
-                        _enforce_text += f"  - {_od}\n"
-                    _enforce_text += (
-                        "ChapterPlanner 必须将第一个场景设定为推进上述里程碑。\n"
-                        "Writer 必须在该场景中产出实质性进展，不能仅提及。\n"
-                    )
-                    # Inject into both debt_summary (ChapterPlanner reads) and continuity_brief (Writer reads)
-                    state["debt_summary"] = (state.get("debt_summary", "") or "") + _enforce_text
-                    state["continuity_brief"] = (state.get("continuity_brief", "") or "") + _enforce_text
-                    log.warning(
-                        "里程碑强制约束注入: %d 个逾期里程碑写入 ChapterPlanner+Writer 约束",
-                        len(_overdue_descs[:3]),
-                    )
-
-            # Run chapter graph
-            try:
-                graph_result = chapter_graph.invoke(state)
-                # Merge graph result back, preserving non-graph-managed fields
-                # (obligation_tracker, brief_validator, debt_extractor, memory,
-                #  chapters_text, novel_id, workspace, etc.)
-                for key, value in graph_result.items():
-                    state[key] = value
-            except Exception as exc:
-                log.error("第%d章生成失败: %s", ch_num, exc)
-                state.setdefault("errors", []).append(
-                    {"agent": "pipeline", "message": f"第{ch_num}章生成失败: {exc}"}
-                )
-                # Save checkpoint even on failure
-                self._save_checkpoint(novel_id, state)
-                consecutive_failures += 1
-                if consecutive_failures >= 3:
-                    log.error("连续 %d 章生成失败，中止批量生成", consecutive_failures)
-                    break
-                continue
-
-            # Reset consecutive failure counter on success
-            consecutive_failures = 0
-
-            # Save chapter
-            chapter_text = state.get("current_chapter_text", "")
-            # Guard: reject chapter text that is raw tool-call JSON
-            if chapter_text and chapter_text.strip().startswith(
-                ('{"thinking"', '{"tool"', '{"draft_preview"')
-            ):
-                log.error(
-                    "第%d章文本包含原始工具调用JSON，跳过保存", ch_num
-                )
-                chapter_text = ""
-            if chapter_text:
-                # Get title: prefer revised outline title, fallback to extraction
-                revised_outline = state.get("current_chapter_outline", ch_outline)
-                _outline_for_title = (
-                    revised_outline
-                    if isinstance(revised_outline, dict)
-                    else ch_outline if isinstance(ch_outline, dict) else None
-                )
-                ch_title = _outline_for_title.get("title", "") if _outline_for_title else ""
-                # Always sanitize outline-provided titles
-                ch_title = _sanitize_title(ch_title, ch_num) if ch_title else ""
-                if not ch_title or ch_title == f"第{ch_num}章":
-                    ch_title = _extract_title_from_text(
-                        chapter_text, ch_num, _outline_for_title
-                    )
-
-                # Uniqueness: avoid identical titles across previously
-                # generated chapters in this run. If a collision occurs,
-                # append a differentiator derived from the chapter number.
-                if ch_title and ch_title != f"第{ch_num}章":
-                    existing_titles = {
-                        (ch_prev.get("title") or "").strip()
-                        for ch_prev in (state.get("chapters") or [])
-                        if ch_prev.get("chapter_number") != ch_num
-                    }
-                    if ch_title in existing_titles:
-                        differentiated = f"{ch_title}·续"
-                        if differentiated in existing_titles:
-                            differentiated = f"{ch_title}·其{ch_num}"
-                        log.info(
-                            "第%d章标题与已有章节重复，已重命名：%s → %s",
-                            ch_num, ch_title, differentiated,
-                        )
-                        ch_title = differentiated
-
-                # --- Hook evaluation (Phase 2-δ: absorbed into ChapterPlanner) ---
-                # Post-hoc rewrite path removed: ChapterPlanner plans the
-                # end-hook up-front via ``brief.end_hook`` so the old
-                # HookGenerator.generate_hook path is redundant.  We keep
-                # a cheap log-only quality signal for observability.
-                try:
-                    from src.novel.agents.chapter_planner import ChapterPlanner
-
-                    eval_result = ChapterPlanner.evaluate_hook(chapter_text)
-                    if eval_result.get("needs_improvement"):
-                        log.info(
-                            "第%d章结尾较弱 (评分%d, 类型%s)",
-                            ch_num,
-                            eval_result.get("score", 0),
-                            eval_result.get("hook_type", "?"),
-                        )
-                except Exception as exc:
-                    log.warning("钩子评估失败 (非关键): %s", exc)
-
-                # --- Surgical dedup: strip intra-chapter dialogue echo runs ---
-                try:
-                    from src.novel.services.dedup_dialogue import (
-                        strip_intra_chapter_dialogue_repeats,
-                        strip_repeated_paragraph_blocks,
-                    )
-                    chapter_text = strip_intra_chapter_dialogue_repeats(chapter_text)
-                    # 段落整块重复（章节收束拼接 bug 导致的"章末复读"）
-                    chapter_text = strip_repeated_paragraph_blocks(chapter_text)
-                except Exception as exc:
-                    log.warning("章内去重失败 (非关键): %s", exc)
-
-                ch_data = self._build_chapter_record(
-                    state=state,
-                    ch_num=ch_num,
-                    ch_title=ch_title,
-                    chapter_text=chapter_text,
-                )
-                fm.save_chapter(novel_id, ch_num, ch_data)
-
-                # Backfill outline for placeholder chapters
-                self._backfill_outline_entry(state, ch_num, chapter_text)
-
-                # Validate transition from previous chapter
-                if ch_num > 1:
-                    try:
-                        prev_text = state.get("chapters_text", {}).get(ch_num - 1, "")
-                        if not prev_text:
-                            from src.novel.storage.file_manager import FileManager
-                            _fm_t = FileManager(self.workspace)
-                            prev_text = _fm_t.load_chapter_text(novel_id, ch_num - 1) or ""
-
-                        if prev_text and chapter_text:
-                            prev_ending = prev_text.strip()[-200:]
-                            cur_opening = chapter_text.strip()[:200]
-                            # Simple heuristic: check if opening references previous ending
-                            # Extract key nouns from prev_ending (3+ char Chinese words)
-                            import re
-                            prev_keywords = set(re.findall(r'[\u4e00-\u9fa5]{3,}', prev_ending))
-                            cur_keywords = set(re.findall(r'[\u4e00-\u9fa5]{3,}', cur_opening))
-                            common = prev_keywords & cur_keywords
-                            if not common and len(prev_keywords) > 3:
-                                log.warning(
-                                    "第%d章衔接警告: 开头与上章结尾无共同关键词 (上章末尾: %s...)",
-                                    ch_num, prev_ending[:50]
-                                )
-                                state.setdefault("decisions", []).append({
-                                    "step": "transition_check",
-                                    "decision": f"第{ch_num}章可能存在衔接问题",
-                                    "reason": f"开头未引用上章结尾的关键元素",
-                                })
-                    except Exception as exc:
-                        log.debug("衔接验证失败 (非关键): %s", exc)
-
-                # D4: 同步 actual_summary 到 state.outline + novel.json.outline
-                actual_summary = self._persist_chapter_actual_summary(
-                    fm, novel_id, ch_num, chapter_text, ch_title, state=state
-                )
-
-                # Update character arc tracker from this chapter's events
-                try:
-                    arc_tracker = state.get("_arc_tracker")
-                    if arc_tracker is not None and actual_summary:
-                        arc_tracker.update_from_chapter(
-                            chapter_number=ch_num,
-                            actual_summary=actual_summary,
-                            characters=state.get("characters", []),
-                        )
-                        # Persist arc states to novel.json
-                        try:
-                            novel_persist = fm.load_novel(novel_id) or {}
-                            novel_persist["character_arc_states"] = arc_tracker.to_dict()["states"]
-                            fm.save_novel(novel_id, novel_persist)
-                        except Exception:
-                            pass
-                except Exception as exc:
-                    log.warning("第%d章角色弧线更新失败: %s", ch_num, exc)
-
-                # Update chapters list in state (replace stale entry or append)
-                chapters = state.get("chapters") or []
-                replaced = False
-                for i, existing_ch in enumerate(chapters):
-                    if existing_ch.get("chapter_number") == ch_num:
-                        chapters[i] = ch_data
-                        replaced = True
-                        break
-                if not replaced:
-                    chapters.append(ch_data)
-                state["chapters"] = chapters
-
-                # Maintain chapters_text for consistency checker
-                chapters_text = state.get("chapters_text", {})
-                chapters_text[ch_num] = chapter_text
-                state["chapters_text"] = chapters_text
-
-                # Note: character snapshots, world updates, foreshadowing marking
-                # are now handled by the state_writeback node inside the graph.
-
-                # --- Narrative Control: persist state_writeback changes ---
-                # Save updated characters/world_setting back to novel.json
-                try:
-                    novel_persist = fm.load_novel(novel_id) or {}
-                    if state.get("characters"):
-                        novel_persist["characters"] = state["characters"]
-                    if state.get("world_setting"):
-                        novel_persist["world_setting"] = state["world_setting"]
-                    fm.save_novel(novel_id, novel_persist)
-                except Exception as exc:
-                    log.debug("状态回写持久化失败: %s", exc)
-
-                # --- Narrative Control: index chapter for vector consistency check ---
-                if getattr(self, "memory", None):
-                    try:
-                        from src.novel.models.memory import ChapterSummary
-                        from src.novel.tools.chapter_digest import create_digest
-
-                        digest = create_digest(chapter_text)
-                        summary_text = digest.get("digest_text", "") or chapter_text[:500]
-                        # Ensure summary meets ChapterSummary validation (min 50 chars)
-                        if len(summary_text) < 50:
-                            summary_text = chapter_text[:500] if len(chapter_text) >= 50 else chapter_text + "。" * (50 - len(chapter_text))
-
-                        # Extract key events from digest
-                        key_events = digest.get("key_sentences", [])[:5]
-                        if not key_events:
-                            key_events = [summary_text[:100]]
-
-                        summary = ChapterSummary(
-                            chapter=ch_num,
-                            summary=summary_text,
-                            key_events=key_events,
-                        )
-                        self.memory.add_chapter_summary(summary)
-                        self.memory.save()
-                    except Exception as exc:
-                        log.debug("章节向量索引失败: %s", exc)
-
-                # --- Entity extraction (P0: Entity Registry) ---
-                try:
-                    from src.novel.services.entity_service import EntityService
-                    _entity_db = self.memory.structured_db if getattr(self, "memory", None) and getattr(self.memory, "structured_db", None) else None
-                    if _entity_db:
-                        entity_svc = EntityService(_entity_db)
-                        _entity_result = entity_svc.extract_and_register(
-                            chapter_text=chapter_text,
-                            chapter_number=ch_num,
-                            use_llm=False,
-                        )
-                        if _entity_result.get("new_count", 0) > 0:
-                            log.info("第%d章实体提取: %d 新实体, %d 更新", ch_num, _entity_result["new_count"], _entity_result["updated_count"])
-
-                        # 每5章做一次别名清理
-                        if ch_num % 5 == 0:
-                            _merged = entity_svc.merge_aliases(dry_run=False)
-                            if _merged > 0:
-                                log.info("实体别名合并: %d 组", _merged)
-                except Exception as exc:
-                    log.debug("实体提取失败（非阻塞）: %s", exc)
-
-                # --- Foreshadowing graph update (P1) ---
-                try:
-                    if getattr(self, "memory", None) and hasattr(self.memory, "knowledge_graph"):
-                        from src.novel.services.foreshadowing_service import ForeshadowingService
-                        _fs = ForeshadowingService(self.memory.knowledge_graph)
-                        _ch_brief = ch_outline.get("chapter_brief", {}) if ch_outline else {}
-                        _fs.register_planned_foreshadowings(_ch_brief, ch_num)
-
-                        _plants = _ch_brief.get("foreshadowing_plant", [])
-                        _collects = _ch_brief.get("foreshadowing_collect", [])
-                        if _plants or _collects:
-                            _verify = _fs.verify_foreshadowings_in_text(
-                                chapter_text=chapter_text,
-                                chapter_number=ch_num,
-                                planned_plants=_plants if isinstance(_plants, list) else [_plants] if _plants else [],
-                                planned_collects=_collects if isinstance(_collects, list) else [_collects] if _collects else [],
-                            )
-                            if _verify.get("plants_missing"):
-                                log.warning("第%d章伏笔埋设缺失: %s", ch_num, _verify["plants_missing"])
-                            if _verify.get("collects_missing"):
-                                log.warning("第%d章伏笔回收缺失: %s", ch_num, _verify["collects_missing"])
-
-                        self.memory.knowledge_graph.save(str(self._novel_dir(novel_id) / "memory" / "knowledge_graph.json"))
-                except Exception as exc:
-                    log.debug("伏笔图谱更新失败（非阻塞）: %s", exc)
-
-                # --- Milestone Tracking (Intervention A): check completion + overdue ---
-                try:
-                    from src.novel.services.milestone_tracker import MilestoneTracker
-
-                    _novel_data_mt = fm.load_novel(novel_id) or {}
-                    mt = MilestoneTracker(_novel_data_mt)
-                    _completed_ms = mt.check_milestone_completion(
-                        chapter_num=ch_num,
-                        chapter_text=chapter_text,
-                        chapter_summary=actual_summary or None,
-                    )
-                    if _completed_ms:
-                        log.info("Completed milestones at ch%d: %s", ch_num, _completed_ms)
-                    _overdue_ms = mt.mark_overdue_milestones(ch_num)
-                    if _overdue_ms:
-                        log.warning("Overdue milestones at ch%d: %s", ch_num, _overdue_ms)
-
-                    # Persist milestone status changes back to novel.json
-                    if _completed_ms or _overdue_ms:
-                        _novel_data_mt["outline"] = _novel_data_mt.get("outline", {})
-                        _novel_data_mt["outline"]["volumes"] = mt.volumes
-                        fm.save_novel(novel_id, _novel_data_mt)
-                        # Also update in-memory outline so next chapter sees changes
-                        outline["volumes"] = mt.volumes
-
-                    # Volume boundary: settle milestones when last chapter of volume
-                    _cur_vol = mt._get_volume_by_chapter(ch_num)
-                    if _cur_vol and ch_num == _cur_vol.get("end_chapter"):
-                        from src.novel.services.volume_settlement import VolumeSettlement as _VS
-                        _vs = _VS(
-                            db=self.memory.structured_db if getattr(self, "memory", None) and getattr(self.memory, "structured_db", None) else None,
-                            outline=outline if isinstance(outline, dict) else {},
-                        )
-                        _report = _vs.settle_volume_milestones(
-                            volume_number=_cur_vol["volume_number"],
-                            novel_data=_novel_data_mt,
-                        )
-                        if _report:
-                            log.info(
-                                "Volume %d milestone settlement: %s",
-                                _cur_vol["volume_number"],
-                                _report,
-                            )
-                            # Persist settlement report
-                            fm.save_novel(novel_id, _novel_data_mt)
-                            outline["volumes"] = _novel_data_mt.get("outline", {}).get("volumes", outline.get("volumes", []))
-                except Exception as exc:
-                    log.warning("里程碑追踪失败 (非关键): %s", exc)
-
-                chapters_generated.append(ch_num)
-
-            # Update novel metadata
-            novel_data = fm.load_novel(novel_id) or {}
-            novel_data["current_chapter"] = ch_num
-            novel_data["status"] = "generating"
-            fm.save_novel(novel_id, novel_data)
-
-            # Save checkpoint
-            self._save_checkpoint(novel_id, state)
-
-            # Review pause
-            if (
-                not effective_silent
-                and review_interval > 0
-                and ch_num % review_interval == 0
-                and ch_num < end_chapter
-            ):
-                log.info("已生成 %d 章，暂停审核（静默模式可跳过）", ch_num)
-                # In CLI mode, the caller decides whether to pause
-                # For now, just log and continue
-
-        # Mark complete if all chapters done
-        if end_chapter >= total_chapters:
-            novel_data = fm.load_novel(novel_id) or {}
-            novel_data["status"] = "completed"
-            fm.save_novel(novel_id, novel_data)
-
-        if progress_callback:
-            progress_callback(1.0, f"章节生成完成 ({len(chapters_generated)}章)")
-
-        errors = state.get("errors", [])
-        if errors:
-            status = "partial"
-        elif chapters_generated:
-            status = "success"
-        else:
-            status = "noop"
-        result = {
-            "status": status,
+        return {
             "novel_id": novel_id,
-            "project_path": str(self._novel_dir(novel_id)),
-            "chapters_generated": chapters_generated,
-            "chapters_written": chapters_generated,  # alias
-            "total_generated": len(chapters_generated),
-            "errors": errors,
+            "fm": fm,
+            "state": state,
+            "outline": outline,
+            "total_chapters": total_chapters,
+            "start_chapter": start_chapter,
+            "end_chapter": end_chapter,
+            "effective_silent": effective_silent,
+            "review_interval": review_interval,
+            "obligation_tracker": obligation_tracker,
+            "debt_extractor": debt_extractor,
+            "brief_validator": brief_validator,
+            "chapter_graph": chapter_graph,
+            "chapters_generated": [],
         }
 
-        # --- Narrative Control: include debt statistics ---
+    def _assemble_chapter_context(
+        self,
+        ctx: dict,
+        ch_num: int,
+        progress_callback: Callable[[float, str], None] | None,
+    ) -> dict | None:
+        """章节循环内 graph.invoke 之前的上下文装配。
+
+        Returns:
+            本章大纲 dict；返回 None 表示本章应跳过（大纲缺失/占位补全失败）。
+        """
+        novel_id = ctx["novel_id"]
+        fm = ctx["fm"]
+        state = ctx["state"]
+        outline = ctx["outline"]
+        total_chapters = ctx["total_chapters"]
+        start_chapter = ctx["start_chapter"]
+        end_chapter = ctx["end_chapter"]
+        obligation_tracker = ctx["obligation_tracker"]
+        brief_validator = ctx["brief_validator"]
+        debt_extractor = ctx["debt_extractor"]
+
+        # Report progress
+        if progress_callback:
+            total_in_batch = end_chapter - start_chapter + 1
+            done_in_batch = ch_num - start_chapter
+            pct = done_in_batch / total_in_batch
+            progress_callback(pct, f"正在生成第{ch_num}/{total_chapters}章...")
+
+        # --- Narrative Control: escalate overdue debts ---
         if obligation_tracker:
             try:
-                result["debt_statistics"] = obligation_tracker.get_debt_statistics()
+                escalated = obligation_tracker.escalate_debts(ch_num)
+                if escalated > 0:
+                    log.info("Escalated %d overdue debts for chapter %d", escalated, ch_num)
             except Exception:
                 pass
 
-        # --- Cleanup: close NovelMemory ---
-        if getattr(self, "memory", None):
+        # Set up current chapter in state
+        ch_outline = self._get_chapter_outline(outline, ch_num)
+        if ch_outline is None:
+            log.warning("第%d章大纲不存在，跳过", ch_num)
+            return None
+
+        # Detect placeholder outline and fill it via LLM before proceeding
+        if self._is_placeholder_outline(ch_outline):
+            log.info("第%d章大纲为占位符，自动补全中...", ch_num)
+            ch_outline = self._fill_placeholder_outline(state, ch_outline, ch_num)
+            # Update outline in state so downstream nodes see the filled version
+            for i, ch in enumerate(outline.get("chapters", [])):
+                if ch.get("chapter_number") == ch_num:
+                    outline["chapters"][i] = ch_outline
+                    break
+
+        # After fill attempt, verify the outline is no longer a placeholder
+        if self._is_placeholder_outline(ch_outline):
+            log.error(
+                "第%d章大纲补全失败且仍为占位符，跳过生成以避免低质量输出",
+                ch_num,
+            )
+            state.setdefault("errors", []).append({
+                "agent": "pipeline",
+                "message": f"第{ch_num}章大纲为占位符且补全失败，已跳过",
+            })
+            return None
+
+        # Detect stale outline and regenerate
+        if not self._is_placeholder_outline(ch_outline) and self._is_stale_outline(ch_outline, ch_num, state):
+            log.info("第%d章大纲已陈旧（引用过时上下文），自动重新规划...", ch_num)
+            ch_outline = self._fill_placeholder_outline(state, ch_outline, ch_num)
+            for i, ch in enumerate(outline.get("chapters", [])):
+                if ch.get("chapter_number") == ch_num:
+                    outline["chapters"][i] = ch_outline
+                    break
+
+        state["current_chapter"] = ch_num
+        state["current_chapter_outline"] = ch_outline
+        state["current_chapter_text"] = None
+        state["current_chapter_quality"] = None
+        state["current_scenes"] = None
+
+        # --- Narrative Control: pass services to state ---
+        state["obligation_tracker"] = obligation_tracker
+        state["brief_validator"] = brief_validator
+        state["debt_extractor"] = debt_extractor
+        # Pass memory info for state_writeback (not the object itself — unpicklable)
+        state["novel_id"] = novel_id
+        state["workspace"] = self.workspace
+
+        # --- Narrative Control: generate debt summary for Writer ---
+        if obligation_tracker:
             try:
-                self.memory.close()
+                state["debt_summary"] = obligation_tracker.get_summary_for_writer(ch_num)
+            except Exception:
+                state["debt_summary"] = ""
+        else:
+            state["debt_summary"] = ""
+
+        # --- Narrative Control: volume settlement + arc progression ---
+        if obligation_tracker:
+            try:
+                from src.novel.services.volume_settlement import VolumeSettlement
+
+                outline_data = state.get("outline", {})
+                vs = VolumeSettlement(
+                    db=self.memory.structured_db if getattr(self, "memory", None) and getattr(self.memory, "structured_db", None) else None,
+                    outline=outline_data if isinstance(outline_data, dict) else {},
+                )
+
+                # Advance arc phases
+                arc_changes = vs.advance_arc_phases(ch_num)
+                if arc_changes:
+                    log.info(
+                        "弧线推进: %s",
+                        [f"{a['name']}: {a['old_phase']}→{a['new_phase']}" for a in arc_changes],
+                    )
+
+                # Check volume settlement
+                settlement = vs.get_settlement_brief(ch_num)
+                if settlement.get("is_settlement_zone"):
+                    # Append settlement prompt to debt_summary
+                    existing_debt = state.get("debt_summary", "")
+                    arc_prompt = vs.get_arc_prompt(ch_num)
+                    state["debt_summary"] = "\n\n".join(
+                        filter(None, [existing_debt, settlement["settlement_prompt"], arc_prompt])
+                    )
+                    log.info(
+                        "卷末收束模式: %d个必须解决, %d个建议解决",
+                        len(settlement.get("must_resolve", [])),
+                        len(settlement.get("should_resolve", [])),
+                    )
+                else:
+                    # Still add arc prompt even outside settlement zone
+                    arc_prompt = vs.get_arc_prompt(ch_num)
+                    if arc_prompt:
+                        existing_debt = state.get("debt_summary", "")
+                        state["debt_summary"] = "\n\n".join(
+                            filter(None, [existing_debt, arc_prompt])
+                        )
+            except Exception as exc:
+                log.warning("叙事控制扩展失败: %s", exc)
+
+        # --- Narrative Control: add chapter_brief to state (Task 6.3) ---
+        if ch_outline:
+            state["current_chapter_brief"] = ch_outline.get("chapter_brief", {})
+        else:
+            state["current_chapter_brief"] = {}
+
+        # --- Narrative Control: generate continuity brief (BriefAssembler) ---
+        try:
+            # Ensure chapters have full_text for continuity extraction
+            _chapters_for_brief = []
+            _chapters_text = state.get("chapters_text", {})
+            for _bch in (state.get("chapters") or []):
+                _bch_copy = dict(_bch)
+                if not _bch_copy.get("full_text"):
+                    _bch_copy["full_text"] = _chapters_text.get(
+                        _bch_copy.get("chapter_number", 0), ""
+                    )
+                _chapters_for_brief.append(_bch_copy)
+
+            # Compute current_volume from chapter number and outline
+            _current_volume = self._chapter_to_volume(ch_num, outline)
+            state["current_volume"] = _current_volume
+
+            # Load novel_data for milestone tracking (Intervention A)
+            _novel_data_for_milestones = None
+            try:
+                _novel_data_for_milestones = fm.load_novel(novel_id)
             except Exception:
                 pass
-            self.memory = None
+            # Expose to ChapterPlanner via state (Phase 3: replace stub
+            # {"characters": state["characters"]} with real novel_data).
+            state["novel_data"] = _novel_data_for_milestones or {}
 
-        return result
+            # --- Auto-generate milestones if current volume has none ---
+            if _novel_data_for_milestones and _current_volume:
+                try:
+                    _outline_for_ms = _novel_data_for_milestones.get("outline", {})
+                    for _vol_ms in _outline_for_ms.get("volumes", []):
+                        if _vol_ms.get("volume_number") == _current_volume:
+                            if not _vol_ms.get("narrative_milestones"):
+                                from src.novel.agents.novel_director import NovelDirector as _ND
+                                _llm_ms_cfg = get_stage_llm_config(state, "outline_generation")
+                                from src.llm.llm_client import create_llm_client
+                                _llm_ms = create_llm_client(_llm_ms_cfg)
+                                _nd_ms = _ND(_llm_ms)
+                                _vol_chapters = [
+                                    c for c in _outline_for_ms.get("chapters", [])
+                                    if c.get("chapter_number", 0) >= _vol_ms.get("start_chapter", 0)
+                                    and c.get("chapter_number", 0) <= _vol_ms.get("end_chapter", 999)
+                                ]
+                                _new_ms = _nd_ms.generate_volume_milestones(
+                                    volume=_vol_ms,
+                                    chapter_outlines=_vol_chapters,
+                                    genre=state.get("genre", ""),
+                                )
+                                if _new_ms:
+                                    _vol_ms["narrative_milestones"] = _new_ms
+                                    fm.save_novel(novel_id, _novel_data_for_milestones)
+                                    log.info("卷%d 首章自动生成 %d 个里程碑", _current_volume, len(_new_ms))
+                            break
+                except Exception as exc:
+                    log.warning("首章里程碑自动生成失败 (非关键): %s", exc)
+
+            continuity_brief = self._build_continuity_brief(
+                state,
+                ch_num,
+                ch_outline,
+                obligation_tracker,
+                chapters=_chapters_for_brief,
+                current_volume=_current_volume,
+                novel_data=_novel_data_for_milestones,
+            )
+
+            # Store structured volume_progress for ChapterPlanner (Intervention A)
+            state["volume_progress"] = continuity_brief.get("volume_progress", {})
+        except Exception as exc:
+            log.warning("连续性摘要生成失败: %s", exc)
+            state["continuity_brief"] = ""
+            state["volume_progress"] = {}
+
+        # --- Global Director: whole-book directorial guidance ---
+        try:
+            from src.novel.services.global_director import GlobalDirector
+            novel_data_for_dir = fm.load_novel(novel_id) or {}
+            director = GlobalDirector(novel_data_for_dir, outline)
+            # Build recent_summaries for repetition detection
+            recent_summaries = []
+            for _och in outline.get("chapters", []):
+                _ocn = _och.get("chapter_number", 0)
+                if _ocn > 0 and _ocn < ch_num:
+                    recent_summaries.append({
+                        "chapter_number": _ocn,
+                        "title": _och.get("title", ""),
+                        "actual_summary": _och.get("actual_summary", ""),
+                    })
+            director_brief = director.analyze(ch_num, recent_summaries[-5:])
+            director_prompt = director.format_for_prompt(director_brief)
+            if director_prompt:
+                # Append to continuity_brief so Writer sees it
+                existing = state.get("continuity_brief", "")
+                state["continuity_brief"] = (
+                    existing + "\n\n" + director_prompt if existing else director_prompt
+                )
+        except Exception as exc:
+            log.warning("全局导演分析失败: %s", exc)
+
+        # --- Character Arc Tracker: per-character growth state ---
+        try:
+            from src.novel.services.character_arc_tracker import CharacterArcTracker
+            arc_tracker = state.get("_arc_tracker")
+            if arc_tracker is None:
+                arc_tracker = CharacterArcTracker()
+                # Restore from outline if persisted
+                persisted = (fm.load_novel(novel_id) or {}).get("character_arc_states", {})
+                if persisted:
+                    arc_tracker.from_dict({"states": persisted})
+                state["_arc_tracker"] = arc_tracker
+
+            # Share the canonical tracker with LedgerStore so
+            # snapshot_for_chapter()/list_character_arcs() see the same
+            # arc states. LedgerStore's own lazy default has no restore
+            # path and would otherwise stay empty forever (dual-source
+            # bug). Idempotent — re-assigns the same instance per chapter.
+            _ledger_for_arc = state.get("ledger_store")
+            if _ledger_for_arc is not None:
+                _ledger_for_arc.character_arc_tracker = arc_tracker
+
+            # Get characters that will appear in this chapter
+            involved_names = ch_outline.get("involved_characters", []) if ch_outline else []
+            if not involved_names:
+                involved_names = [c.get("name", "") for c in state.get("characters", [])]
+            arc_prompt = arc_tracker.format_for_prompt(involved_names, ch_num)
+            if arc_prompt:
+                existing = state.get("continuity_brief", "")
+                state["continuity_brief"] = (
+                    existing + "\n\n" + arc_prompt if existing else arc_prompt
+                )
+        except Exception as exc:
+            log.warning("角色弧线追踪失败: %s", exc)
+
+        # --- Milestone enforcement: inject hard constraint before graph runs ---
+        _vp = state.get("volume_progress", {})
+        if _vp.get("progress_health") == "critical":
+            _overdue_descs = _vp.get("milestones_overdue", [])
+            if _overdue_descs:
+                _enforce_text = (
+                    "\n\n## 【强制里程碑约束 — 系统级，不可忽略】\n"
+                    f"以下里程碑已逾期，本章**必须**安排至少一个场景直接推进：\n"
+                )
+                for _od in _overdue_descs[:3]:
+                    _enforce_text += f"  - {_od}\n"
+                _enforce_text += (
+                    "ChapterPlanner 必须将第一个场景设定为推进上述里程碑。\n"
+                    "Writer 必须在该场景中产出实质性进展，不能仅提及。\n"
+                )
+                # Inject into both debt_summary (ChapterPlanner reads) and continuity_brief (Writer reads)
+                state["debt_summary"] = (state.get("debt_summary", "") or "") + _enforce_text
+                state["continuity_brief"] = (state.get("continuity_brief", "") or "") + _enforce_text
+                log.warning(
+                    "里程碑强制约束注入: %d 个逾期里程碑写入 ChapterPlanner+Writer 约束",
+                    len(_overdue_descs[:3]),
+                )
+
+        return ch_outline
+
+    def _postprocess_generated_chapter(
+        self,
+        ctx: dict,
+        ch_num: int,
+        ch_outline: dict | None,
+    ) -> None:
+        """graph.invoke 成功后的落盘/追踪/结算（章节保存 → checkpoint）。"""
+        novel_id = ctx["novel_id"]
+        fm = ctx["fm"]
+        state = ctx["state"]
+        outline = ctx["outline"]
+        chapters_generated = ctx["chapters_generated"]
+
+        # Save chapter
+        chapter_text = state.get("current_chapter_text", "")
+        # Guard: reject chapter text that is raw tool-call JSON
+        if chapter_text and chapter_text.strip().startswith(
+            ('{"thinking"', '{"tool"', '{"draft_preview"')
+        ):
+            log.error(
+                "第%d章文本包含原始工具调用JSON，跳过保存", ch_num
+            )
+            chapter_text = ""
+        if chapter_text:
+            # Get title: prefer revised outline title, fallback to extraction
+            revised_outline = state.get("current_chapter_outline", ch_outline)
+            _outline_for_title = (
+                revised_outline
+                if isinstance(revised_outline, dict)
+                else ch_outline if isinstance(ch_outline, dict) else None
+            )
+            ch_title = _outline_for_title.get("title", "") if _outline_for_title else ""
+            # Always sanitize outline-provided titles
+            ch_title = _sanitize_title(ch_title, ch_num) if ch_title else ""
+            if not ch_title or ch_title == f"第{ch_num}章":
+                ch_title = _extract_title_from_text(
+                    chapter_text, ch_num, _outline_for_title
+                )
+
+            # Uniqueness: avoid identical titles across previously
+            # generated chapters in this run. If a collision occurs,
+            # append a differentiator derived from the chapter number.
+            if ch_title and ch_title != f"第{ch_num}章":
+                existing_titles = {
+                    (ch_prev.get("title") or "").strip()
+                    for ch_prev in (state.get("chapters") or [])
+                    if ch_prev.get("chapter_number") != ch_num
+                }
+                if ch_title in existing_titles:
+                    differentiated = f"{ch_title}·续"
+                    if differentiated in existing_titles:
+                        differentiated = f"{ch_title}·其{ch_num}"
+                    log.info(
+                        "第%d章标题与已有章节重复，已重命名：%s → %s",
+                        ch_num, ch_title, differentiated,
+                    )
+                    ch_title = differentiated
+
+            # --- Hook evaluation (Phase 2-δ: absorbed into ChapterPlanner) ---
+            # Post-hoc rewrite path removed: ChapterPlanner plans the
+            # end-hook up-front via ``brief.end_hook`` so the old
+            # HookGenerator.generate_hook path is redundant.  We keep
+            # a cheap log-only quality signal for observability.
+            try:
+                from src.novel.agents.chapter_planner import ChapterPlanner
+
+                eval_result = ChapterPlanner.evaluate_hook(chapter_text)
+                if eval_result.get("needs_improvement"):
+                    log.info(
+                        "第%d章结尾较弱 (评分%d, 类型%s)",
+                        ch_num,
+                        eval_result.get("score", 0),
+                        eval_result.get("hook_type", "?"),
+                    )
+            except Exception as exc:
+                log.warning("钩子评估失败 (非关键): %s", exc)
+
+            # --- Surgical dedup: strip intra-chapter dialogue echo runs ---
+            try:
+                from src.novel.services.dedup_dialogue import (
+                    strip_intra_chapter_dialogue_repeats,
+                    strip_repeated_paragraph_blocks,
+                )
+                chapter_text = strip_intra_chapter_dialogue_repeats(chapter_text)
+                # 段落整块重复（章节收束拼接 bug 导致的"章末复读"）
+                chapter_text = strip_repeated_paragraph_blocks(chapter_text)
+            except Exception as exc:
+                log.warning("章内去重失败 (非关键): %s", exc)
+
+            ch_data = self._build_chapter_record(
+                state=state,
+                ch_num=ch_num,
+                ch_title=ch_title,
+                chapter_text=chapter_text,
+            )
+            fm.save_chapter(novel_id, ch_num, ch_data)
+
+            # Backfill outline for placeholder chapters
+            self._backfill_outline_entry(state, ch_num, chapter_text)
+
+            # Validate transition from previous chapter
+            if ch_num > 1:
+                try:
+                    prev_text = state.get("chapters_text", {}).get(ch_num - 1, "")
+                    if not prev_text:
+                        from src.novel.storage.file_manager import FileManager
+                        _fm_t = FileManager(self.workspace)
+                        prev_text = _fm_t.load_chapter_text(novel_id, ch_num - 1) or ""
+
+                    if prev_text and chapter_text:
+                        prev_ending = prev_text.strip()[-200:]
+                        cur_opening = chapter_text.strip()[:200]
+                        # Simple heuristic: check if opening references previous ending
+                        # Extract key nouns from prev_ending (3+ char Chinese words)
+                        import re
+                        prev_keywords = set(re.findall(r'[\u4e00-\u9fa5]{3,}', prev_ending))
+                        cur_keywords = set(re.findall(r'[\u4e00-\u9fa5]{3,}', cur_opening))
+                        common = prev_keywords & cur_keywords
+                        if not common and len(prev_keywords) > 3:
+                            log.warning(
+                                "第%d章衔接警告: 开头与上章结尾无共同关键词 (上章末尾: %s...)",
+                                ch_num, prev_ending[:50]
+                            )
+                            state.setdefault("decisions", []).append({
+                                "step": "transition_check",
+                                "decision": f"第{ch_num}章可能存在衔接问题",
+                                "reason": f"开头未引用上章结尾的关键元素",
+                            })
+                except Exception as exc:
+                    log.debug("衔接验证失败 (非关键): %s", exc)
+
+            # D4: 同步 actual_summary 到 state.outline + novel.json.outline
+            actual_summary = self._persist_chapter_actual_summary(
+                fm, novel_id, ch_num, chapter_text, ch_title, state=state
+            )
+
+            # Update character arc tracker from this chapter's events
+            try:
+                arc_tracker = state.get("_arc_tracker")
+                if arc_tracker is not None and actual_summary:
+                    arc_tracker.update_from_chapter(
+                        chapter_number=ch_num,
+                        actual_summary=actual_summary,
+                        characters=state.get("characters", []),
+                    )
+                    # Persist arc states to novel.json
+                    try:
+                        novel_persist = fm.load_novel(novel_id) or {}
+                        novel_persist["character_arc_states"] = arc_tracker.to_dict()["states"]
+                        fm.save_novel(novel_id, novel_persist)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                log.warning("第%d章角色弧线更新失败: %s", ch_num, exc)
+
+            # Update chapters list in state (replace stale entry or append)
+            chapters = state.get("chapters") or []
+            replaced = False
+            for i, existing_ch in enumerate(chapters):
+                if existing_ch.get("chapter_number") == ch_num:
+                    chapters[i] = ch_data
+                    replaced = True
+                    break
+            if not replaced:
+                chapters.append(ch_data)
+            state["chapters"] = chapters
+
+            # Maintain chapters_text for consistency checker
+            chapters_text = state.get("chapters_text", {})
+            chapters_text[ch_num] = chapter_text
+            state["chapters_text"] = chapters_text
+
+            # Note: character snapshots, world updates, foreshadowing marking
+            # are now handled by the state_writeback node inside the graph.
+
+            # --- Narrative Control: persist state_writeback changes ---
+            # Save updated characters/world_setting back to novel.json
+            try:
+                novel_persist = fm.load_novel(novel_id) or {}
+                if state.get("characters"):
+                    novel_persist["characters"] = state["characters"]
+                if state.get("world_setting"):
+                    novel_persist["world_setting"] = state["world_setting"]
+                fm.save_novel(novel_id, novel_persist)
+            except Exception as exc:
+                log.debug("状态回写持久化失败: %s", exc)
+
+            # --- Narrative Control: index chapter for vector consistency check ---
+            if getattr(self, "memory", None):
+                try:
+                    from src.novel.models.memory import ChapterSummary
+                    from src.novel.tools.chapter_digest import create_digest
+
+                    digest = create_digest(chapter_text)
+                    summary_text = digest.get("digest_text", "") or chapter_text[:500]
+                    # Ensure summary meets ChapterSummary validation (min 50 chars)
+                    if len(summary_text) < 50:
+                        summary_text = chapter_text[:500] if len(chapter_text) >= 50 else chapter_text + "。" * (50 - len(chapter_text))
+
+                    # Extract key events from digest
+                    key_events = digest.get("key_sentences", [])[:5]
+                    if not key_events:
+                        key_events = [summary_text[:100]]
+
+                    summary = ChapterSummary(
+                        chapter=ch_num,
+                        summary=summary_text,
+                        key_events=key_events,
+                    )
+                    self.memory.add_chapter_summary(summary)
+                    self.memory.save()
+                except Exception as exc:
+                    log.debug("章节向量索引失败: %s", exc)
+
+            # --- Entity extraction (P0: Entity Registry) ---
+            try:
+                from src.novel.services.entity_service import EntityService
+                _entity_db = self.memory.structured_db if getattr(self, "memory", None) and getattr(self.memory, "structured_db", None) else None
+                if _entity_db:
+                    entity_svc = EntityService(_entity_db)
+                    _entity_result = entity_svc.extract_and_register(
+                        chapter_text=chapter_text,
+                        chapter_number=ch_num,
+                        use_llm=False,
+                    )
+                    if _entity_result.get("new_count", 0) > 0:
+                        log.info("第%d章实体提取: %d 新实体, %d 更新", ch_num, _entity_result["new_count"], _entity_result["updated_count"])
+
+                    # 每5章做一次别名清理
+                    if ch_num % 5 == 0:
+                        _merged = entity_svc.merge_aliases(dry_run=False)
+                        if _merged > 0:
+                            log.info("实体别名合并: %d 组", _merged)
+            except Exception as exc:
+                log.debug("实体提取失败（非阻塞）: %s", exc)
+
+            # --- Foreshadowing graph update (P1) ---
+            try:
+                if getattr(self, "memory", None) and hasattr(self.memory, "knowledge_graph"):
+                    from src.novel.services.foreshadowing_service import ForeshadowingService
+                    _fs = ForeshadowingService(self.memory.knowledge_graph)
+                    _ch_brief = ch_outline.get("chapter_brief", {}) if ch_outline else {}
+                    _fs.register_planned_foreshadowings(_ch_brief, ch_num)
+
+                    _plants = _ch_brief.get("foreshadowing_plant", [])
+                    _collects = _ch_brief.get("foreshadowing_collect", [])
+                    if _plants or _collects:
+                        _verify = _fs.verify_foreshadowings_in_text(
+                            chapter_text=chapter_text,
+                            chapter_number=ch_num,
+                            planned_plants=_plants if isinstance(_plants, list) else [_plants] if _plants else [],
+                            planned_collects=_collects if isinstance(_collects, list) else [_collects] if _collects else [],
+                        )
+                        if _verify.get("plants_missing"):
+                            log.warning("第%d章伏笔埋设缺失: %s", ch_num, _verify["plants_missing"])
+                        if _verify.get("collects_missing"):
+                            log.warning("第%d章伏笔回收缺失: %s", ch_num, _verify["collects_missing"])
+
+                    self.memory.knowledge_graph.save(str(self._novel_dir(novel_id) / "memory" / "knowledge_graph.json"))
+            except Exception as exc:
+                log.debug("伏笔图谱更新失败（非阻塞）: %s", exc)
+
+            # --- Milestone Tracking (Intervention A): check completion + overdue ---
+            try:
+                from src.novel.services.milestone_tracker import MilestoneTracker
+
+                _novel_data_mt = fm.load_novel(novel_id) or {}
+                mt = MilestoneTracker(_novel_data_mt)
+                _completed_ms = mt.check_milestone_completion(
+                    chapter_num=ch_num,
+                    chapter_text=chapter_text,
+                    chapter_summary=actual_summary or None,
+                )
+                if _completed_ms:
+                    log.info("Completed milestones at ch%d: %s", ch_num, _completed_ms)
+                _overdue_ms = mt.mark_overdue_milestones(ch_num)
+                if _overdue_ms:
+                    log.warning("Overdue milestones at ch%d: %s", ch_num, _overdue_ms)
+
+                # Persist milestone status changes back to novel.json
+                if _completed_ms or _overdue_ms:
+                    _novel_data_mt["outline"] = _novel_data_mt.get("outline", {})
+                    _novel_data_mt["outline"]["volumes"] = mt.volumes
+                    fm.save_novel(novel_id, _novel_data_mt)
+                    # Also update in-memory outline so next chapter sees changes
+                    outline["volumes"] = mt.volumes
+
+                # Volume boundary: settle milestones when last chapter of volume
+                _cur_vol = mt._get_volume_by_chapter(ch_num)
+                if _cur_vol and ch_num == _cur_vol.get("end_chapter"):
+                    from src.novel.services.volume_settlement import VolumeSettlement as _VS
+                    _vs = _VS(
+                        db=self.memory.structured_db if getattr(self, "memory", None) and getattr(self.memory, "structured_db", None) else None,
+                        outline=outline if isinstance(outline, dict) else {},
+                    )
+                    _report = _vs.settle_volume_milestones(
+                        volume_number=_cur_vol["volume_number"],
+                        novel_data=_novel_data_mt,
+                    )
+                    if _report:
+                        log.info(
+                            "Volume %d milestone settlement: %s",
+                            _cur_vol["volume_number"],
+                            _report,
+                        )
+                        # Persist settlement report
+                        fm.save_novel(novel_id, _novel_data_mt)
+                        outline["volumes"] = _novel_data_mt.get("outline", {}).get("volumes", outline.get("volumes", []))
+            except Exception as exc:
+                log.warning("里程碑追踪失败 (非关键): %s", exc)
+
+            chapters_generated.append(ch_num)
+
+        # Update novel metadata
+        novel_data = fm.load_novel(novel_id) or {}
+        novel_data["current_chapter"] = ch_num
+        novel_data["status"] = "generating"
+        fm.save_novel(novel_id, novel_data)
+
+        # Save checkpoint
+        self._save_checkpoint(novel_id, state)
 
     # ------------------------------------------------------------------
     # resume_novel
@@ -2049,19 +2173,14 @@ class NovelPipeline:
                 )
 
             # 前章上下文：信息边界分流（C3 真修 + code review H1，2026-04-26）。
-            # - Writer (生成侧, context 入 polish_chapter)：拿摘要，避免诱导
-            #   跨章 verbatim 复读（P0 同源 bug）。摘要为空时 context 也为空，
-            #   绝不 fallback 塞生原文。
+            # - Writer (生成侧, context 入 polish_chapter)：拿摘要（构建
+            #   rationale 见 _prev_tail_summary）。
             # - Reviewer (评估侧, previous_tail 入 review)：拿原文末 500 字，
             #   评估"上章末有 typo / 衔接错位 / 跨章伏笔"这类需要原始字面量
             #   的判断。摘要会丢失关键字面信息，不能喂给评估侧。
-            # summarizer 用调用栈里现成的 llm（这里是 scene_writing 阶段，
-            # 与 Writer 同一 client）；每章 +1 LLM call ~300 token。
-            raw_tail = ""
-            context = ""
-            if ch_num > 1 and (ch_num - 1) in chapter_texts:
-                raw_tail = chapter_texts[ch_num - 1][-500:]
-                context = summarize_previous_tail(llm, raw_tail)
+            prev_text = chapter_texts.get(ch_num - 1, "") if ch_num > 1 else ""
+            raw_tail = prev_text[-500:] if prev_text else ""
+            context = self._prev_tail_summary(llm, prev_text)
 
             log.info("=== 精修第 %d/%d 章 ===", ch_num, total_chapters)
 
@@ -2426,17 +2545,9 @@ class NovelPipeline:
                 log.warning("第%d章大纲解析失败，跳过", ch_num)
                 continue
 
-            # 前章上下文：摘要而非生原文（C3 真修，2026-04-26）。
-            # 同 polish_chapters：直接喂上章 500 字会诱导 Writer 跨章 verbatim
-            # 复读，走 summarize_previous_tail() 拿 LLM 摘要 + 15-char verbatim
-            # 校验。三处都用 [-500:] 取末尾（truncate_text 是从开头切，会喂错
-            # 输入到 summarizer——code review M4 抓出）。summarizer 用调用栈里
-            # 现成的 llm（apply_feedback 是 quality_review；polish/rewrite_affected
-            # 是 scene_writing）；analysis 任务每章 +1 LLM call ~300 token。
-            context = ""
-            if ch_num > 1 and (ch_num - 1) in chapter_texts:
-                raw_tail = chapter_texts[ch_num - 1][-500:]
-                context = summarize_previous_tail(llm, raw_tail)
+            # 前章上下文：摘要而非生原文（rationale 见 _prev_tail_summary）。
+            prev_text = chapter_texts.get(ch_num - 1, "") if ch_num > 1 else ""
+            context = self._prev_tail_summary(llm, prev_text)
 
             # Get instruction
             instruction = rewrite_instructions.get(
@@ -2914,18 +3025,11 @@ class NovelPipeline:
                     errors.append(f"第{ch_num}章: 大纲解析失败")
                     continue
 
-                # 前章上下文：摘要而非生原文（C3 真修，2026-04-26）。
-                # 同 polish_chapters / apply_feedback：直接喂上章原文会诱导
-                # 跨章 verbatim 复读。这里旧路径塞 2000 字最危险（其它两处
-                # 已经先降到 500 字硬扛），统一走 summarize_previous_tail()。
+                # 前章上下文：摘要而非生原文（rationale 见 _prev_tail_summary）。
                 # 这是 setting-change 传播路径，没有独立的 Reviewer 步骤，
                 # 故只需要喂 Writer 的摘要 context（无评估侧分支）。
-                # summarizer 用此函数 scene_writing 阶段 llm（与 Writer 同 client）。
-                context = ""
-                if ch_num > 1:
-                    prev_text = fm.load_chapter_text(novel_id, ch_num - 1)
-                    if prev_text:
-                        context = summarize_previous_tail(llm, prev_text[-500:])
+                prev_text = fm.load_chapter_text(novel_id, ch_num - 1) if ch_num > 1 else None
+                context = self._prev_tail_summary(llm, prev_text)
 
                 new_text = writer.rewrite_chapter(
                     original_text=old_text,
