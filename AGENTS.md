@@ -44,15 +44,22 @@
 
 **关键文件**:
 - `src/novel/agents/graph.py` - LangGraph 图构建 + sequential fallback
-- `src/novel/agents/state.py` - NovelState TypedDict
+- `src/novel/agents/state.py` - NovelState TypedDict（**B2 已补全 pipeline 注入 key**：`chapters_text` / `novel_data` / `continuity_brief` / `current_chapter_brief` / `volume_progress` / `scale_profile` / `obligation_tracker` / `brief_validator` / `debt_extractor` —— langgraph 对未声明 key 静默丢弃，新增 state 写入必须先声明，回归测试 `tests/novel/test_state_keys.py`）
 - `src/novel/services/tool_facade.py` - **NovelToolFacade**：MCP / CLI / agent_chat 三层共享的唯一业务入口（Phase 4）
 - `src/novel/services/ledger_store.py` - **LedgerStore** facade：统一包装 ObligationTracker + ForeshadowingService + CharacterArcTracker + MilestoneTracker + EntityService
 - `src/novel/services/brief_assembler.py` - BriefAssembler（继承 ContinuityService shim，逐步替代）
 - `src/novel/services/prev_tail_summarizer.py` - **PrevTailSummarizer**（C3 真修，commit `15095b3`）：上章末 500 字 → ≤200 字结构化摘要 + 15-char verbatim 后校验。pipeline 所有 Writer 通道（generate / polish / apply_feedback / rewrite_affected）共用；ChapterPlanner 内部 wrapper 委托
 - `src/novel/pipeline_ops/` - **Phase A1** 从 `pipeline.py` 抽出的纯函数子包：`titles.py`（标题族启发式）、`checkpoint.py`（checkpoint 读写 + state 去重/合并）、`outline_ops.py`（大纲查询/占位补全/扩卷/resize）、`chapter_record.py`（章节记录 + actual_summary 回填）。`pipeline.py` 保留 thin wrapper + 顶层 re-export，`patch("src.novel.pipeline.XXX")` 路径不变
+- `src/novel/services/scale_profile.py` - **ScaleProfile**（Phase A3）：规模自适应阈值集，按章节数/目标字数分 short（≤15章或≤3万字）/ medium（≤100章或≤30万字）/ long 三档，收敛管线中散布的硬编码窗口/频率阈值；`to_state()` 可序列化进 checkpoint
 - `src/novel/quality/` - **Phase 5** 质量评估（7 维度 + LLM-as-judge + A/B pairwise）
 - `src/novel/tools/` - ChapterDigest / BriefValidator / StyleAnalysisTool / writer_postprocess（BM25Retriever / CharacterTool / WorldSettingTool / ConsistencyTool / QualityCheckTool / ForeshadowingTool / react_writer_tools 已删；StyleAnalysisTool 仍在，`pipeline.py` polish_chapters 在用）
 - 规划文档 `specs/architecture-rework-2026/`（AUDIT / DESIGN / PHASE4 / PHASE5 / README）
+
+**分层测试**:
+- CI 默认档（无需 API key）：`tests/novel/test_scale.py` 短篇 5 章 + 网文 50 章两档（真 Agent 全链路 + `tests/novel/fake_llm.py` 的 ScriptedFakeLLM），连同 `tests/novel/test_state_keys.py` 的 NovelState key 保留回归一起跑。
+- regression 档（离线但慢）：`test_scale.py::test_million_words_500chapters`（500 章 ≈ 125 万字配置，本地约 47s），被 `tests/conftest.py` 的 `--run-real` 门默认 skip，加 `--run-real` 放行。
+- real_run 真机档：`tests/novel/test_real_smoke.py`（1 章 create + generate 最小闭环，需 `DEEPSEEK_API_KEY`，无 key 自动 skip），同样需 `--run-real` 放行；不要进 CI。
+- 真机手工档入口（脚本，非 pytest）：`scripts/verify_novel_fixes.py`（fix 回归检查 + 多章真机跑）、`scripts/quality_regression.py`（质量回归）。
 
 ## AI 导演系统 (src/scriptplan/)
 
