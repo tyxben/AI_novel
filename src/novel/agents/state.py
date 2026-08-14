@@ -104,3 +104,20 @@ class NovelState(TypedDict, total=False):
     # === Ledger / StyleProfile（Phase 1 基础设施，Phase 2-β Reviewer 使用） ===
     ledger_store: Any | None  # LedgerStore instance; None → Reviewer skips ledger dim
     style_profile: Any | None  # StyleProfile.model_dump()-like; None → Reviewer skips overuse dim
+
+    # === Pipeline 注入的章节上下文（Phase B2 补声明） ===
+    # 以下 key 由 pipeline._prepare_generation_state / _assemble_chapter_context
+    # 在 graph.invoke 前写入 state，供 chapter_planner / writer / reviewer /
+    # state_writeback 节点读取。langgraph 对未声明 key 静默丢弃，缺失声明会让
+    # 这些 wiring 在真图路径下静默失效（B1 实测发现的 bug）。
+    chapters_text: dict[int, str]  # {chapter_number: full_text}，ChapterPlanner 前章正文主通道
+    novel_data: dict  # fm.load_novel() 的持久化数据，ChapterPlanner 角色名册 fallback
+    continuity_brief: str  # BriefAssembler 拼接的连续性摘要（Writer/Planner 读取）
+    current_chapter_brief: dict  # 本章 chapter_brief（Writer/StateWriteback 读取）
+    volume_progress: dict  # 结构化卷进度（Intervention A，里程碑强制注入判据）
+    scale_profile: dict  # ScaleProfile.to_state()，规模自适应阈值（可序列化 dict）
+
+    # === Narrative Control 服务实例（不可序列化，仅运行期） ===
+    obligation_tracker: Any | None  # ObligationTracker；StateWriteback debt 兑现依赖
+    brief_validator: Any | None  # BriefValidator
+    debt_extractor: Any | None  # DebtExtractor
