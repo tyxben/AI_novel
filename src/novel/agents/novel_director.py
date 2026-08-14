@@ -24,9 +24,10 @@ log = logging.getLogger("novel")
 # 全局兜底（终极 fallback）。两个独立用法：
 # 1) ``_resolve_chapters_per_volume`` 在 outline.default_chapters_per_volume 与
 #    _GENRE_CHAPTERS_PER_VOLUME 都不可用时使用（最低优先级）
-# 2) ``pipeline._extend_outline_to_chapter`` 直接导入此常量推 volume 边界（不走
-#    resolver 链；当前对所有体裁固定 30，与 ProjectArchitect 的
-#    _OUTLINE_CHAPTERS_PER_VOLUME 同步）
+# 2) ``pipeline_ops.outline_ops._extend_outline`` 的"旧格式 checkpoint 兜底"：
+#    仅当 outline.volumes 不含任何章节范围信息时按此值估算 next_volume
+#    （正常路径从 volumes 实际 chapters/start_chapter/end_chapter 推导，
+#    见 ``outline_ops._infer_next_volume``，不再依赖本常量）
 # 修改此值时务必同步检查 grep ``_CHAPTERS_PER_VOLUME``。
 _CHAPTERS_PER_VOLUME = 30
 

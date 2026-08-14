@@ -1673,3 +1673,301 @@ class TestGenerateChaptersWithExtension:
 
         # Chapters 31-35 should have been generated
         assert len(result["chapters_generated"]) == 5
+
+
+# ---------------------------------------------------------------------------
+# Test: 卷边界推导（扩卷跳卷 regression，Phase B1 500 章实测发现）
+# ---------------------------------------------------------------------------
+
+
+def _make_long_outline_dict_with_sizes(sizes: list[int]) -> dict:
+    """Create a long-novel outline whose volumes have explicit chapter sizes.
+
+    模拟 ProjectArchitect 首卷式大纲 + pydantic round-trip 后的形态：
+    volumes 只有原生字段（volume_number/title/core_conflict/resolution/
+    chapters，无 start_chapter/end_chapter），只有第 1 卷有详细章纲。
+    """
+    volumes = []
+    start = 1
+    for v, size in enumerate(sizes, start=1):
+        end = start + size - 1
+        volumes.append({
+            "volume_number": v,
+            "title": f"第{v}卷",
+            "core_conflict": f"矛盾{v}",
+            "resolution": f"解决{v}",
+            "chapters": list(range(start, end + 1)),
+        })
+        start = end + 1
+
+    chapters = [
+        {
+            "chapter_number": i,
+            "title": f"第{i}章",
+            "goal": f"目标{i}",
+            "key_events": [f"事件{i}"],
+            "estimated_words": 2500,
+            "mood": "蓄力",
+        }
+        for i in range(1, sizes[0] + 1)
+    ]
+
+    return {
+        "template": "cyclic_upgrade",
+        "main_storyline": {
+            "protagonist": "张三",
+            "protagonist_goal": "成为最强",
+            "core_conflict": "天赋不足",
+            "character_arc": "从弱小到强大",
+            "stakes": "失去生命",
+            "theme_statement": "坚持就是胜利",
+        },
+        "acts": [
+            {
+                "name": "第一幕",
+                "description": "开端",
+                "start_chapter": 1,
+                "end_chapter": sum(sizes),
+            }
+        ],
+        "volumes": volumes,
+        "chapters": chapters,
+    }
+
+
+class TestVolumeBoundaryHelpers:
+    """outline_ops 卷边界推导纯函数单测。"""
+
+    def test_volume_chapter_bounds_prefers_chapters_list(self):
+        from src.novel.pipeline_ops.outline_ops import _volume_chapter_bounds
+
+        assert _volume_chapter_bounds(
+            {"volume_number": 2, "chapters": list(range(32, 64))}
+        ) == (32, 63)
+        # chapters 列表优先于 start/end（两者不一致时以实际章节号为准）
+        assert _volume_chapter_bounds(
+            {"chapters": [5, 9], "start_chapter": 1, "end_chapter": 99}
+        ) == (5, 9)
+
+    def test_volume_chapter_bounds_legacy_start_end(self):
+        from src.novel.pipeline_ops.outline_ops import _volume_chapter_bounds
+
+        # 旧 checkpoint：只有 start/end（_extend_outline 里程碑代码直写）
+        assert _volume_chapter_bounds(
+            {"volume_number": 1, "start_chapter": 1, "end_chapter": 30}
+        ) == (1, 30)
+        # 皆缺 → None
+        assert _volume_chapter_bounds({"volume_number": 1, "chapters": []}) is None
+        assert _volume_chapter_bounds({"volume_number": 1}) is None
+
+    def test_chapter_to_volume_reads_chapters_list(self):
+        """pydantic VolumeOutline round-trip 后只有 chapters 列表（无 start/end），
+        旧实现恒返回 None，修复后必须能命中。"""
+        from src.novel.pipeline_ops.outline_ops import _chapter_to_volume
+
+        outline = _make_long_outline_dict_with_sizes([31, 32, 31])
+        assert _chapter_to_volume(1, outline) == 1
+        assert _chapter_to_volume(31, outline) == 1
+        assert _chapter_to_volume(32, outline) == 2
+        assert _chapter_to_volume(63, outline) == 2
+        assert _chapter_to_volume(94, outline) == 3
+
+    def test_chapter_to_volume_legacy_start_end_still_works(self):
+        from src.novel.pipeline_ops.outline_ops import _chapter_to_volume
+
+        outline = {
+            "volumes": [
+                {"volume_number": 3, "start_chapter": 64, "end_chapter": 94},
+            ]
+        }
+        assert _chapter_to_volume(70, outline) == 3
+        assert _chapter_to_volume(95, outline) is None
+        assert _chapter_to_volume(5, {"volumes": []}) is None
+        assert _chapter_to_volume(
+            5, {"volumes": [{"volume_number": 1, "chapters": []}]}
+        ) is None
+
+    def test_infer_next_volume_from_actual_bounds(self):
+        """31 章首卷（500章/16卷 场景）：outline_max=31 必须推出 next=2，
+        修复前按 30 硬编码会算成 3 → 跳过整卷。"""
+        from src.novel.pipeline_ops.outline_ops import _infer_next_volume
+
+        outline = _make_long_outline_dict_with_sizes([31, 32, 31, 31])
+        assert _infer_next_volume(outline, 31) == 2
+        # 卷2完整后 → 3
+        assert _infer_next_volume(outline, 63) == 3
+        # 卷2只生成了一半（outline_max 落在范围内但 < 末章）→ 补齐卷2
+        assert _infer_next_volume(outline, 40) == 2
+        # 超出所有已知卷 → 末卷 +1
+        assert _infer_next_volume(outline, 200) == 5
+        # 尚无任何章纲 → 1
+        assert _infer_next_volume(outline, 0) == 1
+
+    def test_infer_next_volume_legacy_returns_none(self):
+        """旧格式（volumes 无任何章节范围信息）→ None，由调用方走 30 章/卷估算。"""
+        from src.novel.pipeline_ops.outline_ops import _infer_next_volume
+
+        legacy = {
+            "volumes": [
+                {"volume_number": 1, "title": "v1", "chapters": []},
+                {"volume_number": 2, "title": "v2"},
+            ]
+        }
+        assert _infer_next_volume(legacy, 30) is None
+        assert _infer_next_volume({"volumes": []}, 30) is None
+
+
+class TestExtendOutlineVolumeBoundary:
+    """_extend_outline 扩卷跳卷 regression（pipeline 级，mock LLM）。"""
+
+    def setup_method(self):
+        self.tmpdir = tempfile.mkdtemp()
+
+    def teardown_method(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _create_project(self, outline: dict, genre: str = "玄幻") -> str:
+        novel_id = "novel_boundary"
+        novel_dir = Path(self.tmpdir) / "novels" / novel_id
+        novel_dir.mkdir(parents=True, exist_ok=True)
+        (novel_dir / "chapters").mkdir(exist_ok=True)
+
+        novel_data = {
+            "novel_id": novel_id,
+            "title": "Test Novel",
+            "genre": genre,
+            "theme": "测试主题",
+            "target_words": 300000,
+            "outline": outline,
+            "characters": [{"name": "张三", "role": "主角"}],
+            "world_setting": _make_world_setting_dict(),
+            "status": "initialized",
+            "current_chapter": 0,
+        }
+        with open(novel_dir / "novel.json", "w", encoding="utf-8") as f:
+            json.dump(novel_data, f, ensure_ascii=False, indent=2)
+        checkpoint = {"outline": outline, "config": {"llm": {}}, "chapters": []}
+        with open(novel_dir / "checkpoint.json", "w", encoding="utf-8") as f:
+            json.dump(checkpoint, f, ensure_ascii=False, indent=2)
+        return novel_id
+
+    @staticmethod
+    def _install_routing_llm(mock_create_llm) -> MagicMock:
+        """按 prompt 内容路由：卷纲按请求区间返回，里程碑返回空。"""
+        import re
+
+        def _route(messages, **kwargs):
+            prompt = messages[-1]["content"]
+            if "卷生成详细的章节大纲" in prompt:
+                m = re.search(r"章节号从\s*(\d+)\s*开始，到\s*(\d+)\s*结束", prompt)
+                assert m, f"卷纲 prompt 缺批次区间:\n{prompt[:600]}"
+                s, e = int(m.group(1)), int(m.group(2))
+                return FakeLLMResponse(content=_make_volume_outline_response(s, e))
+            return FakeLLMResponse(content='{"milestones": []}')
+
+        mock_llm = MagicMock()
+        mock_llm.chat.side_effect = _route
+        mock_create_llm.return_value = mock_llm
+        return mock_llm
+
+    @staticmethod
+    def _assert_bounds_continuous(outline: dict, upto: int) -> None:
+        """卷边界在 [1, upto] 内连续无洞无重叠。"""
+        bounds = sorted(
+            (min(v["chapters"]), max(v["chapters"]))
+            for v in outline["volumes"]
+            if v.get("chapters")
+        )
+        cursor = 1
+        for s, e in bounds:
+            if s > upto:
+                break
+            assert s == cursor, f"卷边界洞/重叠: 期望 {cursor}，实际 [{s},{e}] ({bounds})"
+            cursor = e + 1
+        assert cursor == upto + 1, f"卷边界未覆盖到 {upto}: 末章 {cursor - 1}"
+
+    @patch("src.llm.llm_client.create_llm_client")
+    def test_non_uniform_volumes_do_not_skip(self, mock_create_llm):
+        """核心 regression：31/32/31/31 混合卷（500章/16卷 场景复刻）。
+
+        修复前：outline_max=31 按 30 章/卷反推出 next_volume=3，卷2（32-63）
+        整卷缺纲被静默跳过。修复后必须逐卷连续扩展。
+        """
+        from src.novel.pipeline import NovelPipeline
+
+        outline = _make_long_outline_dict_with_sizes([31, 32, 31, 31])
+        novel_id = self._create_project(outline)
+        self._install_routing_llm(mock_create_llm)
+
+        pipe = NovelPipeline(workspace=self.tmpdir)
+        state = {"outline": outline, "config": {"llm": {}}, "chapters": []}
+
+        pipe._extend_outline(novel_id, state, target_chapter=94)
+
+        chapters = state["outline"]["chapters"]
+        outlined = sorted(ch["chapter_number"] for ch in chapters)
+        # 无洞：1-94 章章有纲（修复前 32-63 整卷缺失）
+        assert outlined == list(range(1, 95)), (
+            f"大纲存在洞: 缺 {sorted(set(range(1, 95)) - set(outlined))[:10]}"
+        )
+        # 卷边界连续
+        self._assert_bounds_continuous(state["outline"], 94)
+        # 未触碰卷4（target=94 不需要）
+        assert all(
+            ch["chapter_number"] <= 94 for ch in chapters
+        )
+
+    @patch("src.llm.llm_client.create_llm_client")
+    def test_uniform_30_volumes_behavior_unchanged(self, mock_create_llm):
+        """整除配置（30 章/卷）：行为与修前一致，逐卷连续扩展。"""
+        from src.novel.pipeline import NovelPipeline
+
+        outline = _make_long_outline_dict(30, 4)
+        novel_id = self._create_project(outline)
+        self._install_routing_llm(mock_create_llm)
+
+        pipe = NovelPipeline(workspace=self.tmpdir)
+        state = {"outline": outline, "config": {"llm": {}}, "chapters": []}
+
+        pipe._extend_outline(novel_id, state, target_chapter=75)
+
+        outlined = sorted(
+            ch["chapter_number"] for ch in state["outline"]["chapters"]
+        )
+        assert outlined == list(range(1, 91))  # 30 + 30 + 30
+        self._assert_bounds_continuous(state["outline"], 90)
+
+    @patch("src.llm.llm_client.create_llm_client")
+    def test_legacy_volumes_without_bounds_fallback(self, mock_create_llm):
+        """旧格式兼容：volumes 无 chapters 无 start/end → 退化为 30 章/卷估算
+        （与修前行为一致），且扩展后卷边界自愈回写。
+
+        genre 用不在 _GENRE_CHAPTERS_PER_VOLUME 表里的值，让
+        generate_volume_outline 的 ordinal fallback 也落 30 章/卷，隔离
+        变量只验证 _extend_outline 的兼容路径。
+        """
+        from src.novel.pipeline import NovelPipeline
+
+        outline = _make_long_outline_dict(30, 4)
+        for v in outline["volumes"]:
+            v["chapters"] = []  # 旧格式：卷不含章节范围
+        novel_id = self._create_project(outline, genre="架空")
+        self._install_routing_llm(mock_create_llm)
+
+        pipe = NovelPipeline(workspace=self.tmpdir)
+        state = {"outline": outline, "config": {"llm": {}}, "chapters": []}
+
+        pipe._extend_outline(novel_id, state, target_chapter=45)
+
+        outlined = sorted(
+            ch["chapter_number"] for ch in state["outline"]["chapters"]
+        )
+        # 30 章/卷估算：next=2，ordinal fallback 31-60 → 连续无洞
+        assert outlined == list(range(1, 61))
+        # 自愈回写：卷2 获得实际章节范围，后续扩展/查询不再依赖估算
+        vol2 = next(
+            v for v in state["outline"]["volumes"] if v["volume_number"] == 2
+        )
+        assert vol2["chapters"] == list(range(31, 61))
+        assert vol2["start_chapter"] == 31
+        assert vol2["end_chapter"] == 60

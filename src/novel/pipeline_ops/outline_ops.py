@@ -14,23 +14,92 @@ from src.novel.services.scale_profile import ScaleProfile, resolve_scale
 log = logging.getLogger("novel")
 
 
+def _volume_chapter_bounds(vol: dict) -> tuple[int, int] | None:
+    """从卷 dict 推导章节范围 [start, end]（闭区间）。
+
+    优先 ``chapters`` 章节号列表（pydantic ``VolumeOutline`` 原生字段，
+    propose/accept 链路 model_dump round-trip 后仍保留），其次
+    ``start_chapter`` / ``end_chapter``（旧 checkpoint 与 volume_breakdown
+    直写 dict 的额外字段）。两者皆缺返回 ``None``。
+    """
+    if not isinstance(vol, dict):
+        return None
+    nums = [
+        int(c)
+        for c in (vol.get("chapters") or [])
+        if isinstance(c, (int, str)) and str(c).lstrip("-").isdigit()
+    ]
+    if nums:
+        return min(nums), max(nums)
+    start = vol.get("start_chapter") or 0
+    end = vol.get("end_chapter") or 0
+    if isinstance(start, int) and isinstance(end, int) and 0 < start <= end:
+        return start, end
+    return None
+
+
 def _chapter_to_volume(chapter_number: int, outline: dict) -> int | None:
     """Determine which volume a chapter belongs to.
 
-    Scans ``outline["volumes"]`` for chapter range membership.
+    Scans ``outline["volumes"]`` for chapter range membership —— 优先查
+    ``chapters`` 章节号列表（``VolumeOutline`` 原生字段；旧实现只读
+    ``start_chapter``/``end_chapter``，pydantic round-trip 后这两个键
+    会被丢弃导致恒返回 None），其次旧格式的 start/end。
     Returns ``None`` if no volume information is available.
     """
     volumes = outline.get("volumes", [])
     if not volumes:
         return None
     for vol in volumes:
+        if not isinstance(vol, dict):
+            continue
         vol_num = vol.get("volume_number", 0)
-        ch_start = vol.get("start_chapter", 0)
-        ch_end = vol.get("end_chapter", 0)
-        if ch_start <= chapter_number <= ch_end:
+        nums = {
+            int(c)
+            for c in (vol.get("chapters") or [])
+            if isinstance(c, (int, str)) and str(c).lstrip("-").isdigit()
+        }
+        if chapter_number in nums:
             return vol_num
-    # Fallback: assign based on position
+        ch_start = vol.get("start_chapter") or 0
+        ch_end = vol.get("end_chapter") or 0
+        if ch_start > 0 and ch_start <= chapter_number <= ch_end:
+            return vol_num
     return None
+
+
+def _infer_next_volume(outline: dict, outline_max: int) -> int | None:
+    """根据 ``outline["volumes"]`` 的实际章节范围推下一个待生成大纲的卷号。
+
+    卷章范围的 source of truth 是 volumes 自身的 chapters / start_chapter /
+    end_chapter（见 ``_volume_chapter_bounds``），不是任何"每卷 N 章"常量
+    —— 初始大纲每卷章数 = total_chapters // volume_count（如 500章/16卷 →
+    31章/卷），按 30 硬编码反推会让卷号错位、整卷跳纲。
+
+    - ``outline_max <= 0``（尚无任何章纲）→ 1；
+    - ``outline_max`` 落在卷 v 范围内：等于末章 → v+1（v 已完整）；
+      小于末章 → v（v 只生成了一半，重新生成补齐，既有章节会去重）；
+    - ``outline_max`` 早于所有卷起点 → 最早一卷的卷号（异常数据兜底）；
+    - ``outline_max`` 晚于所有卷末章 → 末章最大那卷的卷号 +1；
+    - 所有卷都不带章节范围信息（旧格式 checkpoint）→ ``None``，由调用方
+      退化为按每卷章数估算（与修前行为一致）。
+    """
+    if outline_max <= 0:
+        return 1
+    bounded: list[tuple[int, int, int]] = []  # (volume_number, start, end)
+    for vol in outline.get("volumes", []) or []:
+        bounds = _volume_chapter_bounds(vol)
+        if bounds:
+            bounded.append((vol.get("volume_number", 0), bounds[0], bounds[1]))
+    if not bounded:
+        return None
+    bounded.sort(key=lambda x: x[1])
+    for vol_num, start, end in bounded:
+        if start <= outline_max <= end:
+            return vol_num + 1 if outline_max >= end else vol_num
+    if outline_max < bounded[0][1]:
+        return bounded[0][0]
+    return max(bounded, key=lambda x: x[2])[0] + 1
 
 
 def _get_chapter_outline(outline: dict, chapter_number: int) -> dict | None:
@@ -486,16 +555,20 @@ def _extend_outline(
     outline_max = max(
         (ch.get("chapter_number", 0) for ch in chapters), default=0
     )
-    chapters_per_volume = _CHAPTERS_PER_VOLUME
     sp = resolve_scale(state)
 
     while outline_max < target_chapter:
-        # Determine which volume to generate next.
-        # outline_max is the highest chapter number we already have.
-        # E.g. outline_max=30 with 30 chapters/vol means volume 1 is
-        # complete, so the next volume is 2.
-        current_volume = ((outline_max - 1) // chapters_per_volume) + 1 if outline_max > 0 else 0
-        next_volume = current_volume + 1
+        # Determine which volume to generate next —— 从 outline.volumes 的
+        # 实际章节范围推导（source of truth），不按 _CHAPTERS_PER_VOLUME=30
+        # 硬编码反推：初始大纲每卷章数 = total_chapters // volume_count
+        # （ProjectArchitect 侧 500章/16卷 → 31章/卷），31≠30 时旧算法会把
+        # next_volume 算成 3 而跳过整卷（实测 32-62 章永远缺纲被静默跳过）。
+        next_volume = _infer_next_volume(outline, outline_max)
+        if next_volume is None:
+            # 兼容旧格式 checkpoint：volumes 不含任何章节范围信息
+            # （chapters 空且无 start/end_chapter），退化为历史估算
+            # （30 章/卷，与修前行为逐章一致）。
+            next_volume = ((outline_max - 1) // _CHAPTERS_PER_VOLUME) + 2
 
         if progress_callback:
             progress_callback(
@@ -535,7 +608,7 @@ def _extend_outline(
                     "volume_number": next_volume,
                     "title": f"第{next_volume}卷",
                     "start_chapter": min(_nc_nums) if _nc_nums else outline_max + 1,
-                    "end_chapter": max(_nc_nums) if _nc_nums else outline_max + chapters_per_volume,
+                    "end_chapter": max(_nc_nums) if _nc_nums else outline_max + _CHAPTERS_PER_VOLUME,
                 }
             if not _vol_for_ms.get("narrative_milestones"):
                 _ms = director.generate_volume_milestones(
@@ -569,6 +642,37 @@ def _extend_outline(
         # Re-sort
         chapters.sort(key=lambda c: c.get("chapter_number", 0))
         outline["chapters"] = chapters
+
+        # --- 卷边界回写：把本卷实际生成的章节范围写回 outline.volumes ---
+        # 让 volumes 成为卷章映射的 source of truth（供 _infer_next_volume /
+        # _chapter_to_volume / 里程碑 start_chapter/end_chapter 读取），
+        # 同时兼容只给了卷框架（chapters 为空）的初始大纲——扩完一卷即自愈。
+        new_nums = sorted(
+            n for n in (c.get("chapter_number", 0) for c in new_chapters) if n > 0
+        )
+        if new_nums:
+            _vols = outline.setdefault("volumes", [])
+            _target_vol = next(
+                (v for v in _vols if v.get("volume_number") == next_volume), None
+            )
+            if _target_vol is None:
+                _target_vol = {
+                    "volume_number": next_volume,
+                    "title": f"第{next_volume}卷",
+                }
+                _vols.append(_target_vol)
+            _merged = sorted(
+                {
+                    int(c)
+                    for c in (_target_vol.get("chapters") or [])
+                    if isinstance(c, (int, str)) and str(c).lstrip("-").isdigit()
+                }
+                | set(new_nums)
+            )
+            _target_vol["chapters"] = _merged
+            _target_vol["start_chapter"] = _merged[0]
+            _target_vol["end_chapter"] = _merged[-1]
+
         state["outline"] = outline
 
         outline_max = max(

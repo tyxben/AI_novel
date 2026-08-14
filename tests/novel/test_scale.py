@@ -197,27 +197,42 @@ def test_webnovel_50chapters(pipeline: NovelPipeline, fake_llm: ScriptedFakeLLM)
 @pytest.mark.regression
 @pytest.mark.timeout(1200)
 def test_million_words_500chapters(pipeline: NovelPipeline, fake_llm: ScriptedFakeLLM):
-    """500 章 / 125 万字配置：跑通不断 + 落盘体积有界。
+    """500 章 / 125 万字配置：跑通不断 + 落盘体积有界 + 扩卷不跳章。
+
+    fake 走超长篇首卷式大纲：create 只详纲第 1 卷（500章/16卷 → 31 章），
+    其余 15 卷由 generate 阶段的 ``_extend_outline`` 真实扩卷（卷大小
+    31/32 混合，覆盖不整除场景）。这是"扩卷跳卷"bug（按 30 章/卷硬编码
+    反推 next_volume 导致卷边界错位、32-62 章整卷缺纲被静默跳过）的回归。
 
     断言：
+    - 初始大纲只有第 1 卷（31 章），扩卷真实发生（volume_outline 调用）；
     - 500 章全部生成；
+    - 大纲覆盖 1-500 无洞（无静默跳章），卷边界连续无洞无重叠；
     - checkpoint.json < 80MB（full_text 剥离后应仅数 MB 量级）；
     - memory.db 若存在 < 200MB（本环境无 chromadb，NovelMemory 降级，
       memory.db 通常不存在——存在时才校验体积）；
     - decisions 有界（<= 500 × 25）。
     """
     result = _create(pipeline, target_words=1_250_000)
-    assert result["total_chapters"] == 500
+    # 超长篇首卷式大纲：初始只详纲第 1 卷（500//16 = 31 章）
+    assert result["total_chapters"] == 31
     project_path = result["project_path"]
     novel_id = result["novel_id"]
 
     t0 = time.perf_counter()
-    gen = pipeline.generate_chapters(project_path, silent=True)
+    # 显式生成到第 500 章：超出初始大纲范围，触发 _extend_outline 逐卷扩展
+    gen = pipeline.generate_chapters(project_path, end_chapter=500, silent=True)
     elapsed = time.perf_counter() - t0
 
     assert gen["chapters_generated"] == list(range(1, 501)), (
         f"生成中断于第 {max(gen['chapters_generated']) if gen['chapters_generated'] else 0} 章, "
         f"errors={gen['errors'][:3]}"
+    )
+
+    # --- 扩卷回归：确实走了真实扩卷路径 ---
+    assert fake_llm.calls_by_kind["volume_outline"] >= 15, (
+        f"500 章应触发 >=15 次卷纲生成（16 卷 - 首卷），实际 "
+        f"{fake_llm.calls_by_kind['volume_outline']}"
     )
 
     ckpt_bytes = _checkpoint_bytes(project_path)
@@ -230,6 +245,27 @@ def test_million_words_500chapters(pipeline: NovelPipeline, fake_llm: ScriptedFa
     ckpt = json.loads((Path(project_path) / "checkpoint.json").read_text(encoding="utf-8"))
     decisions = ckpt.get("decisions", [])
     assert len(decisions) <= 500 * 25, f"decisions 条数超界: {len(decisions)}"
+
+    # --- 无静默跳章：大纲覆盖 1-500 无洞 ---
+    ol = ckpt["outline"]
+    outlined = sorted(c["chapter_number"] for c in ol["chapters"])
+    assert outlined == list(range(1, 501)), (
+        f"大纲存在洞/缺章: 缺 {sorted(set(range(1, 501)) - set(outlined))[:10]}..."
+    )
+
+    # --- 卷边界连续：无洞无重叠，合起来恰好覆盖 1-500 ---
+    vol_bounds = sorted(
+        (min(v["chapters"]), max(v["chapters"]))
+        for v in ol["volumes"]
+        if v.get("chapters")
+    )
+    cursor = 1
+    for s, e in vol_bounds:
+        assert s == cursor, (
+            f"卷边界不连续: 期望起点 {cursor}，实际 [{s}, {e}]（全部边界: {vol_bounds}）"
+        )
+        cursor = e + 1
+    assert cursor == 501, f"卷边界未覆盖到 500: 末章 {cursor - 1}"
 
     # 抽查首尾章 + 导出
     for ch in (1, 250, 500):

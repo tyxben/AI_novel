@@ -38,10 +38,11 @@
   - 跨章 15 字 verbatim 窗口不可能命中（Reviewer 兜底网静默）；
   - 正文不含 【】/数值增减等游戏 UI 元素（post_writer sanitize 无操作）。
 * prev_tail_summary 用词与场景正文模板完全不重叠（15 字窗口校验安全）。
-* main_outline 路由**总是返回全部 total_chapters 章的章纲**（即使 prompt 要求
-  只写第一卷）。这是 fake 的有意简化：超长篇首卷式大纲会触发
-  ``_extend_outline`` 按每卷 30 章硬编码推进，与 ProjectArchitect 按
-  ``total/volume_count`` 推卷章数不一致时会跳卷（见 Phase B1 报告）。
+* main_outline 路由在**超长篇模式**（prompt 含"只需要生成第1卷的详细章节大纲"）
+  只返回第 1 卷的章纲（章数取 prompt 指定值，如 500章/16卷 → 31 章），后续卷
+  由 ``_extend_outline`` 真实扩卷——这是"扩卷跳卷"bug（按 30 章/卷硬编码反推
+  next_volume，31≠30 时卷边界错位跳卷）的回归前置条件。非超长篇仍一次性返回
+  全部章纲。
 """
 
 from __future__ import annotations
@@ -267,6 +268,8 @@ class ScriptedFakeLLM:
     def _main_outline(self, user: str) -> dict:
         m_total = re.search(r"总章节数：(\d+)", user)
         m_vol = re.search(r"卷数量：(\d+)", user)
+        # 超长篇模式：prompt 要求 chapters 只写第 1 卷（第1-N章）
+        m_first = re.search(r"只需要生成第1卷的详细章节大纲（第1-(\d+)章", user)
         total = int(m_total.group(1)) if m_total else 5
         vcount = int(m_vol.group(1)) if m_vol else 1
         total = max(total, 1)
@@ -286,12 +289,23 @@ class ScriptedFakeLLM:
             for i in range(3)
         ]
 
-        # 卷：均分章节（fake 简化：一次性产出全部章纲，不走首卷式扩卷）
+        # 卷：超长篇模式第 1 卷章数取 prompt 指定值（= total//vcount，可能
+        # 与 30 的硬编码假设不一致，如 500章/16卷 → 31章/卷），剩余章节
+        # 均分给其余卷（故意不整除，覆盖 31/32 混合的不均匀卷边界）；
+        # 非超长篇（短篇/单卷）全部章节归第 1 卷。
+        if m_first and vcount > 1:
+            first_size = max(1, min(int(m_first.group(1)), total))
+            base, extra = divmod(total - first_size, vcount - 1)
+            sizes = [first_size] + [
+                base + (1 if i < extra else 0) for i in range(vcount - 1)
+            ]
+        else:
+            base, extra = divmod(total, vcount)
+            sizes = [base + (1 if i < extra else 0) for i in range(vcount)]
+
         volumes = []
-        base, extra = divmod(total, vcount)
         start = 1
-        for v in range(1, vcount + 1):
-            size = base + (1 if v <= extra else 0)
+        for v, size in enumerate(sizes, start=1):
             end = start + size - 1
             volumes.append({
                 "volume_number": v,
@@ -306,6 +320,14 @@ class ScriptedFakeLLM:
             })
             start = end + 1
 
+        # chapters：超长篇模式只产第 1 卷的详细章纲（真实 LLM 行为），
+        # 后续卷由 pipeline._extend_outline 按需扩卷 —— 刻意走真实扩卷
+        # 路径，回归"扩卷跳卷"（31≠30 卷边界错位）场景。
+        if m_first and vcount > 1:
+            chapter_nums = volumes[0]["chapters"]
+        else:
+            chapter_nums = list(range(1, total + 1))
+
         return {
             "main_storyline": {
                 "protagonist": "陆辰",
@@ -317,7 +339,7 @@ class ScriptedFakeLLM:
             },
             "acts": acts,
             "volumes": volumes,
-            "chapters": [self._chapter_outline_entry(i) for i in range(1, total + 1)],
+            "chapters": [self._chapter_outline_entry(i) for i in chapter_nums],
         }
 
     def _volume_outline(self, user: str) -> dict:
