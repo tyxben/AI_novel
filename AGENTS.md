@@ -49,6 +49,7 @@
 - `src/novel/services/ledger_store.py` - **LedgerStore** facade：统一包装 ObligationTracker + ForeshadowingService + CharacterArcTracker + MilestoneTracker + EntityService
 - `src/novel/services/brief_assembler.py` - BriefAssembler（继承 ContinuityService shim，逐步替代）
 - `src/novel/services/prev_tail_summarizer.py` - **PrevTailSummarizer**（C3 真修，commit `15095b3`）：上章末 500 字 → ≤200 字结构化摘要 + 15-char verbatim 后校验。pipeline 所有 Writer 通道（generate / polish / apply_feedback / rewrite_affected）共用；ChapterPlanner 内部 wrapper 委托
+- `src/novel/pipeline_ops/` - **Phase A1** 从 `pipeline.py` 抽出的纯函数子包：`titles.py`（标题族启发式）、`checkpoint.py`（checkpoint 读写 + state 去重/合并）、`outline_ops.py`（大纲查询/占位补全/扩卷/resize）、`chapter_record.py`（章节记录 + actual_summary 回填）。`pipeline.py` 保留 thin wrapper + 顶层 re-export，`patch("src.novel.pipeline.XXX")` 路径不变
 - `src/novel/quality/` - **Phase 5** 质量评估（7 维度 + LLM-as-judge + A/B pairwise）
 - `src/novel/tools/` - ChapterDigest / BriefValidator / StyleAnalysisTool / writer_postprocess（BM25Retriever / CharacterTool / WorldSettingTool / ConsistencyTool / QualityCheckTool / ForeshadowingTool / react_writer_tools 已删；StyleAnalysisTool 仍在，`pipeline.py` polish_chapters 在用）
 - 规划文档 `specs/architecture-rework-2026/`（AUDIT / DESIGN / PHASE4 / PHASE5 / README）
