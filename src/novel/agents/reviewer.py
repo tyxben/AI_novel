@@ -766,6 +766,63 @@ def reviewer_node(state: NovelState) -> dict[str, Any]:
             raw_response=f"Reviewer error: {exc}",
         )
 
+    # --- BriefValidator：章节任务书兑现验证（只标问题，不重写） ---
+    # 与口头禅/ledger 规则项同级并入 issues。LLM 驱动：llm 不可用或
+    # 任务书为空时跳过；任何异常降级为"不标"，绝不阻断审稿。
+    brief_report: dict[str, Any] | None = None
+    brief = state.get("current_chapter_brief") or ch_outline.get("chapter_brief") or {}
+    validator = state.get("brief_validator")
+    if validator is None and llm is not None:
+        try:
+            from src.novel.tools.brief_validator import BriefValidator
+
+            validator = BriefValidator(llm)
+        except Exception:  # noqa: BLE001
+            validator = None
+    if validator is not None and isinstance(brief, dict) and any(brief.values()):
+        try:
+            brief_report = validator.validate_chapter(
+                chapter_text=chapter_text,
+                chapter_brief=brief,
+                chapter_number=chapter_number,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("BriefValidator 验证失败（非阻塞）: %s", exc)
+            brief_report = None
+
+    if brief_report and not brief_report.get("overall_pass", True):
+        for item in brief_report.get("item_results", []):
+            if item.get("fulfilled", True):
+                continue
+            item_name = str(item.get("item_name") or "?")
+            result.issues.append(
+                CritiqueIssue(
+                    type="brief_fulfillment",
+                    severity=(
+                        "high"
+                        if item_name in ("main_conflict", "payoff")
+                        else "medium"
+                    ),
+                    quote=str(item.get("evidence") or "")[:200],
+                    reason=(
+                        f"任务书未兑现 [{item_name}]："
+                        f"预期「{item.get('expected', '')}」，"
+                        f"{item.get('reason') or '正文中未见兑现'}"
+                    ),
+                )
+            )
+        decisions.append(
+            _make_decision(
+                step="brief_validation",
+                decision="任务书兑现存在缺口(仅报告)",
+                reason=(
+                    f"pass_rate={brief_report.get('pass_rate', 0):.2f}, "
+                    f"unfulfilled={brief_report.get('unfulfilled_items', [])}"
+                ),
+                data={"suggested_debts": brief_report.get("suggested_debts", [])},
+            )
+        )
+
     decisions.append(
         _make_decision(
             step="review_chapter",
@@ -797,6 +854,7 @@ def reviewer_node(state: NovelState) -> dict[str, Any]:
         "overall_assessment": result.overall_assessment,
         "style_overuse_hits": result.style_overuse_hits,
         "consistency_flags": [f.model_dump() for f in result.consistency_flags],
+        "brief_fulfillment": brief_report,
         # Back-compat keys expected by _build_chapter_record (always empty/trivial now):
         "rule_check": {"passed": True},
         "scores": {},

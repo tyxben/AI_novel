@@ -146,6 +146,28 @@ class ObligationTracker:
             if r.get("status") in ("pending", "overdue")
         ]
 
+    def get_debts_by_source(self, source_chapter: int) -> list[dict]:
+        """Return all debts (any status) created in *source_chapter*.
+
+        Used by post-chapter debt extraction to deduplicate re-extraction
+        of the same chapter (idempotency on rewrite/resume).
+
+        Args:
+            source_chapter: The chapter the debts originate from.
+
+        Returns:
+            List of debt dicts with ``source_chapter == source_chapter``.
+        """
+        if self._mem_store is not None:
+            return [
+                dict(d) for d in self._mem_store.values()
+                if d["source_chapter"] == source_chapter
+            ]
+        return [
+            dict(r)
+            for r in self.db.query_debts(source_chapter=source_chapter)
+        ]
+
     def mark_debt_fulfilled(
         self, debt_id: str, chapter_num: int, note: str | None = None
     ) -> None:

@@ -32,7 +32,7 @@
 | VolumeDirector | `volume_director.py` | 单卷细纲 + 卷结算（propose_volume_outline + settle_volume + plan_volume_breakdown） | — |
 | ChapterPlanner | `chapter_planner.py` | 单章 brief 组装（消费 LedgerStore snapshot），吸收 hook_generator + dynamic_outline | PlotPlanner |
 | Writer | `writer.py` | 逐场景章节生成（2000-3000 字/章，单趟 one-shot 生成；writer_react 已删） | — |
-| Reviewer | `reviewer.py` | 单入口审稿（quality + consistency + style 三维度联合报告，**不打分只标问题**），吃 LedgerStore + StyleProfile | ConsistencyChecker + StyleKeeper + QualityReviewer + ChapterCritic |
+| Reviewer | `reviewer.py` | 单入口审稿（quality + consistency + style + brief_fulfillment 任务书兑现四维度联合报告，**不打分只标问题**），吃 LedgerStore + StyleProfile + BriefValidator | ConsistencyChecker + StyleKeeper + QualityReviewer + ChapterCritic |
 
 > FeedbackAnalyzer 逻辑下放到 `pipeline.apply_feedback` 直接 LLM 调用，不再作为独立 Agent。
 > NovelDirector 仅保留 `plan_next_chapter` / `generate_volume_outline` / `generate_volume_milestones` 三个卷级工具方法。
@@ -52,7 +52,8 @@
 - `src/novel/pipeline_ops/` - **Phase A1** 从 `pipeline.py` 抽出的纯函数子包：`titles.py`（标题族启发式）、`checkpoint.py`（checkpoint 读写 + state 去重/合并）、`outline_ops.py`（大纲查询/占位补全/扩卷/resize）、`chapter_record.py`（章节记录 + actual_summary 回填）。`pipeline.py` 保留 thin wrapper + 顶层 re-export，`patch("src.novel.pipeline.XXX")` 路径不变
 - `src/novel/services/scale_profile.py` - **ScaleProfile**（Phase A3）：规模自适应阈值集，按章节数/目标字数分 short（≤15章或≤3万字）/ medium（≤100章或≤30万字）/ long 三档，收敛管线中散布的硬编码窗口/频率阈值；`to_state()` 可序列化进 checkpoint
 - `src/novel/quality/` - **Phase 5** 质量评估（7 维度 + LLM-as-judge + A/B pairwise）
-- `src/novel/tools/` - ChapterDigest / BriefValidator / StyleAnalysisTool / writer_postprocess（BM25Retriever / CharacterTool / WorldSettingTool / ConsistencyTool / QualityCheckTool / ForeshadowingTool / react_writer_tools 已删；StyleAnalysisTool 仍在，`pipeline.py` polish_chapters 在用）
+- `src/novel/services/debt_extractor.py` - **DebtExtractor**（narrative-control 已接线）：`state_writeback_node` 章后调用 `extract_from_chapter()` 登记进 ObligationTracker（幂等：按 `source_chapter`+描述去重，同章重写/续跑不重复；异常降级非阻塞 warning；LLM 不可用时自动退规则提取）。下游 `debt_summary` 注入 Writer / escalate / 伏笔回收兑现由此获得真实数据
+- `src/novel/tools/` - ChapterDigest / BriefValidator / StyleAnalysisTool / writer_postprocess（BM25Retriever / CharacterTool / WorldSettingTool / ConsistencyTool / QualityCheckTool / ForeshadowingTool / react_writer_tools 已删；StyleAnalysisTool 仍在，`pipeline.py` polish_chapters 在用；**BriefValidator 已接线** `reviewer_node`：任务书兑现缺口以 `brief_fulfillment` issue 并入 CritiqueResult，只标问题不重写，LLM 不可用/任务书为空时跳过）。接线回归测试 `tests/novel/test_narrative_control_wiring.py`
 - 规划文档 `specs/architecture-rework-2026/`（AUDIT / DESIGN / PHASE4 / PHASE5 / README）
 
 **分层测试**:

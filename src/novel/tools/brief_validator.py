@@ -1,8 +1,10 @@
 """BriefValidator — checks if a generated chapter fulfilled its chapter_brief task list.
 
-Historically called by QualityReviewer (Phase 0). After Phase 2-β merge the
-QualityReviewer → Reviewer, this validator is available for the new Reviewer
-or Verifier to call but no longer wired into the chapter graph by default.
+Historically called by QualityReviewer (Phase 0). After the Phase 2-β merge
+(QualityReviewer → Reviewer) it is wired into ``reviewer_node``
+(``src/novel/agents/reviewer.py``): the validation report is merged into
+``CritiqueResult.issues`` as ``brief_fulfillment`` items — flag-only, never
+triggers an automatic rewrite.
 """
 
 from __future__ import annotations
