@@ -2,11 +2,15 @@
 
 覆盖：
 - CritiqueResult 无打分字段、severity 计数、writer_prompt 格式
-- LLM 批评维度（happy / failure / empty / garbage / partial JSON / invalid severity）
+- LLM checklist 批评维度（P0-2：checklist 结构解析、fail→issue 转换、
+  旧 issues 结构兼容、happy / failure / empty / garbage / partial JSON /
+  invalid severity）
+- 近 N 章 actual_summary 视野注入 prompt（P0-2）
 - StyleProfile.detect_overuse 命中进 style_overuse_hits
 - LedgerStore 一致性（伏笔未兑现/债务未兑现/角色死而复活/里程碑未达）
 - Ledger / StyleProfile 为 None 优雅降级
-- reviewer_node：写 state["current_chapter_quality"]、不触发 writer 回写
+- reviewer_node：写 state["current_chapter_quality"]、不触发 writer 回写、
+  近章摘要按 ScaleProfile.recent_window 注入
 - Reviewer 无 score 字段、need_rewrite 只是信息标签
 """
 
@@ -18,7 +22,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from src.novel.agents.reviewer import Reviewer, reviewer_node
+from src.novel.agents.reviewer import (
+    Reviewer,
+    _collect_recent_summaries,
+    reviewer_node,
+)
 from src.novel.models.critique_result import (
     ConsistencyFlag,
     CritiqueIssue,
@@ -39,6 +47,18 @@ class FakeLLMResponse:
     usage: dict | None = None
 
 
+def _all_pass_checklist() -> list[dict]:
+    dims = [
+        "pacing", "characterization", "world_consistency", "dialogue",
+        "trope_overuse", "transition", "logic", "consistency",
+        "cross_chapter_repetition",
+    ]
+    return [
+        {"id": i + 1, "dimension": d, "pass": True, "evidence": ""}
+        for i, d in enumerate(dims)
+    ]
+
+
 def _mock_llm(payload: dict | str | Exception | None = None):
     llm = MagicMock()
     if isinstance(payload, Exception):
@@ -46,8 +66,8 @@ def _mock_llm(payload: dict | str | Exception | None = None):
     else:
         if payload is None:
             payload = {
+                "checklist": _all_pass_checklist(),
                 "strengths": ["节奏不错"],
-                "issues": [],
                 "specific_revisions": [],
                 "overall_assessment": "还行",
             }
@@ -150,17 +170,18 @@ class TestCritiqueResultModel:
 
 class TestReviewerLLMDimension:
     def test_happy_path(self):
+        checklist = _all_pass_checklist()
+        checklist[4] = {
+            "id": 5,
+            "dimension": "trope_overuse",
+            "pass": False,
+            "severity": "high",
+            "evidence": "黑眸一凝",
+        }
         llm = _mock_llm(
             {
+                "checklist": checklist,
                 "strengths": ["节奏紧凑"],
-                "issues": [
-                    {
-                        "type": "trope_overuse",
-                        "severity": "high",
-                        "quote": "黑眸一凝",
-                        "reason": "套路词重复",
-                    }
-                ],
                 "specific_revisions": [
                     {"target": "黑眸一凝", "suggestion": "瞳孔骤缩"}
                 ],
@@ -176,6 +197,7 @@ class TestReviewerLLMDimension:
         assert r.chapter_number == 10
         assert "节奏紧凑" in r.strengths
         assert len(r.issues) == 1
+        assert r.issues[0].type == "trope_overuse"
         assert r.issues[0].severity == "high"
         assert r.need_rewrite is True
 
@@ -200,12 +222,47 @@ class TestReviewerLLMDimension:
 
     def test_partial_json_extracts_what_it_can(self):
         llm = _mock_llm(
-            'prefix text: {"strengths": ["开篇好"], "issues": []}'
+            'prefix text: {"strengths": ["开篇好"], "checklist": []}'
         )
         r = Reviewer(llm).review("正文", chapter_number=1)
         assert "开篇好" in r.strengths
 
+    def test_legacy_issues_shape_still_parsed(self):
+        """旧自由文本结构（无 checklist、有 issues）仍兼容解析。"""
+        llm = _mock_llm(
+            {
+                "issues": [
+                    {
+                        "type": "pacing",
+                        "severity": "high",
+                        "quote": "拖沓段落",
+                        "reason": "节奏拖",
+                    }
+                ]
+            }
+        )
+        r = Reviewer(llm).review("正文", chapter_number=1)
+        assert len(r.issues) == 1
+        assert r.issues[0].type == "pacing"
+        assert r.issues[0].severity == "high"
+
+    def test_invalid_severity_falls_back_to_medium(self):
+        """checklist fail 项 severity 非法 → 落回 medium，不丢问题信号。"""
+        checklist = _all_pass_checklist()
+        checklist[0] = {
+            "id": 1,
+            "dimension": "pacing",
+            "pass": False,
+            "severity": "INVALID",
+            "evidence": "原地踏步",
+        }
+        llm = _mock_llm({"checklist": checklist})
+        r = Reviewer(llm).review("正文", chapter_number=1)
+        assert len(r.issues) == 1
+        assert r.issues[0].severity == "medium"
+
     def test_invalid_severity_drops_issue(self):
+        """旧 issues 结构里 severity 非法 → 该条丢弃，不拖垮整个结果。"""
         llm = _mock_llm(
             {
                 "issues": [
@@ -214,11 +271,10 @@ class TestReviewerLLMDimension:
             }
         )
         r = Reviewer(llm).review("正文", chapter_number=1)
-        # Invalid severity crashes validation for this issue → dropped (not entire result)
         assert all(i.severity in {"low", "medium", "high"} for i in r.issues)
 
     def test_uses_json_mode(self):
-        llm = _mock_llm({"issues": []})
+        llm = _mock_llm({"checklist": _all_pass_checklist()})
         Reviewer(llm).review("正文", chapter_number=1)
         # Validate json_mode=True was passed
         kwargs = llm.chat.call_args.kwargs
@@ -231,7 +287,7 @@ class TestReviewerLLMDimension:
         assert "LLM 不可用" in r.raw_response
 
     def test_prior_critiques_injected_into_prompt(self):
-        llm = _mock_llm({"issues": [], "strengths": []})
+        llm = _mock_llm({"checklist": _all_pass_checklist(), "strengths": []})
         prior = [
             CritiqueResult(
                 issues=[CritiqueIssue(type="pacing", severity="high", reason="拖沓")]
@@ -241,6 +297,221 @@ class TestReviewerLLMDimension:
         user_msg = llm.chat.call_args[0][0][1]["content"]
         assert "先前批注" in user_msg
         assert "拖沓" in user_msg
+
+
+# ---------------------------------------------------------------------------
+# Checklist 二元判定（P0-2）
+# ---------------------------------------------------------------------------
+
+
+class TestChecklistParsing:
+    def test_all_pass_yields_no_issues(self):
+        llm = _mock_llm({"checklist": _all_pass_checklist()})
+        r = Reviewer(llm).review("正文", chapter_number=1)
+        assert r.issues == []
+        assert r.need_rewrite is False
+
+    def test_fail_becomes_issue_with_question_and_evidence(self):
+        checklist = _all_pass_checklist()
+        checklist[7] = {
+            "id": 8,
+            "dimension": "consistency",
+            "pass": False,
+            "severity": "high",
+            "evidence": "第三章已说他左臂受伤",
+        }
+        llm = _mock_llm({"checklist": checklist})
+        r = Reviewer(llm).review("正文", chapter_number=4)
+        assert len(r.issues) == 1
+        issue = r.issues[0]
+        assert issue.type == "consistency"
+        assert issue.severity == "high"
+        assert "前文事实" in issue.reason  # checklist 问题原文回填
+        assert "第三章已说他左臂受伤" in issue.reason
+        assert issue.quote == "第三章已说他左臂受伤"
+
+    def test_cross_chapter_repetition_dimension(self):
+        checklist = _all_pass_checklist()
+        checklist[8] = {
+            "id": 9,
+            "dimension": "cross_chapter_repetition",
+            "pass": False,
+            "severity": "medium",
+            "evidence": "与第6章同样的密室寻宝桥段",
+        }
+        llm = _mock_llm({"checklist": checklist})
+        r = Reviewer(llm).review("正文", chapter_number=10)
+        assert r.issues[0].type == "cross_chapter_repetition"
+
+    def test_unknown_dimension_falls_back_to_other(self):
+        llm = _mock_llm(
+            {
+                "checklist": [
+                    {
+                        "id": 99,
+                        "dimension": "made_up_dim",
+                        "pass": False,
+                        "evidence": "x",
+                    }
+                ]
+            }
+        )
+        r = Reviewer(llm).review("正文", chapter_number=1)
+        assert r.issues[0].type == "other"
+
+    def test_missing_dimension_backfilled_from_id(self):
+        llm = _mock_llm(
+            {"checklist": [{"id": 7, "pass": False, "evidence": "时间线错乱"}]}
+        )
+        r = Reviewer(llm).review("正文", chapter_number=1)
+        assert r.issues[0].type == "logic"
+
+    def test_string_false_counts_as_fail(self):
+        llm = _mock_llm(
+            {
+                "checklist": [
+                    {"id": 1, "dimension": "pacing", "pass": "false",
+                     "evidence": "注水"}
+                ]
+            }
+        )
+        r = Reviewer(llm).review("正文", chapter_number=1)
+        assert len(r.issues) == 1
+
+    def test_missing_pass_field_counts_as_pass(self):
+        llm = _mock_llm(
+            {"checklist": [{"id": 1, "dimension": "pacing"}]}
+        )
+        r = Reviewer(llm).review("正文", chapter_number=1)
+        assert r.issues == []
+
+    def test_checklist_and_legacy_issues_merge(self):
+        llm = _mock_llm(
+            {
+                "checklist": [
+                    {"id": 7, "dimension": "logic", "pass": False,
+                     "evidence": "矛盾"}
+                ],
+                "issues": [
+                    {"type": "dialogue", "severity": "low", "reason": "对白弱"}
+                ],
+            }
+        )
+        r = Reviewer(llm).review("正文", chapter_number=1)
+        types = {i.type for i in r.issues}
+        assert types == {"logic", "dialogue"}
+
+    def test_system_prompt_contains_all_checklist_dimensions(self):
+        llm = _mock_llm({"checklist": _all_pass_checklist()})
+        Reviewer(llm).review("正文", chapter_number=1)
+        system_msg = llm.chat.call_args[0][0][0]["content"]
+        for dim in (
+            "pacing", "characterization", "world_consistency", "dialogue",
+            "trope_overuse", "transition", "logic", "consistency",
+            "cross_chapter_repetition",
+        ):
+            assert dim in system_msg
+        assert "结构化审稿" in system_msg  # fake_llm 路由锚点不能丢
+
+
+# ---------------------------------------------------------------------------
+# 近 N 章摘要视野（P0-2）
+# ---------------------------------------------------------------------------
+
+
+class TestRecentSummariesVision:
+    def test_summaries_injected_into_user_prompt(self):
+        llm = _mock_llm({"checklist": _all_pass_checklist()})
+        summaries = [
+            {"chapter_number": 3, "summary": "主角在断魂崖夺得古镜。"},
+            {"chapter_number": 4, "summary": "主角遭青云镇伏击后脱身。"},
+        ]
+        Reviewer(llm).review(
+            "正文", chapter_number=5, recent_summaries=summaries
+        )
+        user_msg = llm.chat.call_args[0][0][1]["content"]
+        assert "近 2 章剧情摘要" in user_msg
+        assert "断魂崖夺得古镜" in user_msg
+        assert "青云镇伏击" in user_msg
+
+    def test_no_summaries_no_block(self):
+        llm = _mock_llm({"checklist": _all_pass_checklist()})
+        Reviewer(llm).review("正文", chapter_number=1)
+        user_msg = llm.chat.call_args[0][0][1]["content"]
+        assert "剧情摘要" not in user_msg
+
+    def test_collect_recent_summaries_from_state_outline(self):
+        state = {
+            "outline": {
+                "chapters": [
+                    {"chapter_number": i, "actual_summary": f"第{i}章摘要。"}
+                    for i in range(1, 9)
+                ]
+            }
+        }
+        # limit=5 → 只取最近 5 章，且排除当前章
+        rows = _collect_recent_summaries(state, chapter_number=8, limit=5)
+        assert [r["chapter_number"] for r in rows] == [3, 4, 5, 6, 7]
+        assert all("摘要" in r["summary"] for r in rows)
+
+    def test_collect_recent_summaries_truncates_and_skips_bad(self):
+        state = {
+            "outline": {
+                "chapters": [
+                    {"chapter_number": 1, "actual_summary": "长" * 500},
+                    {"chapter_number": 2, "actual_summary": ""},
+                    {"chapter_number": 3},  # 无 actual_summary
+                    {"chapter_number": "4", "actual_summary": "坏章节号"},
+                    {"chapter_number": 4, "actual_summary": "正常摘要"},
+                ]
+            }
+        }
+        rows = _collect_recent_summaries(state, chapter_number=5, limit=10)
+        assert [r["chapter_number"] for r in rows] == [1, 4]
+        assert len(rows[0]["summary"]) == 200
+
+    def test_collect_recent_summaries_no_outline(self):
+        assert _collect_recent_summaries({}, chapter_number=5, limit=5) == []
+        assert _collect_recent_summaries(
+            {"outline": {"chapters": []}}, chapter_number=5, limit=5
+        ) == []
+
+    def test_node_injects_summaries_via_scale_profile(self, monkeypatch):
+        """reviewer_node：outline.actual_summary 按 ScaleProfile.recent_window 进 prompt。"""
+        captured: dict = {}
+
+        class _CaptureLLM:
+            def chat(self, messages, **kw):
+                captured["user"] = messages[1]["content"]
+                return FakeLLMResponse(
+                    content=json.dumps(
+                        {"checklist": _all_pass_checklist()},
+                        ensure_ascii=False,
+                    )
+                )
+
+        monkeypatch.setattr(
+            "src.llm.llm_client.create_llm_client", lambda _c: _CaptureLLM()
+        )
+        state = {
+            "current_chapter_text": "正文",
+            "current_chapter": 6,
+            "config": {"llm": {"provider": "mock"}},
+            "outline": {
+                "chapters": [
+                    {"chapter_number": i,
+                     "actual_summary": f"第{i}章发生了关键事件。"}
+                    for i in range(1, 6)
+                ]
+            },
+            # long 档 recent_window=10，但可用摘要只有 5 条
+            "scale_profile": {"tier": "long", "recent_window": 10},
+        }
+        reviewer_node(state)
+        user_msg = captured["user"]
+        assert "近 5 章剧情摘要" in user_msg
+        assert "第1章发生了关键事件" in user_msg
+        assert "第5章发生了关键事件" in user_msg
 
 
 # ---------------------------------------------------------------------------

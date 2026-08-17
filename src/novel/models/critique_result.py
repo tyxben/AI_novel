@@ -42,6 +42,7 @@ IssueType = Literal[
     "style_overuse",            # 本书口头禅过密
     "cross_chapter_verbatim",   # 跨章 verbatim 复读（C 阶段 P2 兜底网，2026-04-28）
     "brief_fulfillment",        # 章节任务书未兑现（BriefValidator，reviewer_node 并入）
+    "cross_chapter_repetition", # 与近 N 章桥段/场景雷同（P0-2 checklist 跨章项）
     "other",
 ]
 

@@ -540,9 +540,19 @@ class ScriptedFakeLLM:
 
     @staticmethod
     def _review() -> dict:
+        # P0-2：Reviewer 审稿已 checklist 化，fake 返回全 pass 的合法 checklist
+        # JSON（dimension 与 reviewer._CHECKLIST_ITEMS 对齐）。
+        dimensions = [
+            "pacing", "characterization", "world_consistency", "dialogue",
+            "trope_overuse", "transition", "logic", "consistency",
+            "cross_chapter_repetition",
+        ]
         return {
+            "checklist": [
+                {"id": i + 1, "dimension": d, "pass": True, "evidence": ""}
+                for i, d in enumerate(dimensions)
+            ],
             "strengths": ["场景推进清晰", "章尾收束完整"],
-            "issues": [],
             "specific_revisions": [],
             "overall_assessment": "结构完整，节奏稳定，无硬伤。",
         }
