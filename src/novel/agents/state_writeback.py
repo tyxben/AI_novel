@@ -890,6 +890,68 @@ def _is_matching_debt(
     return overlap_ratio >= 0.3
 
 
+def _extract_and_record_debts(
+    debt_extractor: Any,
+    obligation_tracker: Any,
+    chapter_text: str,
+    chapter_number: int,
+) -> int:
+    """Extract narrative debts from the chapter and register them.
+
+    Bridges ``DebtExtractor`` (post-write extraction) into
+    ``ObligationTracker`` so the ledger stops running empty.
+
+    Idempotent: a debt whose description duplicates an existing debt from
+    the same source chapter (rewrite/resume of the same chapter) is
+    skipped.  Debts within the same batch are deduplicated as well.
+
+    Returns:
+        Number of debts newly registered.
+    """
+    from src.novel.services.debt_extractor import DebtExtractor
+
+    result = debt_extractor.extract_from_chapter(
+        chapter_text=chapter_text,
+        chapter_number=chapter_number,
+    )
+    debts = result.get("debts", []) if isinstance(result, dict) else []
+    if not debts:
+        return 0
+
+    try:
+        existing = obligation_tracker.get_debts_by_source(chapter_number)
+    except Exception:
+        existing = []
+
+    added = 0
+    for debt in debts:
+        desc = debt.get("description", "")
+        if not desc:
+            continue
+        if any(
+            old.get("description") == desc
+            or DebtExtractor._is_similar(debt, old)
+            for old in existing
+        ):
+            continue
+        obligation_tracker.add_debt(
+            debt_id=debt.get("debt_id") or f"debt_{chapter_number}_{added}",
+            source_chapter=chapter_number,
+            debt_type=debt.get("type", "pay_within_3"),
+            description=desc,
+            target_chapter=debt.get("target_chapter"),
+            urgency_level=debt.get("urgency_level", "normal"),
+            character_pending=debt.get("character_pending_actions"),
+            emotional_debt=debt.get("emotional_debt"),
+        )
+        existing.append(debt)
+        added += 1
+
+    if added:
+        log.info("第%d章提取登记 %d 条叙事债务", chapter_number, added)
+    return added
+
+
 # ---------------------------------------------------------------------------
 # LangGraph node function
 # ---------------------------------------------------------------------------
@@ -989,6 +1051,18 @@ def state_writeback_node(state: NovelState) -> dict[str, Any]:
             except Exception:
                 pass
 
+    # --- Step 4: Narrative debt extraction (DebtExtractor → ObligationTracker) ---
+    debts_added = 0
+    debt_extractor = state.get("debt_extractor")
+    if debt_extractor is not None and obligation_tracker is not None:
+        try:
+            debts_added = _extract_and_record_debts(
+                debt_extractor, obligation_tracker, chapter_text, current_chapter
+            )
+        except Exception as exc:
+            log.warning("StateWriteback: 债务提取失败（非阻塞）: %s", exc)
+    summary["debts_added"] = debts_added
+
     decisions.append(
         _make_decision(
             step="state_writeback",
@@ -997,7 +1071,8 @@ def state_writeback_node(state: NovelState) -> dict[str, Any]:
                    f"{summary.get('characters_updated', 0)} chars, "
                    f"{summary.get('world_updates_applied', 0)} world, "
                    f"{summary.get('foreshadowing_planted', 0)} planted, "
-                   f"{summary.get('debts_fulfilled', 0)} debts fulfilled",
+                   f"{summary.get('debts_fulfilled', 0)} debts fulfilled, "
+                   f"{summary.get('debts_added', 0)} debts added",
             data=summary,
         )
     )
