@@ -32,7 +32,7 @@
 | VolumeDirector | `volume_director.py` | 单卷细纲 + 卷结算（propose_volume_outline + settle_volume + plan_volume_breakdown） | — |
 | ChapterPlanner | `chapter_planner.py` | 单章 brief 组装（消费 LedgerStore snapshot），吸收 hook_generator + dynamic_outline | PlotPlanner |
 | Writer | `writer.py` | 逐场景章节生成（2000-3000 字/章，单趟 one-shot 生成；writer_react 已删） | — |
-| Reviewer | `reviewer.py` | 单入口审稿（quality + consistency + style + brief_fulfillment 任务书兑现四维度联合报告，**不打分只标问题**），吃 LedgerStore + StyleProfile + BriefValidator | ConsistencyChecker + StyleKeeper + QualityReviewer + ChapterCritic |
+| Reviewer | `reviewer.py` | 单入口审稿：LLM **二元 checklist**（P0-2，9 项是/否判定含跨章雷同项，fail→CritiqueIssue，兼容旧 issues 结构）+ consistency + style + brief_fulfillment 任务书兑现联合报告（**不打分只标问题**），吃 LedgerStore + StyleProfile + BriefValidator + 近 N 章 actual_summary 视野（`ScaleProfile.recent_window`，≤10 条 ×200 字） | ConsistencyChecker + StyleKeeper + QualityReviewer + ChapterCritic |
 
 > FeedbackAnalyzer 逻辑下放到 `pipeline.apply_feedback` 直接 LLM 调用，不再作为独立 Agent。
 > NovelDirector 仅保留 `plan_next_chapter` / `generate_volume_outline` / `generate_volume_milestones` 三个卷级工具方法。

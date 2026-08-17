@@ -3,8 +3,14 @@
 取代以下三个 Agent：
 
 * ``QualityReviewer``：打分 + 规则硬指标 → **删除** 打分维度，保留批评
+  （P0-2 起批评改为 CheckEval 式**二元 checklist**：9 项是/否判定，
+  fail 项转 CritiqueIssue，兼容旧自由文本 issues 结构）
 * ``ConsistencyChecker``：LLM 事实提取/三层矛盾 → **退化**为 Ledger 快照对读
 * ``StyleKeeper``：风格预设对比 + AI 黑名单 → **退化**为 StyleProfile.detect_overuse
+
+审稿视野（P0-2）：除本章正文 + 上章末 500 字外，``reviewer_node`` 还会按
+``ScaleProfile.recent_window``（≤10）从 state.outline 收集近 N 章
+``actual_summary`` 注入 prompt，供 checklist 第 9 项跨章雷同判定。
 
 核心理念（``specs/architecture-rework-2026/DESIGN.md`` Part 2 A5）：
 
@@ -26,7 +32,7 @@ from __future__ import annotations
 import logging
 import re as _re
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, get_args
 
 from src.llm.llm_client import LLMClient
 from src.novel.agents.state import Decision, NovelState
@@ -48,30 +54,34 @@ log = logging.getLogger("novel.reviewer")
 
 _SYSTEM_PROMPT_TEMPLATE = """你是一位资深小说编辑，正在给一本中文长篇小说做结构化审稿。
 
-你的任务是给出**可执行的修改建议**，不是泛泛打分。
+审稿方式：逐条回答下面的**是非检查清单**（CheckEval 式二元判定）。
+每条只判 "pass"（是 / 无问题）或 "fail"（否 / 存在问题），
+不要泛泛打分，不要写套话。
 
-审稿维度：
-- pacing（节奏）：拖沓、信息堆叠、转场生硬
-- characterization（人物）：动机不清、性格漂移、配角脸谱化
-- world_consistency（世界观）：与已建立设定矛盾、突然引入无铺垫的新元素
-- dialogue（对话）：所有人语气雷同、独白过长、对白不推进剧情
-- trope_overuse（套路化表达）：**根据场景判断**是否滥用，不要机械数次数。
-  下面是本书的观察名单（watchlist，不是禁用名单）：{watchlist_block}
-  判断准则：
-    · 单次出现 + 场景匹配（如"瞳孔骤缩"用在惊愕反转处）→ 不算 issue
-    · 同一短语在本章 ≥3 次，或用在不需要强烈情绪的场景 → 标 issue
-    · 全章弥漫套话堆砌 → 标 high
-- transition（衔接）：与上章脱节、首句重复、悬念断裂
-- logic（逻辑）：情节矛盾、时间线错乱、动作不合理
-- consistency（一致性）：与前文事实/角色状态/伏笔承诺冲突（附 ledger 快照参考）
+检查清单（必须逐项判定，共 9 条）：
+1. [pacing] 本章主冲突是否有实质推进，而非原地踏步或注水拖沓？
+2. [characterization] 主要角色的言行是否符合其已建立的动机与性格，无性格漂移或配角脸谱化？
+3. [world_consistency] 本章是否未与已建立的世界观/设定矛盾，新引入的元素均有铺垫？
+4. [dialogue] 对话是否自然、人物口吻有区分，且能推进剧情（无雷同腔调、无冗长独白）？
+5. [trope_overuse] 本章是否克制使用套路化表达？
+   下面是本书的观察名单（watchlist，不是禁用名单）：{watchlist_block}
+   判断准则（**根据场景判断**，不要机械数次数）：
+     · 单次出现 + 场景匹配（如"瞳孔骤缩"用在惊愕反转处）→ pass
+     · 同一短语在本章 ≥3 次，或用在不需要强烈情绪的场景 → fail
+     · 全章弥漫套话堆砌 → fail 且 severity=high
+6. [transition] 本章开头是否与上一章结尾衔接顺畅，无脱节、无首句复读、无悬念断裂？
+7. [logic] 情节、时间线与人物动作是否合理自洽，无矛盾？
+8. [consistency] 本章是否与前文事实、角色状态、伏笔承诺保持一致？
+9. [cross_chapter_repetition] 本章的桥段/场景是否与近几章（见用户消息里的
+   近章摘要列表）明显雷同？未提供摘要列表时本条按 pass 处理。
 
 严格输出 JSON：
 {{
-  "strengths": ["..."],
-  "issues": [
-    {{"type": "pacing|characterization|...", "severity": "low|medium|high",
-     "quote": "原文引用，≤80字", "reason": "问题描述"}}
+  "checklist": [
+    {{"id": 1, "dimension": "pacing", "pass": true,
+     "severity": "medium", "evidence": ""}}
   ],
+  "strengths": ["..."],
   "specific_revisions": [
     {{"target": "原文引用，≤80字", "suggestion": "改成什么样"}}
   ],
@@ -79,12 +89,71 @@ _SYSTEM_PROMPT_TEMPLATE = """你是一位资深小说编辑，正在给一本中
 }}
 
 要求：
-- 不要输出 JSON 之外的任何文字（不要 markdown 代码块）
-- issues 至少 1 条，严重的标 high
-- specific_revisions 至少 2 条，针对最严重的问题
+- checklist 必须覆盖全部 9 项，id 与上面清单一一对应，不得遗漏、不得新增
+- pass=false 时必须给 evidence（原文引用或一句说明，≤50字）；pass=true 时 evidence 留空
+- severity 仅在 pass=false 时有意义：low|medium|high，拿不准用 medium
+- specific_revisions：有 fail 项时至少 1 条，针对最严重的问题；全部 pass 时可给空数组
 - 引用原文要精确，不要意译
-- 章节质量好就少标 issues，但 strengths 必须填
+- strengths 必须填
+- 不要输出 JSON 之外的任何文字（不要 markdown 代码块）
 """
+
+
+# Checklist 定义：id → (dimension, 判定问题)。dimension 与 CritiqueIssue.type
+# 对齐；fail 项由 _issues_from_checklist 转成 CritiqueIssue。
+_CHECKLIST_ITEMS: tuple[tuple[int, str, str], ...] = (
+    (1, "pacing", "本章主冲突是否有实质推进，而非原地踏步或注水拖沓"),
+    (2, "characterization", "主要角色的言行是否符合其已建立的动机与性格"),
+    (3, "world_consistency", "本章是否未与已建立的世界观/设定矛盾"),
+    (4, "dialogue", "对话是否自然、人物口吻有区分且推进剧情"),
+    (5, "trope_overuse", "本章是否克制使用套路化表达"),
+    (6, "transition", "本章开头是否与上一章结尾衔接顺畅"),
+    (7, "logic", "情节、时间线与人物动作是否合理自洽"),
+    (8, "consistency", "本章是否与前文事实、角色状态、伏笔承诺保持一致"),
+    (9, "cross_chapter_repetition", "本章桥段/场景是否与近几章明显雷同"),
+)
+
+_CHECKLIST_QUESTION_BY_ID: dict[int, tuple[str, str]] = {
+    i: (dim, q) for i, dim, q in _CHECKLIST_ITEMS
+}
+
+# 近章摘要视野（P0-2）：上限与单条长度，token 预算 10×200 字可控。
+_RECENT_SUMMARY_MAX = 10
+_RECENT_SUMMARY_CHARS = 200
+
+
+def _collect_recent_summaries(
+    state: dict,
+    chapter_number: int,
+    limit: int,
+) -> list[dict]:
+    """从 state.outline.chapters 收集当前章之前的 actual_summary 列表。
+
+    actual_summary 由 ``pipeline_ops.chapter_record._persist_chapter_actual_summary``
+    在章节落盘时回填到 outline（state.outline 是其第一查找源）。返回按章节号
+    升序的 ``[{"chapter_number": n, "summary": s}]``，最多 ``limit`` 条，
+    每条截断到 ``_RECENT_SUMMARY_CHARS`` 字。
+    """
+    outline = state.get("outline") or {}
+    if not isinstance(outline, dict):
+        return []
+    rows: list[tuple[int, str]] = []
+    for ch in outline.get("chapters") or []:
+        if not isinstance(ch, dict):
+            continue
+        num = ch.get("chapter_number")
+        summary = ch.get("actual_summary")
+        if not isinstance(num, int) or num >= chapter_number:
+            continue
+        if not isinstance(summary, str) or not summary.strip():
+            continue
+        rows.append((num, summary.strip()[:_RECENT_SUMMARY_CHARS]))
+    rows.sort(key=lambda r: r[0])
+    if limit <= 0:
+        return []
+    return [
+        {"chapter_number": n, "summary": s} for n, s in rows[-limit:]
+    ]
 
 
 def _build_system_prompt(watchlist: dict[str, int] | list[str] | None) -> str:
@@ -204,12 +273,13 @@ class Reviewer:
         prior_critiques: list[CritiqueResult] | None = None,
         chapter_brief: dict | None = None,
         active_characters: list[str] | None = None,
+        recent_summaries: list[dict] | None = None,
     ) -> CritiqueResult:
         """对章节执行审稿。
 
         内部顺序：
 
-        1. 质量维度（LLM 批评）— 取代 QualityReviewer 的非打分部分
+        1. 质量维度（LLM checklist 批评）— 取代 QualityReviewer 的非打分部分
         2. 风格维度 — StyleProfile.detect_overuse 命中（本书自己的口头禅）
         3. 一致性维度 — 对 LedgerStore.snapshot_for_chapter 做规则对读
 
@@ -222,12 +292,15 @@ class Reviewer:
             prior_critiques: 同章节之前批评轮次（避免重复指出已修复）。
             chapter_brief: 章节任务书（可选，用于 ledger 对读）。
             active_characters: 本章活跃角色名（可选，用于 ledger 对读）。
+            recent_summaries: 近 N 章 actual_summary 列表
+                （``[{"chapter_number": n, "summary": s}]``，可选），
+                注入审稿 prompt 供跨章雷同/节奏单调判定。
 
         Returns:
             CritiqueResult。LLM 失败时返回仅含规则部分的 result（raw_response
             标注错误）。
         """
-        # ---- 1. LLM 批评维度（可选）----
+        # ---- 1. LLM checklist 批评维度（可选）----
         llm_result = self._run_llm_critique(
             chapter_text=chapter_text,
             chapter_number=chapter_number,
@@ -235,6 +308,7 @@ class Reviewer:
             chapter_goal=chapter_goal,
             previous_tail=previous_tail,
             prior_critiques=prior_critiques or [],
+            recent_summaries=recent_summaries or [],
         )
 
         # ---- 2. StyleProfile overuse 维度（纯规则）----
@@ -310,6 +384,7 @@ class Reviewer:
         chapter_goal: str,
         previous_tail: str,
         prior_critiques: list[CritiqueResult],
+        recent_summaries: list[dict] | None = None,
     ) -> CritiqueResult:
         if self.llm is None:
             return CritiqueResult(
@@ -324,6 +399,7 @@ class Reviewer:
             chapter_goal=chapter_goal,
             prev_chapter_tail=previous_tail,
             prior_critiques=prior_critiques,
+            recent_summaries=recent_summaries or [],
         )
         # watchlist 合并：用户 config + StyleProfile 的 top-N overused
         effective_watchlist: dict[str, int] | list[str]
@@ -587,10 +663,22 @@ class Reviewer:
         chapter_goal: str,
         prev_chapter_tail: str,
         prior_critiques: list[CritiqueResult],
+        recent_summaries: list[dict] | None = None,
     ) -> str:
         parts = [f"## 第{chapter_number}章 {chapter_title}".rstrip()]
         if chapter_goal:
             parts.append(f"\n本章目标：{chapter_goal}")
+        if recent_summaries:
+            lines = [
+                f"- 第{s.get('chapter_number')}章：{s.get('summary')}"
+                for s in recent_summaries
+                if isinstance(s, dict) and s.get("summary")
+            ]
+            if lines:
+                parts.append(
+                    f"\n【近 {len(lines)} 章剧情摘要（仅供跨章比对，非待审内容）】\n"
+                    + "\n".join(lines)
+                )
         if prev_chapter_tail:
             parts.append(
                 f"\n【上一章结尾节选】\n{prev_chapter_tail[:500]}"
@@ -622,17 +710,27 @@ class Reviewer:
         if not isinstance(data, dict):
             return CritiqueResult(chapter_number=chapter_number, raw_response=raw)
         try:
+            # checklist 主路径：fail 项 → CritiqueIssue
+            issues: list[CritiqueIssue] = []
+            checklist = data.get("checklist")
+            if isinstance(checklist, list):
+                issues.extend(self._issues_from_checklist(checklist))
+            # 兼容旧自由文本结构（无 checklist 但给了 issues）以及
+            # LLM 在 checklist 之外额外补的 issues：逐条容错解析。
+            for i in (data.get("issues") or []):
+                if not isinstance(i, dict):
+                    continue
+                try:
+                    issues.append(CritiqueIssue.model_validate(i))
+                except Exception:  # noqa: BLE001
+                    continue
             # Build the result manually — pydantic won't coerce lists of plain
             # dicts without the right field names, and we want to preserve the
             # schema's defaults for everything the LLM omitted.
             result = CritiqueResult(
                 chapter_number=chapter_number,
                 strengths=[str(s) for s in (data.get("strengths") or []) if s],
-                issues=[
-                    CritiqueIssue.model_validate(i)
-                    for i in (data.get("issues") or [])
-                    if isinstance(i, dict)
-                ],
+                issues=issues,
                 specific_revisions=[
                     Revision.model_validate(r)
                     for r in (data.get("specific_revisions") or [])
@@ -645,6 +743,73 @@ class Reviewer:
             log.warning("Reviewer schema validation failed: %s", exc)
             return CritiqueResult(chapter_number=chapter_number, raw_response=raw)
         return result
+
+    # ------------------------------------------------------------------
+    # Checklist 二元判定 → CritiqueIssue（P0-2）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _coerce_pass(value: Any) -> bool:
+        """把 checklist 项的 pass 字段宽容地转成 bool。
+
+        缺省视为 pass（宁可漏标也不错标）；字符串 "false"/"否"/"fail"
+        等按 fail 处理。
+        """
+        if value is None:
+            return True
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() not in {
+            "false", "fail", "failed", "no", "0", "否", "不通过", "未通过",
+        }
+
+    def _issues_from_checklist(self, checklist: list[Any]) -> list[CritiqueIssue]:
+        """把 checklist JSON 数组里的 fail 项转成 CritiqueIssue。
+
+        - ``dimension`` 必须落在 IssueType 允许集合内，否则归 ``other``；
+        - ``severity`` 非法时落回 ``medium``（不丢问题信号）；
+        - 单项损坏跳过，不影响其它项；最多取 12 条 fail 防刷屏。
+        """
+        from src.novel.models.critique_result import IssueType
+
+        valid_types = set(get_args(IssueType))
+        out: list[CritiqueIssue] = []
+        for item in checklist:
+            if not isinstance(item, dict):
+                continue
+            if self._coerce_pass(item.get("pass")):
+                continue
+            dim = str(item.get("dimension") or "").strip()
+            # 按 id 回填 dimension / 问题原文（LLM 漏写 dimension 时兜底）
+            question = ""
+            item_id = item.get("id")
+            if isinstance(item_id, int) and item_id in _CHECKLIST_QUESTION_BY_ID:
+                known_dim, question = _CHECKLIST_QUESTION_BY_ID[item_id]
+                if not dim:
+                    dim = known_dim
+            if not question:
+                for _, known_dim, q in _CHECKLIST_ITEMS:
+                    if known_dim == dim:
+                        question = q
+                        break
+            severity = str(item.get("severity") or "medium").strip().lower()
+            if severity not in ("low", "medium", "high"):
+                severity = "medium"
+            evidence = str(item.get("evidence") or "").strip()
+            out.append(
+                CritiqueIssue(
+                    type=dim if dim in valid_types else "other",
+                    severity=severity,
+                    quote=evidence,
+                    reason=(
+                        f"检查项未通过：{question}。" if question else "检查项未通过。"
+                    )
+                    + (f"证据：{evidence}" if evidence else ""),
+                )
+            )
+            if len(out) >= 12:
+                break
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -739,6 +904,14 @@ def reviewer_node(state: NovelState) -> dict[str, Any]:
         if isinstance(prev, dict):
             prev_tail = str(prev.get("full_text") or "")[-500:]
 
+    # --- 近 N 章摘要视野（P0-2）：N 取 ScaleProfile.recent_window，≤10 ---
+    from src.novel.services.scale_profile import resolve_scale
+
+    scale = resolve_scale(state)
+    recent_summaries = _collect_recent_summaries(
+        state, chapter_number, limit=min(scale.recent_window, _RECENT_SUMMARY_MAX)
+    )
+
     active_chars: list[str] = []
     characters_state = state.get("characters") or []
     if isinstance(characters_state, list):
@@ -757,6 +930,7 @@ def reviewer_node(state: NovelState) -> dict[str, Any]:
             previous_tail=prev_tail,
             chapter_brief=ch_outline.get("chapter_brief"),
             active_characters=active_chars,
+            recent_summaries=recent_summaries,
         )
     except Exception as exc:  # noqa: BLE001
         log.error("Reviewer.review 异常: %s", exc)
