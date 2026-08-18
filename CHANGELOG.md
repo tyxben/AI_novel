@@ -1,5 +1,44 @@
 # 更新日志
 
+## [2.1.0] - 2026-08-18
+
+### 安全与稳定性修复（全量代码审查后）
+
+- **API key 不再写入 git 跟踪的 config.yaml** — 敏感字段改写 `config.local.yaml`（已 gitignore），写盘改原子写；新增 `src/utils/api_keys.py` 线程本地 key 覆盖层，修任务队列多用户 key 串号
+- **断点续传修复** — `agent_pipeline` 异常路径不再用输入 state 覆盖已完成进度
+- **两处 SQLite 连接泄漏修复** — `state_writeback_node` / `plan_chapters` 均改 try/finally
+- **checkpoint O(n²) 修复** — `chapters_text` 剥离落盘，加载后从磁盘 .txt 重建；长篇 checkpoint 不再逐章全量重写
+- **LedgerStore 双 arc-tracker 数据源统一**；polish 路径 ledger 改为按需重建（修 consistency 维度静默失效）
+- **NovelState 补 9 个 key 声明** — 修 langgraph 静默丢弃未声明 key 导致 debt 兑现等 wiring 真图下失效
+- **扩卷跳卷修复** — `_extend_outline` 卷边界改从实际卷数据推导，修 500 章/16 卷时整卷静默缺纲
+- MCP `video_generate` agent 分支接入 style/voice/rate 参数
+
+### 叙事控制闭环接通（narrative-control spec Phase 1 收尾）
+
+- **DebtExtractor 接线** — 章后写回自动提取叙事债务进 ObligationTracker（幂等 + 降级），debt_summary 注入 / escalate / 伏笔兑现从空转变为真实数据流
+- **BriefValidator 接线** — reviewer_node 校验章节任务书兑现（主冲突/payoff/伏笔埋收/章尾钩子），未兑现项并入 CritiqueResult
+
+### Reviewer 升级
+
+- LLM 自由评审改 **CheckEval 式 9 项二元 checklist**（pass/fail + 证据），含新增跨章桥段雷同项
+- 审稿视野从上章末 500 字扩到近 N 章 actual_summary（N 走 ScaleProfile，cap 10 条）
+
+### 模块化动态架构
+
+- `pipeline.py` 4431→3240 行：纯函数抽进 `src/novel/pipeline_ops/` 子包（titles/checkpoint/outline_ops/chapter_record），`generate_chapters` 950→116 行拆三 helper
+- **ScaleProfile**（`services/scale_profile.py`）— 10 个原硬编码阈值收敛为短篇/中篇/长篇三档自适应参数
+
+### 分层规模测试
+
+- `tests/novel/fake_llm.py` ScriptedFakeLLM（17 种响应路由，逐章变化正文防误报）
+- 三档：短篇 5 章 / 网文 50 章（CI 默认 + 性能断言）/ 百万字 500 章（regression 档，91s）+ real_run 真机档
+
+### 工程
+
+- **CI 从零搭建** — `.github/workflows/ci.yml`（backend pytest + ruff / frontend tsc + build）
+- 依赖收口 — pyproject 补 networkx/jieba/jinja2/chromadb 声明，requirements.txt 改指针，重依赖加上界
+- 死代码清理 12 项（src/react/、cost_tracker、bm25/character/world tool、feedback_analyzer_node 等）+ AGENTS.md 等 4 份文档同步现状
+
 ## [2.0.0] - 2026-04-26
 
 ### 重大重构 — 架构重构 2026 Phase 0-5（2026-04-18 ~ 04-21）
