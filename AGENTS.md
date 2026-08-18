@@ -32,7 +32,7 @@
 | VolumeDirector | `volume_director.py` | 单卷细纲 + 卷结算（propose_volume_outline + settle_volume + plan_volume_breakdown） | — |
 | ChapterPlanner | `chapter_planner.py` | 单章 brief 组装（消费 LedgerStore snapshot），吸收 hook_generator + dynamic_outline | PlotPlanner |
 | Writer | `writer.py` | 逐场景章节生成（2000-3000 字/章，单趟 one-shot 生成；writer_react 已删） | — |
-| Reviewer | `reviewer.py` | 单入口审稿：LLM **二元 checklist**（P0-2，9 项是/否判定含跨章雷同项，fail→CritiqueIssue，兼容旧 issues 结构）+ consistency + style + brief_fulfillment 任务书兑现联合报告（**不打分只标问题**），吃 LedgerStore + StyleProfile + BriefValidator + 近 N 章 actual_summary 视野（`ScaleProfile.recent_window`，≤10 条 ×200 字） | ConsistencyChecker + StyleKeeper + QualityReviewer + ChapterCritic |
+| Reviewer | `reviewer.py` | 单入口审稿：LLM **二元 checklist**（P0-2，9 项是/否判定含跨章雷同项，fail→CritiqueIssue，兼容旧 issues 结构）+ consistency + style + brief_fulfillment 任务书兑现联合报告（**不打分只标问题**；P1-2 起 issue 带 `level` 分级 prose/chapter_structure/outline，处置动作由 pipeline 分级路由），吃 LedgerStore + StyleProfile + BriefValidator + 近 N 章 actual_summary 视野（`ScaleProfile.recent_window`，≤10 条 ×200 字） | ConsistencyChecker + StyleKeeper + QualityReviewer + ChapterCritic |
 
 > FeedbackAnalyzer 逻辑下放到 `pipeline.apply_feedback` 直接 LLM 调用，不再作为独立 Agent。
 > NovelDirector 仅保留 `plan_next_chapter` / `generate_volume_outline` / `generate_volume_milestones` 三个卷级工具方法。
@@ -40,6 +40,7 @@
 **编排**:
 - 初始化图（5 Agent 前）→ **简化为 ProjectArchitect 多方法 propose/accept 链**（MCP / CLI / agent_chat 各自驱动）
 - 章节生成图：`chapter_planner → writer → post_writer → reviewer → state_writeback`（**5 节点**，`post_writer` 为 chapter-level sanitize 兜底，零自动重写）
+- 审稿问题分级处置（P1-2）：pipeline 主循环在 graph.invoke 之后、落盘之前跑 `_triage_review_and_replan`，按 `critique_result.LEVEL_BY_ISSUE_TYPE`（dimension→level 映射表，集中可配）三级路由——`prose` 只记录（作者手动 apply_feedback）；`chapter_structure` 且 severity=high **回流 ChapterPlanner**：问题清单写 `state["replan_feedback"]` 重跑 graph 按新 brief 重写本章（**每章最多 1 次 replan**，`state["replan_counts"]` 按章计数、尝试即消耗防循环，失败回滚首轮结果；这是"零自动重写"原则的唯一例外——走"重出 brief 再写"而非"直接改文"）；`outline` 不修本章，记 `state/novel.json.outline_level_issues` 卷级待办（`VolumeDirector.settle_volume` 消费进结算报告 `outline_issues`）+ decision 留痕。分级统计与处置动作每章写 decisions（`review_triage`）。测试 `tests/novel/test_review_triage.py`
 - 反馈重写：`pipeline.apply_feedback` → `Writer.rewrite_chapter()`
 
 **关键文件**:

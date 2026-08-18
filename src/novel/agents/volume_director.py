@@ -165,6 +165,9 @@ class VolumeSettlementReport:
         pending_debts: 仍未了结的债务（从 LedgerStore 读）。
         next_volume_hook: 留给下一卷的钩子（文字描述）。
         notes: 其它警告/观察（字符串列表）。
+        outline_issues: P1-2 审稿 outline 级问题卷级待办（pipeline 生成期
+            按章写入 ``novel.json.outline_level_issues``，此处按本卷章节
+            范围过滤；不修本章，供结算时人工/下卷规划参考）。
     """
 
     volume_number: int
@@ -175,6 +178,7 @@ class VolumeSettlementReport:
     pending_debts: list[dict] = field(default_factory=list)
     next_volume_hook: str = ""
     notes: list[str] = field(default_factory=list)
+    outline_issues: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """序列化（写入 Volume.settlement 字段）。"""
@@ -187,6 +191,7 @@ class VolumeSettlementReport:
             "pending_debts": list(self.pending_debts),
             "next_volume_hook": self.next_volume_hook,
             "notes": list(self.notes),
+            "outline_issues": list(self.outline_issues),
         }
 
 
@@ -757,6 +762,26 @@ class VolumeDirector:
             round(len(fulfilled) / total_fs, 3) if total_fs > 0 else 0.0
         )
 
+        # P1-2：审稿 outline 级问题卷级待办。pipeline 生成期把 outline 级
+        # 审稿发现写入 novel.json.outline_level_issues（按章记录），此处
+        # 按本卷章节范围过滤进结算报告；不修本章，只保证卷结算时可见。
+        outline_issues: list[dict] = []
+        if start_ch and end_ch:
+            for entry in novel_data.get("outline_level_issues") or []:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    ch_n = int(entry.get("chapter_number", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if start_ch <= ch_n <= end_ch:
+                    outline_issues.append(entry)
+        if outline_issues:
+            notes.append(
+                f"本卷有 {len(outline_issues)} 条 outline 级审稿问题待处理"
+                "（见 outline_issues，需卷级/大纲层面处理）"
+            )
+
         # 生成下卷钩子：首选未兑现伏笔最前一个，其次本卷 resolution 字段
         next_hook = ""
         if unfulfilled:
@@ -777,6 +802,7 @@ class VolumeDirector:
             pending_debts=pending_debts,
             next_volume_hook=next_hook,
             notes=notes,
+            outline_issues=outline_issues,
         )
 
     # ==================================================================

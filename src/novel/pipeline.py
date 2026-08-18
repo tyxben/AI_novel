@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -918,6 +919,16 @@ class NovelPipeline:
                 # Reset consecutive failure counter on success
                 consecutive_failures = 0
 
+                # P1-2 审稿问题分级处置（落盘之前）：
+                # - high 级 chapter_structure 问题 → 回流 ChapterPlanner 重出
+                #   brief 重写本章（每章 ≤1 次 replan，防循环）；
+                # - outline 级问题 → 记卷级待办（settle_volume 消费）+ decision；
+                # - prose 级 → 只记录（作者走 apply_feedback）。
+                try:
+                    self._triage_review_and_replan(ctx, ch_num)
+                except Exception as exc:
+                    log.warning("第%d章审稿分级处置失败 (非关键): %s", ch_num, exc)
+
                 self._postprocess_generated_chapter(ctx, ch_num, ch_outline)
 
                 # Review pause
@@ -1566,6 +1577,191 @@ class NovelPipeline:
                 )
 
         return ch_outline
+
+    # ------------------------------------------------------------------
+    # P1-2 审稿问题分级处置（Reviewer 问题的后续动作）
+    # ------------------------------------------------------------------
+
+    def _triage_review_and_replan(self, ctx: dict, ch_num: int) -> None:
+        """graph.invoke 之后、落盘之前的审稿问题分级处置。
+
+        按 ``LEVEL_BY_ISSUE_TYPE``（critique_result.py，集中可配）把
+        Reviewer 检出的问题分三级：
+
+        - ``prose``：只记录（作者手动 apply_feedback，维持"零自动重写"）；
+        - ``chapter_structure`` + severity=high：回流 ChapterPlanner ——
+          问题清单写入 ``state["replan_feedback"]`` 后重跑 chapter graph，
+          按新 brief 重写本章；每章最多 1 次 replan（防循环），replan 后
+          Reviewer 结果整体替换首轮结果；
+        - ``outline``：不修本章，记入卷级待办（state + novel.json 的
+          ``outline_level_issues``，供 VolumeDirector.settle_volume 消费）。
+
+        分级统计与处置动作写 decisions（无问题时不产生噪音记录）。
+        """
+        from src.novel.models.critique_result import triage_issues
+
+        state = ctx["state"]
+        quality = state.get("current_chapter_quality") or {}
+        issues = quality.get("issues") if isinstance(quality, dict) else None
+        if not issues:
+            return
+
+        buckets = triage_issues(issues)
+
+        # --- chapter_structure + high → replan 回流（每章 ≤1 次） ---
+        replanned = False
+        replan_exhausted = False
+        replan_counts = state.setdefault("replan_counts", {})
+        if not isinstance(replan_counts, dict):
+            replan_counts = {}
+            state["replan_counts"] = replan_counts
+        # checkpoint JSON round-trip 会把 int key 变 str，两种形态都查
+        used = replan_counts.get(ch_num, replan_counts.get(str(ch_num), 0))
+        if buckets["replan_triggers"]:
+            if used < 1:
+                replanned = self._replan_chapter(
+                    ctx, ch_num, buckets["replan_triggers"]
+                )
+            else:
+                replan_exhausted = True
+                log.info(
+                    "第%d章仍有 %d 个 high 级结构问题，但 replan 额度已用完，不再回流",
+                    ch_num, len(buckets["replan_triggers"]),
+                )
+
+        # --- outline 级 → 卷级待办（取 replan 后的最终审稿结果） ---
+        final_quality = state.get("current_chapter_quality") or {}
+        final_issues = (
+            final_quality.get("issues") if isinstance(final_quality, dict) else None
+        ) or issues
+        outline_entries = [
+            e for e in triage_issues(final_issues)["outline"]
+        ]
+        if outline_entries:
+            self._record_outline_issues(ctx, ch_num, outline_entries)
+
+        # --- decisions：分级统计 + 处置动作 ---
+        final_buckets = triage_issues(final_issues)
+        state.setdefault("decisions", []).append({
+            "agent": "pipeline",
+            "step": "review_triage",
+            "decision": (
+                f"第{ch_num}章问题分级: prose={len(final_buckets['prose'])} "
+                f"structure={len(final_buckets['chapter_structure'])} "
+                f"outline={len(final_buckets['outline'])}"
+                + ("，已 replan 重写" if replanned else "")
+                + ("，replan 额度已用完" if replan_exhausted else "")
+            ),
+            "reason": (
+                f"replan_triggers={[t['type'] for t in buckets['replan_triggers']]}"
+                if buckets["replan_triggers"]
+                else "无 high 级结构问题"
+            ),
+            "data": {
+                "prose": len(final_buckets["prose"]),
+                "chapter_structure": len(final_buckets["chapter_structure"]),
+                "outline": len(final_buckets["outline"]),
+                "replan_triggered": replanned,
+                "replan_exhausted": replan_exhausted,
+                "replan_triggers": [
+                    {"type": t["type"], "reason": t["reason"][:80]}
+                    for t in buckets["replan_triggers"]
+                ],
+                "outline_issues": [
+                    {"type": e["type"], "reason": e["reason"][:80]}
+                    for e in outline_entries
+                ],
+            },
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
+    def _replan_chapter(
+        self,
+        ctx: dict,
+        ch_num: int,
+        triggers: list[dict],
+    ) -> bool:
+        """带问题清单重跑 chapter graph（ChapterPlanner 重出 brief → 重写本章）。
+
+        replan 次数按章计数（state["replan_counts"]），**尝试即计数**（失败
+        也消耗额度），从机制上杜绝循环。失败时回滚到首轮文本/审稿结果，
+        保证"replan 不会让结果更差"。兼容 langgraph 缺失时的
+        ``_ChapterRunner`` fallback（同样只暴露 ``invoke``）。
+
+        Returns:
+            True 表示重跑成功且新文本/新审稿结果已就位。
+        """
+        state = ctx["state"]
+        replan_counts = state["replan_counts"]
+
+        state["replan_feedback"] = [
+            f"[{t['type']}] {t['reason']}" for t in triggers[:8]
+        ]
+        replan_counts[ch_num] = int(
+            replan_counts.get(ch_num, replan_counts.get(str(ch_num), 0))
+        ) + 1
+
+        prev_text = state.get("current_chapter_text")
+        prev_quality = state.get("current_chapter_quality")
+        state["current_chapter_text"] = None
+        state["current_chapter_quality"] = None
+        try:
+            log.info(
+                "第%d章触发 replan（%d 个 high 级结构问题回流 ChapterPlanner）",
+                ch_num, len(triggers),
+            )
+            graph_result = ctx["chapter_graph"].invoke(state)
+            for key, value in graph_result.items():
+                state[key] = value
+            if not state.get("current_chapter_text"):
+                raise RuntimeError("replan 后 Writer 未产出文本")
+            return True
+        except Exception as exc:
+            log.warning("第%d章 replan 失败，保留首轮结果: %s", ch_num, exc)
+            state["current_chapter_text"] = prev_text
+            state["current_chapter_quality"] = prev_quality
+            state.setdefault("errors", []).append({
+                "agent": "pipeline",
+                "message": f"第{ch_num}章 replan 失败: {exc}",
+            })
+            return False
+        finally:
+            # 用后清空，防止泄漏到下一章的规划 prompt
+            state["replan_feedback"] = []
+
+    def _record_outline_issues(
+        self,
+        ctx: dict,
+        ch_num: int,
+        outline_entries: list[dict],
+    ) -> None:
+        """outline 级审稿问题记入卷级待办（state + novel.json）。
+
+        novel.json 的 ``outline_level_issues`` 是
+        ``VolumeDirector.settle_volume`` 的读取挂载点；state 侧副本供
+        同次运行内观测。非阻塞：持久化失败只记日志。
+        """
+        state = ctx["state"]
+        novel_id = ctx["novel_id"]
+        fm = ctx["fm"]
+        volume = self._chapter_to_volume(ch_num, state.get("outline") or {})
+        entries = [
+            {
+                "chapter_number": ch_num,
+                "volume": volume,
+                "type": e["type"],
+                "severity": e["severity"],
+                "reason": e["reason"][:200],
+            }
+            for e in outline_entries
+        ]
+        state.setdefault("outline_level_issues", []).extend(entries)
+        try:
+            novel_data = fm.load_novel(novel_id) or {}
+            novel_data.setdefault("outline_level_issues", []).extend(entries)
+            fm.save_novel(novel_id, novel_data)
+        except Exception as exc:
+            log.warning("outline 级问题持久化失败 (非关键): %s", exc)
 
     def _postprocess_generated_chapter(
         self,

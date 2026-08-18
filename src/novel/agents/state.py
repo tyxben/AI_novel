@@ -118,6 +118,11 @@ class NovelState(TypedDict, total=False):
     scale_profile: dict  # ScaleProfile.to_state()，规模自适应阈值（可序列化 dict）
     beat_constraints: dict  # 桥段负面清单（P1-1）：{forbidden_beats, overused_beats}，ChapterPlanner/Writer 读取
 
+    # === P1-2 审稿问题分级处置（pipeline 注入 / 维护） ===
+    replan_counts: dict  # {chapter_number: replan 次数}，按章计数（每章 ≤1 次防循环；不同章互不影响）
+    replan_feedback: list[str]  # 回流 ChapterPlanner 的结构问题清单（replan 当轮注入，用后清空）
+    outline_level_issues: list[dict]  # outline 级审稿问题卷级待办，settle_volume 消费
+
     # === Narrative Control 服务实例（不可序列化，仅运行期） ===
     obligation_tracker: Any | None  # ObligationTracker；StateWriteback debt 兑现依赖
     brief_validator: Any | None  # BriefValidator

@@ -138,6 +138,7 @@ _SYSTEM_PROMPT = """\
 - 如果账本给出"应兑现债务"或"应回收伏笔"，在某个场景中安排
 - 如果账本给出角色状态（已死亡/离场/受伤），禁止违反
 - 如果给出桥段负面清单，规划的场景概要必须避开其中的桥段及其变体
+- 如果给出上轮审稿结构问题清单，新规划的场景安排必须逐条回应并解决这些问题
 - 章尾钩子要自然，不要生硬嫁接
 """
 
@@ -161,6 +162,9 @@ _USER_TEMPLATE = """\
 
 ## 桥段负面清单（系统注入的硬约束，规划场景时必须避开）
 {beat_constraints_block}
+
+## 上轮审稿结构问题（P1-2 replan 回流；非空时新规划必须逐条解决）
+{replan_block}
 
 ## 后续章纲（保持兼容）
 {upcoming_outlines}
@@ -217,6 +221,7 @@ class ChapterPlanner:
         upcoming_outlines: str = "",
         forbidden_beats: list[str] | None = None,
         overused_beats: list[str] | None = None,
+        replan_issues: list[str] | None = None,
     ) -> ChapterBriefProposal:
         """Produce a ``ChapterBriefProposal`` for *chapter_number*.
 
@@ -228,9 +233,14 @@ class ChapterPlanner:
         ``forbidden_beats`` / ``overused_beats`` 是系统层（BeatRegistry）
         组装的桥段负面清单：作为约束数据注入规划 prompt，同时透传进
         ChapterBrief 供 Writer 生成显式禁止指令。不是让 planner LLM 自己编。
+
+        ``replan_issues``（P1-2）是 Reviewer 检出的 high 级章节结构问题
+        清单（pipeline 回流注入）：非空时注入规划 prompt，要求新 brief 的
+        场景安排逐条解决这些问题。
         """
         forbidden = [str(b) for b in (forbidden_beats or []) if b]
         overused = [str(b) for b in (overused_beats or []) if b]
+        replan = [str(s) for s in (replan_issues or []) if s][:10]
         # Normalize outline input
         co = self._normalize_outline(chapter_outline, chapter_number)
 
@@ -253,6 +263,7 @@ class ChapterPlanner:
                 upcoming_outlines=upcoming_outlines,
                 forbidden_beats=forbidden,
                 overused_beats=overused,
+                replan_issues=replan,
             )
         )
 
@@ -399,11 +410,17 @@ class ChapterPlanner:
         upcoming_outlines: str,
         forbidden_beats: list[str] | None = None,
         overused_beats: list[str] | None = None,
+        replan_issues: list[str] | None = None,
     ) -> tuple[list[dict], str, str, str, str]:
         """Invoke the LLM; return (scenes, revised_goal, tone_notes, end_hook, hook_type)."""
         ledger_block = self._format_ledger_block(ledger_ctx)
         beat_block = self._format_beat_constraints_block(
             forbidden_beats or [], overused_beats or []
+        )
+        replan_block = (
+            "\n".join(f"- {s}" for s in replan_issues)
+            if replan_issues
+            else "（无，本章为首次规划）"
         )
 
         if chapter_outline is not None:
@@ -436,6 +453,7 @@ class ChapterPlanner:
             ledger_block=ledger_block,
             continuity_brief=continuity_brief or "（无额外约束）",
             beat_constraints_block=beat_block,
+            replan_block=replan_block,
             upcoming_outlines=upcoming_outlines or "（无后续章纲）",
         )
 
@@ -924,6 +942,12 @@ def chapter_planner_node(state: dict) -> dict:
         beat_constraints = state.get("beat_constraints") or {}
         if not isinstance(beat_constraints, dict):
             beat_constraints = {}
+        # P1-2 replan 回流：pipeline 检出 high 级章节结构问题后，把问题
+        # 清单写入 state["replan_feedback"] 并重跑 graph；此处透传给
+        # planner 注入规划 prompt（首轮为空 list，无影响）。
+        replan_feedback = state.get("replan_feedback") or []
+        if not isinstance(replan_feedback, list):
+            replan_feedback = []
         proposal = planner.propose_chapter_brief(
             novel=novel_data,
             volume_number=volume_number,
@@ -935,6 +959,7 @@ def chapter_planner_node(state: dict) -> dict:
             upcoming_outlines=upcoming_outlines,
             forbidden_beats=beat_constraints.get("forbidden_beats") or [],
             overused_beats=beat_constraints.get("overused_beats") or [],
+            replan_issues=[str(s) for s in replan_feedback if s],
         )
     except Exception as exc:
         log.error("ChapterPlanner 规划失败: %s", exc)
@@ -970,7 +995,8 @@ def chapter_planner_node(state: dict) -> dict:
         "step": "propose_chapter_brief",
         "decision": f"规划第{chapter_number}章：{len(scene_plans)} 场景，目标 {brief.target_words} 字",
         "reason": (
-            "revised" if proposal.warnings else "ledger_snapshot"
+            "replan" if replan_feedback else
+            ("revised" if proposal.warnings else "ledger_snapshot")
         )
         + (f"; warnings={','.join(proposal.warnings)}" if proposal.warnings else ""),
         "data": {
@@ -979,6 +1005,7 @@ def chapter_planner_node(state: dict) -> dict:
             "chapter_type": brief.chapter_type,
             "forbidden_beats": len(brief.forbidden_beats),
             "overused_beats": len(brief.overused_beats),
+            "replan": bool(replan_feedback),
         },
         "timestamp": datetime.now(timezone.utc).isoformat(),
     })

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 IssueType = Literal[
@@ -50,11 +50,63 @@ IssueType = Literal[
 Severity = Literal["low", "medium", "high"]
 
 
+# ---------------------------------------------------------------------------
+# P1-2 问题分级处置：dimension → 处置级别映射
+# ---------------------------------------------------------------------------
+#
+# 三级处置（集中一处可配；改动只需动这张表）：
+#
+# - ``prose``：文笔/对话/描写类。只记录，由作者手动走 apply_feedback。
+# - ``chapter_structure``：章节结构级（没推进主冲突、没兑现 brief、与上章
+#   脱节、桥段雷同复用等）。severity=high 时回流 ChapterPlanner 重出 brief
+#   重写本章（每章最多 1 次 replan，防循环）。
+# - ``outline``：大纲/卷级方向矛盾（与已建立世界观/前文事实冲突、里程碑
+#   错位等）。不修本章，记入卷级待办供 settle_volume 消费 + decision 留痕。
+
+IssueLevel = Literal["prose", "chapter_structure", "outline"]
+
+LEVEL_BY_ISSUE_TYPE: dict[str, IssueLevel] = {
+    # chapter_structure：重出 brief 再写本章即可解决的结构问题
+    "pacing": "chapter_structure",
+    "brief_fulfillment": "chapter_structure",
+    "transition": "chapter_structure",
+    "logic": "chapter_structure",
+    "cross_chapter_repetition": "chapter_structure",
+    "cross_chapter_verbatim": "chapter_structure",
+    # outline：涉及已建立世界观/前文事实/卷级方向，重写本章未必能解决
+    "world_consistency": "outline",
+    "consistency": "outline",
+    # prose：文笔执行层问题，不重写只记录
+    "dialogue": "prose",
+    "trope_overuse": "prose",
+    "style_overuse": "prose",
+    "characterization": "prose",
+    "other": "prose",
+}
+
+# 未知 dimension 一律落 prose（动作最少、最安全的一档）
+_DEFAULT_ISSUE_LEVEL: IssueLevel = "prose"
+
+
+def issue_level(issue_type: str) -> IssueLevel:
+    """dimension → 处置级别。未知类型落 ``prose``。"""
+    return LEVEL_BY_ISSUE_TYPE.get(issue_type, _DEFAULT_ISSUE_LEVEL)
+
+
 class CritiqueIssue(BaseModel):
-    """单条具体问题。"""
+    """单条具体问题。
+
+    ``level``（P1-2）为处置级别，缺省时由 ``type`` 按
+    ``LEVEL_BY_ISSUE_TYPE`` 自动推导；显式传入优先（测试/人工修正用）。
+    旧持久化数据无 level 字段时反序列化自动回填，向后兼容。
+    """
 
     type: IssueType = "other"
     severity: Severity = "medium"
+    level: IssueLevel | None = Field(
+        default=None,
+        description="处置级别：prose / chapter_structure / outline（缺省按 type 推导）",
+    )
     quote: str = Field(default="", description="原文引用片段（≤200字，自动截断）")
     reason: str = Field(default="", description="问题描述")
 
@@ -62,6 +114,12 @@ class CritiqueIssue(BaseModel):
     @classmethod
     def _trim_quote(cls, v: str) -> str:
         return (v or "")[:200]
+
+    @model_validator(mode="after")
+    def _fill_level(self) -> "CritiqueIssue":
+        if self.level is None:
+            self.level = issue_level(self.type)
+        return self
 
 
 class Revision(BaseModel):
@@ -185,6 +243,52 @@ class CritiqueResult(BaseModel):
                 )
                 lines.append(f"- [{f.type}/{f.severity}] {f.detail}{ref}")
         return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# P1-2 问题分桶（pipeline 分级处置入口）
+# ---------------------------------------------------------------------------
+
+
+def triage_issues(issues: list) -> dict[str, list[dict]]:
+    """把 CritiqueIssue / issue-dict 混合列表按处置级别分桶。
+
+    Args:
+        issues: ``CritiqueIssue`` 或其 ``model_dump()`` dict（reviewer_node
+            写进 ``state["current_chapter_quality"]["issues"]`` 的形态）。
+
+    Returns:
+        ``{"prose": [...], "chapter_structure": [...], "outline": [...],
+        "replan_triggers": [...]}``，元素统一为 dict；
+        ``replan_triggers`` 是 ``chapter_structure`` 且 ``severity=high``
+        的子集（回流 ChapterPlanner 的触发条件）。
+    """
+    buckets: dict[str, list[dict]] = {
+        "prose": [],
+        "chapter_structure": [],
+        "outline": [],
+        "replan_triggers": [],
+    }
+    for item in issues or []:
+        if isinstance(item, CritiqueIssue):
+            d = item.model_dump()
+        elif isinstance(item, dict):
+            d = item
+        else:
+            continue
+        level = d.get("level") or issue_level(str(d.get("type") or "other"))
+        if level not in ("prose", "chapter_structure", "outline"):
+            level = _DEFAULT_ISSUE_LEVEL
+        entry = {
+            "type": str(d.get("type") or "other"),
+            "severity": str(d.get("severity") or "medium"),
+            "level": level,
+            "reason": str(d.get("reason") or ""),
+        }
+        buckets[level].append(entry)
+        if level == "chapter_structure" and entry["severity"] == "high":
+            buckets["replan_triggers"].append(entry)
+    return buckets
 
 
 # ---------------------------------------------------------------------------
