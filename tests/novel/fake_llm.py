@@ -23,6 +23,7 @@
 | chapter_brief         | system: "你是一位网文章节规划师"           | ChapterPlanner._call_llm |
 | review                | system: "结构化审稿"                       | Reviewer._run_llm_critique |
 | state_extraction      | system: "叙事状态分析师"                   | StateWriteback._extract_via_llm |
+| beat_extraction       | system: "桥段登记员"                       | beat_registry.extract_beats |
 | generic_json          | 其它 json_mode 调用（兜底 "{}"）           | — |
 | scene_text            | system: "你是一位专业小说写手"             | Writer.generate_scene |
 | prev_tail_summary     | system: "你是小说大纲助手"                 | prev_tail_summarizer.summarize_previous_tail |
@@ -95,6 +96,17 @@ _EVENTS = [
 
 _MOODS = ["蓄力", "小爽", "大爽", "过渡", "虐心", "反转", "日常"]
 
+# P1-1 桥段登记 fake 标签池：每章确定性取 2 个（按章号轮转），
+# 保证相邻章标签不同 —— 集成测试据此断言 ch1 登记的标签出现在
+# ch2 的负面清单与 Writer 禁止指令里。
+_BEAT_LABELS = [
+    "当众打脸", "秘境得宝", "偶遇强敌", "突破升级",
+    "英雄救美", "身份揭露", "背叛反目", "逃亡追杀",
+    "比武夺魁", "密谋布局", "拜师学艺", "久别重逢",
+]
+
+_BEAT_SCENE_TYPES = ["战斗", "对话", "探索", "修炼", "交易", "日常"]
+
 # 场景正文句子模板。{n} 是全局段序数（保证跨章唯一），{place}/{motif}/
 # {weather}/{event} 按种子选取。刻意不用 【】、不含 "忠诚度：71→79" 类模式。
 _SCENE_TEMPLATES = [
@@ -146,6 +158,8 @@ class ScriptedFakeLLM:
         self._seed = seed
         self._para_counter = 0  # 全局段序数，保证跨章句子唯一
         self._chapter_used_sents: dict[int, set] = {}  # 章级整句排重集合
+        # P1-1：捕获 Writer 场景 system prompt（供负面清单注入断言）
+        self.scene_system_prompts: list[tuple[int, str]] = []
 
     # ------------------------------------------------------------------
     # LLMClient 接口
@@ -213,6 +227,8 @@ class ScriptedFakeLLM:
                 return "review", self._json(self._review())
             if "叙事状态分析师" in system:
                 return "state_extraction", self._json(self._state_extraction(user))
+            if "桥段登记员" in system:
+                return "beat_extraction", self._json(self._beat_extraction(user))
             return "generic_json", "{}"
 
         # 非 JSON 路由
@@ -570,6 +586,20 @@ class ScriptedFakeLLM:
             "outline_summary": f"主角在{place}经历关键冲突并取得阶段性进展（{ch}）。",
         }
 
+    def _beat_extraction(self, user: str) -> dict:
+        """P1-1 桥段登记路由：每章确定性 2 个标签（按章号轮转标签池）。
+
+        相邻章标签必然不同，供集成测试断言"ch1 登记的标签进入 ch2
+        负面清单 + Writer 禁止指令"。
+        """
+        m = re.search(r"第\s*(\d+)\s*章正文", user)
+        ch = int(m.group(1)) if m else 1
+        n = len(_BEAT_LABELS)
+        return {
+            "beats": [_BEAT_LABELS[(ch * 2) % n], _BEAT_LABELS[(ch * 2 + 1) % n]],
+            "scene_type": _BEAT_SCENE_TYPES[ch % len(_BEAT_SCENE_TYPES)],
+        }
+
     # ------------------------------------------------------------------
     # 非 JSON 生成器
     # ------------------------------------------------------------------
@@ -580,6 +610,7 @@ class ScriptedFakeLLM:
             ch, scene = int(m.group(1)), int(m.group(3))
         else:
             ch, scene = 1, 1
+        self.scene_system_prompts.append((ch, system))
         m_tw = re.search(r"目标\s*(\d+)\s*字", system)
         target = int(m_tw.group(1)) if m_tw else 800
 

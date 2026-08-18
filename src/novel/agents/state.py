@@ -116,6 +116,7 @@ class NovelState(TypedDict, total=False):
     current_chapter_brief: dict  # 本章 chapter_brief（Writer/StateWriteback 读取）
     volume_progress: dict  # 结构化卷进度（Intervention A，里程碑强制注入判据）
     scale_profile: dict  # ScaleProfile.to_state()，规模自适应阈值（可序列化 dict）
+    beat_constraints: dict  # 桥段负面清单（P1-1）：{forbidden_beats, overused_beats}，ChapterPlanner/Writer 读取
 
     # === Narrative Control 服务实例（不可序列化，仅运行期） ===
     obligation_tracker: Any | None  # ObligationTracker；StateWriteback debt 兑现依赖

@@ -402,6 +402,34 @@ class Writer:
             if len(brief_lines) > 1:
                 chapter_brief_prompt = "\n".join(brief_lines) + "\n"
 
+        # 桥段负面清单（P1-1 BeatRegistry）：与 _ANTI_REPETITION 静态块并列的
+        # 显式禁止指令。静态 prompt 约束不了 LLM 的桥段分布收敛，必须系统层
+        # 登记 + 逐章显式禁止。数据来自 ChapterBrief.forbidden_beats /
+        # overused_beats（pipeline 注入的 beat_constraints，非 LLM 自编）。
+        beat_avoidance_prompt = ""
+        if self._chapter_brief and isinstance(self._chapter_brief, dict):
+            brief = self._chapter_brief
+            forbidden = [str(b) for b in (brief.get("forbidden_beats") or []) if b]
+            overused = [str(b) for b in (brief.get("overused_beats") or []) if b]
+            beat_lines = []
+            if forbidden:
+                beat_lines.append(
+                    "- 本章不得使用以下桥段及其变体（近几章已出现，读者会审美疲劳）："
+                    + "、".join(forbidden)
+                )
+            if overused:
+                beat_lines.append(
+                    "- 以下桥段全书已多次使用，本章尽量避免："
+                    + "、".join(overused)
+                )
+            if beat_lines:
+                beat_avoidance_prompt = (
+                    "【桥段负面清单 — 硬性约束，优先级高于情节惯性】\n"
+                    + "\n".join(beat_lines)
+                    + "\n- 必须换用负面清单之外的事件类型推进剧情，"
+                    "禁止仅替换角色名/地名的「换皮」复用。\n"
+                )
+
         # Determine craft/anti-pattern prompt blocks: use registry if enabled, else hardcoded
         scenario = self._detect_scenario(scene_plan)
         if self._registry is not None:
@@ -466,6 +494,7 @@ class Writer:
             f"{main_storyline_prompt}"
             f"{position_prompt}"
             f"{chapter_brief_prompt}"
+            f"{beat_avoidance_prompt}"
             f"{continuity_prompt}"
             f"【字数硬约束 — 超出视为失败输出，不可交付】\n"
             f"- 本场景范围 {soft_floor}-{hard_cap} 字（含标点）。上限 {hard_cap} 字是硬线，超一字即失败。\n"

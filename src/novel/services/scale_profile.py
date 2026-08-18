@@ -74,6 +74,13 @@ class ScaleProfile:
     milestone_inject_max: int = 3
     """里程碑逾期 critical 时强制注入 prompt 的最大条数。"""
 
+    # --- 桥段负面清单类（P1-1 BeatRegistry） ---
+    beat_forbid_window: int = 5
+    """桥段硬性禁止窗口：近 N 章用过的 beat 标签进入 brief 负面清单。"""
+
+    beat_overuse_threshold: int = 3
+    """桥段过用软性警告门槛：全书频次 ≥K 的 beat 标签标记为 overused。"""
+
     # ------------------------------------------------------------------
     # 档位构造
     # ------------------------------------------------------------------
@@ -96,6 +103,9 @@ class ScaleProfile:
             tier="medium",
             entity_merge_interval=10,
             previous_summary_window=50,
+            # 桥段负面清单：中篇篇幅拉长，近章禁止窗口与过用门槛同步放宽
+            beat_forbid_window=10,
+            beat_overuse_threshold=4,
         )
 
     @classmethod
@@ -128,6 +138,10 @@ class ScaleProfile:
             style_bible_sample_chapters=10,
             previous_summary_window=100,
             milestone_inject_max=5,
+            # 桥段负面清单：长篇桥段消耗快，禁止窗口 5→15、过用门槛 3→5，
+            # 避免同一事件类型在数百章里高频复用
+            beat_forbid_window=15,
+            beat_overuse_threshold=5,
         )
 
     # ------------------------------------------------------------------
