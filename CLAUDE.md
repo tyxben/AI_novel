@@ -151,7 +151,7 @@ PHASE4 / PHASE5）。
   - `chapter_planner` 是 Phase 2-δ 合并产物（取代 dynamic_outline + plot_planner + hook_generator）
   - `reviewer` 是 Phase 2-β 合并产物（取代 ConsistencyChecker + StyleKeeper + QualityReviewer 三 Agent），**零打分、零自动重写**，只写 `state["current_chapter_quality"]`
   - 并行执行已取消，Reviewer 串行产单一 `CritiqueResult`
-- **反馈重写**：作者读 Reviewer 报告后主动调 `apply_feedback` / `rewrite_chapter` 工具。无自动重写循环
+- **反馈重写**：作者读 Reviewer 报告后主动调 `apply_feedback` / `rewrite_chapter` 工具。无自动重写循环（**P1-2 唯一例外**：high 级 chapter_structure 审稿问题由 pipeline `_triage_review_and_replan` 回流 ChapterPlanner 重出 brief 重写本章，每章 ≤1 次；prose 级只记录、outline 级记卷级待办进 `settle_volume`，详见 AGENTS.md）
 - Writer 的 feedback_prompt 在 one-shot 路径注入（Writer 已不走 ReAct）
 - **pipeline 三处 Writer 通道全经 summarizer**（C3 真修，commit `15095b3`）：`polish_chapters` / `apply_feedback` / `rewrite_affected_chapters` 都先调 `summarize_previous_tail()` 拿摘要再喂 Writer，绝不直接喂上章原文。`polish_chapters` 的 Reviewer 评估侧仍拿原文末 500 字（信息边界规则）
 - LangGraph 为可选依赖，未安装时 fallback 为顺序执行（单 pass 无重写循环）

@@ -16,6 +16,10 @@
 
 1. **不打分** — 只标问题 / 给建议 / 写总评
 2. **不触发自动重写** — ``need_rewrite`` 退化为信息标签
+   （P1-2 例外在 pipeline 层：high 级 chapter_structure 问题由
+   ``pipeline._triage_review_and_replan`` 回流 ChapterPlanner 重出 brief
+   重写本章，每章 ≤1 次；Reviewer 自身仍只产报告。issue 分级见
+   ``critique_result.LEVEL_BY_ISSUE_TYPE``）
 3. watchlist 来自 **StyleProfile**（本书自己的口头禅）+ 用户显式 config
 4. 可选接 **LedgerStore**，缺时优雅降级（仍可只跑 LLM 批评 + StyleProfile）
 
@@ -833,6 +837,15 @@ def _make_decision(
     )
 
 
+def _level_counts(result: CritiqueResult) -> dict[str, int]:
+    """P1-2 分级统计：按 CritiqueIssue.level 聚合 issues 数量。"""
+    counts = {"prose": 0, "chapter_structure": 0, "outline": 0}
+    for issue in result.issues:
+        level = issue.level or "prose"
+        counts[level if level in counts else "prose"] += 1
+    return counts
+
+
 # ---------------------------------------------------------------------------
 # LangGraph node
 # ---------------------------------------------------------------------------
@@ -1012,6 +1025,9 @@ def reviewer_node(state: NovelState) -> dict[str, Any]:
                 "high_severity_count": result.high_severity_count,
                 "medium_severity_count": result.medium_severity_count,
                 "overuse_hits": result.style_overuse_hits[:10],
+                # P1-2 分级统计（prose/chapter_structure/outline），
+                # 供 pipeline 分级处置与观测使用
+                "level_counts": _level_counts(result),
             },
         )
     )
