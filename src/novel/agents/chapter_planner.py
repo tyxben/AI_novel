@@ -137,6 +137,7 @@ _SYSTEM_PROMPT = """\
 - 第一个场景必须衔接上章结尾（时间/空间/未完成动作）
 - 如果账本给出"应兑现债务"或"应回收伏笔"，在某个场景中安排
 - 如果账本给出角色状态（已死亡/离场/受伤），禁止违反
+- 如果给出桥段负面清单，规划的场景概要必须避开其中的桥段及其变体
 - 章尾钩子要自然，不要生硬嫁接
 """
 
@@ -157,6 +158,9 @@ _USER_TEMPLATE = """\
 
 ## 连续性约束
 {continuity_brief}
+
+## 桥段负面清单（系统注入的硬约束，规划场景时必须避开）
+{beat_constraints_block}
 
 ## 后续章纲（保持兼容）
 {upcoming_outlines}
@@ -211,6 +215,8 @@ class ChapterPlanner:
         previous_summaries: str = "",
         continuity_brief: str = "",
         upcoming_outlines: str = "",
+        forbidden_beats: list[str] | None = None,
+        overused_beats: list[str] | None = None,
     ) -> ChapterBriefProposal:
         """Produce a ``ChapterBriefProposal`` for *chapter_number*.
 
@@ -218,7 +224,13 @@ class ChapterPlanner:
         lazily).  Returns a proposal that is **not** persisted —
         callers are expected to ``accept`` it via the pipeline /
         tool layer.
+
+        ``forbidden_beats`` / ``overused_beats`` 是系统层（BeatRegistry）
+        组装的桥段负面清单：作为约束数据注入规划 prompt，同时透传进
+        ChapterBrief 供 Writer 生成显式禁止指令。不是让 planner LLM 自己编。
         """
+        forbidden = [str(b) for b in (forbidden_beats or []) if b]
+        overused = [str(b) for b in (overused_beats or []) if b]
         # Normalize outline input
         co = self._normalize_outline(chapter_outline, chapter_number)
 
@@ -239,6 +251,8 @@ class ChapterPlanner:
                 continuity_brief=continuity_brief,
                 ledger_ctx=ledger_ctx,
                 upcoming_outlines=upcoming_outlines,
+                forbidden_beats=forbidden,
+                overused_beats=overused,
             )
         )
 
@@ -279,6 +293,8 @@ class ChapterPlanner:
             end_hook_type=end_hook_type or "",
             previous_chapter_tail_summary=tail_summary,
             previous_chapter_end_hook=prev_end_hook,
+            forbidden_beats=forbidden,
+            overused_beats=overused,
         )
 
         return ChapterBriefProposal(
@@ -381,9 +397,14 @@ class ChapterPlanner:
         continuity_brief: str,
         ledger_ctx: dict[str, Any],
         upcoming_outlines: str,
+        forbidden_beats: list[str] | None = None,
+        overused_beats: list[str] | None = None,
     ) -> tuple[list[dict], str, str, str, str]:
         """Invoke the LLM; return (scenes, revised_goal, tone_notes, end_hook, hook_type)."""
         ledger_block = self._format_ledger_block(ledger_ctx)
+        beat_block = self._format_beat_constraints_block(
+            forbidden_beats or [], overused_beats or []
+        )
 
         if chapter_outline is not None:
             title = chapter_outline.title
@@ -414,6 +435,7 @@ class ChapterPlanner:
             previous_summaries=previous_summaries or "（无前文）",
             ledger_block=ledger_block,
             continuity_brief=continuity_brief or "（无额外约束）",
+            beat_constraints_block=beat_block,
             upcoming_outlines=upcoming_outlines or "（无后续章纲）",
         )
 
@@ -483,6 +505,24 @@ class ChapterPlanner:
                 )
             )
         return "\n".join(lines) if lines else "（账本为空）"
+
+    @staticmethod
+    def _format_beat_constraints_block(
+        forbidden_beats: list[str], overused_beats: list[str]
+    ) -> str:
+        """格式化桥段负面清单（P1-1 BeatRegistry 系统注入数据）。"""
+        lines: list[str] = []
+        if forbidden_beats:
+            lines.append(
+                "- 硬性禁止（近几章已使用过，本章规划场景时不得再用这些桥段及其变体）："
+                + "、".join(forbidden_beats)
+            )
+        if overused_beats:
+            lines.append(
+                "- 软性警告（全书已多次使用，尽量避免，除非剧情必须）："
+                + "、".join(overused_beats)
+            )
+        return "\n".join(lines) if lines else "（登记库为空，无限制）"
 
     @staticmethod
     def _normalize_outline(
@@ -878,6 +918,12 @@ def chapter_planner_node(state: dict) -> dict:
         prev_tail = prev_tail[-500:] if prev_tail else ""
 
     try:
+        # P1-1 桥段负面清单：pipeline 在 graph.invoke 前注入
+        # state["beat_constraints"]（BeatRegistry 组装的系统约束数据），
+        # 透传给 planner 进 prompt + ChapterBrief，最终由 Writer 显式禁止。
+        beat_constraints = state.get("beat_constraints") or {}
+        if not isinstance(beat_constraints, dict):
+            beat_constraints = {}
         proposal = planner.propose_chapter_brief(
             novel=novel_data,
             volume_number=volume_number,
@@ -887,6 +933,8 @@ def chapter_planner_node(state: dict) -> dict:
             previous_summaries=previous_summaries,
             continuity_brief=continuity_brief,
             upcoming_outlines=upcoming_outlines,
+            forbidden_beats=beat_constraints.get("forbidden_beats") or [],
+            overused_beats=beat_constraints.get("overused_beats") or [],
         )
     except Exception as exc:
         log.error("ChapterPlanner 规划失败: %s", exc)
@@ -929,6 +977,8 @@ def chapter_planner_node(state: dict) -> dict:
             "scene_count": len(scene_plans),
             "target_words": brief.target_words,
             "chapter_type": brief.chapter_type,
+            "forbidden_beats": len(brief.forbidden_beats),
+            "overused_beats": len(brief.overused_beats),
         },
         "timestamp": datetime.now(timezone.utc).isoformat(),
     })

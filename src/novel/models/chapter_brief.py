@@ -75,6 +75,16 @@ class ChapterBrief(BaseModel):
         description="上章 brief 的 end_hook（若可得），用于本章开头承接。",
     )
 
+    # --- 桥段负面清单（P1-1 BeatRegistry，系统注入的约束数据） ---------
+    forbidden_beats: list[str] = Field(
+        default_factory=list,
+        description="近 N 章已使用的桥段标签（N=ScaleProfile.beat_forbid_window），本章硬性禁止。",
+    )
+    overused_beats: list[str] = Field(
+        default_factory=list,
+        description="全书频次 ≥K 的桥段标签（K=ScaleProfile.beat_overuse_threshold），软性警告。",
+    )
+
     # --- legacy compatibility ----------------------------------------
     # Some call sites (Writer prompts, pipeline) still expect the
     # unstructured ``chapter_brief`` dict keys.  We expose them back
@@ -105,6 +115,8 @@ class ChapterBrief(BaseModel):
             "foreshadowing_collect": list(self.must_collect_foreshadowings),
             "end_hook": self.end_hook,
             "end_hook_type": self.end_hook_type,
+            "forbidden_beats": list(self.forbidden_beats),
+            "overused_beats": list(self.overused_beats),
         }
 
 

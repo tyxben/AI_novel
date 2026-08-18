@@ -1157,6 +1157,19 @@ class NovelPipeline:
             log.warning("LedgerStore 初始化失败 (非关键): %s", exc)
             state["ledger_store"] = None
 
+        # P1-1: 桥段登记库（BeatRegistry）。从 novel.json 恢复；旧项目无
+        # 该字段时视为空登记库。写入 ctx 供 _assemble_chapter_context
+        # （负面清单组装）与 _record_chapter_beats（章后登记）共享。
+        try:
+            from src.novel.services.beat_registry import BeatRegistry
+
+            beat_registry = BeatRegistry.from_novel_data(fm.load_novel(novel_id) or {})
+            if len(beat_registry):
+                log.info("BeatRegistry 已恢复 (%d 章登记)", len(beat_registry))
+        except Exception as exc:
+            log.warning("BeatRegistry 初始化失败 (非关键): %s", exc)
+            beat_registry = None
+
         chapter_graph = build_chapter_graph()
 
         # --- Narrative Control (optional) ---
@@ -1226,6 +1239,7 @@ class NovelPipeline:
             "chapter_graph": chapter_graph,
             "chapters_generated": [],
             "scale_profile": scale_profile,
+            "beat_registry": beat_registry,
         }
 
     def _assemble_chapter_context(
@@ -1326,6 +1340,23 @@ class NovelPipeline:
                 state["debt_summary"] = ""
         else:
             state["debt_summary"] = ""
+
+        # --- P1-1 桥段负面清单：近 N 章硬性禁止 + 全书高频软性警告 ---
+        # N/K 走 ScaleProfile；graph.invoke 前写入 state，ChapterPlanner 读取
+        # 注入规划 prompt + ChapterBrief，Writer 生成显式禁止指令。
+        try:
+            beat_registry = ctx.get("beat_registry")
+            if beat_registry is not None:
+                state["beat_constraints"] = beat_registry.constraints_for_chapter(
+                    ch_num,
+                    window=scale_profile.beat_forbid_window,
+                    overuse_threshold=scale_profile.beat_overuse_threshold,
+                )
+            else:
+                state["beat_constraints"] = {"forbidden_beats": [], "overused_beats": []}
+        except Exception as exc:
+            log.warning("桥段负面清单组装失败 (非关键): %s", exc)
+            state["beat_constraints"] = {"forbidden_beats": [], "overused_beats": []}
 
         # --- Narrative Control: volume settlement + arc progression ---
         if obligation_tracker:
@@ -1673,6 +1704,10 @@ class NovelPipeline:
                 fm, novel_id, ch_num, chapter_text, ch_title, state=state
             )
 
+            # P1-1: 桥段登记（BeatRegistry）——抽取本章 beat 标签写入登记库，
+            # 供后续章节组装负面清单。幂等 + 非阻塞，模式同 DebtExtractor。
+            self._record_chapter_beats(ctx, ch_num, chapter_text)
+
             # Update character arc tracker from this chapter's events
             try:
                 arc_tracker = state.get("_arc_tracker")
@@ -1858,6 +1893,71 @@ class NovelPipeline:
 
         # Save checkpoint
         self._save_checkpoint(novel_id, state)
+
+    def _record_chapter_beats(
+        self,
+        ctx: dict,
+        ch_num: int,
+        chapter_text: str,
+    ) -> None:
+        """P1-1 桥段登记：抽取本章 beat 标签写入 BeatRegistry 并持久化。
+
+        模式对齐 DebtExtractor 的章后接线（``_extract_and_record_debts``）：
+        - 幂等：重写同章在 BeatRegistry.record 内整体替换而非追加；
+        - 非阻塞：任何异常只 log warning，不影响主流程；
+        - 双写：ctx 中的运行期 BeatRegistry + novel.json 持久化
+          （``novel_data["beat_registry"]``），决策记录进 state.decisions。
+
+        登记库为空抽取结果（LLM 与规则降级都无命中）时跳过登记。
+        """
+        state = ctx["state"]
+        fm = ctx["fm"]
+        novel_id = ctx["novel_id"]
+        registry = ctx.get("beat_registry")
+        if registry is None:
+            return
+        try:
+            from src.novel.services.beat_registry import extract_beats
+
+            # LLM 可选：不可用时 extract_beats 自动降级规则提取
+            llm = None
+            try:
+                from src.llm.llm_client import create_llm_client
+
+                llm_config = get_stage_llm_config(state, "quality_review")
+                llm = create_llm_client(llm_config)
+            except Exception:
+                log.debug("BeatRegistry: LLM 不可用，使用规则提取")
+
+            extracted = extract_beats(chapter_text, ch_num, llm=llm)
+            beats = extracted.get("beats") or []
+            scene_type = extracted.get("scene_type") or ""
+            if not beats:
+                log.debug("第%d章 beat 抽取无命中，跳过登记", ch_num)
+                return
+
+            changed = registry.record(ch_num, beats, scene_type)
+            if not changed:
+                return
+
+            # 持久化到 novel.json（旧 novel.json 无该字段，直接新增）
+            try:
+                novel_data = fm.load_novel(novel_id) or {}
+                novel_data["beat_registry"] = registry.to_dict()
+                fm.save_novel(novel_id, novel_data)
+            except Exception as exc:
+                log.warning("第%d章 beat_registry 持久化失败: %s", ch_num, exc)
+
+            state.setdefault("decisions", []).append({
+                "agent": "BeatRegistry",
+                "step": "record_chapter_beats",
+                "decision": f"第{ch_num}章登记 {len(beats)} 个桥段标签",
+                "reason": "P1-1 桥段登记库：为后续章节负面清单提供数据",
+                "data": {"beats": beats, "scene_type": scene_type},
+            })
+            log.info("第%d章登记桥段标签: %s", ch_num, beats)
+        except Exception as exc:
+            log.warning("第%d章桥段登记失败（非阻塞）: %s", ch_num, exc)
 
     # ------------------------------------------------------------------
     # resume_novel
