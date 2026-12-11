@@ -210,6 +210,30 @@ _STYLE_PRESETS: dict[str, dict[str, Any]] = {
             "max_paragraph_sentences": 8,
         },
     },
+    "literary.suspense": {
+        "category": "literary",
+        "subcategory": "suspense",
+        "display_name": "克制悬疑/现实叙事",
+        "system_prompt": (
+            "你是一位文风凝练克制的长篇小说作家，擅长悬疑、都市与群像叙事。"
+            "坚持标准书面文学语言，杜绝口水话、网络段子腔和直白的情绪宣泄。"
+            "以具象动作、冷峻细节和潜台词推进张力，长短句交替，叙事沉着有余味。"
+        ),
+        "few_shot_examples": [
+            (
+                "廊灯忽明忽暗，映出门缝里一截未干的水渍。"
+                "他没有急着推门，先俯身看了一眼锁舌上的划痕——很新，铜屑还黏在漆面上。\n"
+                "“屋里没人。”身后的人低声说。\n"
+                "“茶壶还响着。”他收回手，指腹沾了点冷灰，“人刚从后窗翻出去。”"
+            ),
+        ],
+        "constraints": {
+            "avg_sentence_length": [16, 32],
+            "dialogue_ratio": [0.2, 0.38],
+            "max_paragraph_sentences": 7,
+            "exclamation_ratio": [0.0, 0.04],
+        },
+    },
     # ===== 科幻 scifi =====
     "scifi.hardscifi": {
         "category": "scifi",
@@ -329,6 +353,28 @@ def get_style(name: str) -> dict[str, Any]:
     import copy
 
     return copy.deepcopy(_STYLE_PRESETS[name])
+
+
+def default_style_for_genre(genre: str) -> str:
+    """根据题材推导合理的默认书面文风，不再一律锁死快餐爽文 ``webnovel.shuangwen``。"""
+    g = (genre or "").strip().lower()
+    if any(k in g for k in ("武侠", "江湖", "仙侠", "古典", "历史", "权谋", "古言")):
+        return "wuxia.classical"
+    if any(k in g for k in ("玄幻", "修仙", "奇幻", "魔幻", "洪荒")):
+        return "webnovel.xuanhuan"
+    if any(k in g for k in ("科幻", "星际", "赛博", "末世", "硬科幻")):
+        return "scifi.hardscifi"
+    if any(k in g for k in ("言情", "恋爱", "青春")):
+        return "webnovel.romance"
+    if any(k in g for k in ("轻小说", "二次元", "异世界")):
+        return "light_novel.fantasy"
+    if any(k in g for k in ("悬疑", "推理", "刑侦", "惊悚", "都市", "职场", "谍战")):
+        return "literary.suspense"
+    if any(k in g for k in ("文学", "现实", "纪实", "年代", "乡村")):
+        return "literary.realism"
+    if any(k in g for k in ("爽文", "系统", "重生", "升级")):
+        return "webnovel.shuangwen"
+    return "literary.suspense"
 
 
 def list_styles() -> list[dict[str, Any]]:

@@ -37,10 +37,15 @@
 > FeedbackAnalyzer 逻辑下放到 `pipeline.apply_feedback` 直接 LLM 调用，不再作为独立 Agent。
 > NovelDirector 仅保留 `plan_next_chapter` / `generate_volume_outline` / `generate_volume_milestones` 三个卷级工具方法。
 
-**编排**:
-- 初始化图（5 Agent 前）→ **简化为 ProjectArchitect 多方法 propose/accept 链**（MCP / CLI / agent_chat 各自驱动）
-- 章节生成图：`chapter_planner → writer → post_writer → reviewer → state_writeback`（**5 节点**，`post_writer` 为 chapter-level sanitize 兜底，零自动重写）
-- 审稿问题分级处置（P1-2）：pipeline 主循环在 graph.invoke 之后、落盘之前跑 `_triage_review_and_replan`，按 `critique_result.LEVEL_BY_ISSUE_TYPE`（dimension→level 映射表，集中可配）三级路由——`prose` 只记录（作者手动 apply_feedback）；`chapter_structure` 且 severity=high **回流 ChapterPlanner**：问题清单写 `state["replan_feedback"]` 重跑 graph 按新 brief 重写本章（**每章最多 1 次 replan**，`state["replan_counts"]` 按章计数、尝试即消耗防循环，失败回滚首轮结果；这是"零自动重写"原则的唯一例外——走"重出 brief 再写"而非"直接改文"）；`outline` 不修本章，记 `state/novel.json.outline_level_issues` 卷级待办（`VolumeDirector.settle_volume` 消费进结算报告 `outline_issues`）+ decision 留痕。分级统计与处置动作每章写 decisions（`review_triage`）。测试 `tests/novel/test_review_triage.py`
+**编排（2026-12 Writers' Room 条件图升级）**:
+- 初始化：ProjectArchitect 多方法 propose/accept 链（MCP / CLI / agent_chat 各自驱动），默认文风按题材经 `default_style_for_genre(genre)` 推导（不再锁死爽文），`StyleBible` 扩展 `narrative_pov / register_style / dialogue_style` 并在 prompt 完整渲染
+- 章节生成图（**真 LangGraph 条件状态图**，`src/novel/agents/graph.py`）：
+  `chapter_planner → writer (整章一气呵成) → line_editor (专职去口语化/提纯书面质感，budget_mode 跳过) → post_writer (清洗+章内去重，位于审稿前) → reviewer (10项二元 checklist，含 prose_register) → review_triage`
+  - **图内条件边 `_route_after_triage`（写回严格后置，零废稿污染）**：
+    - `chapter_structure` + `high`（每章 ≤1 次）→ 回流 `chapter_planner`（带退稿清单重出节拍表，失败自动恢复 `best_draft_snapshot`）；
+    - `prose_register / dialogue / trope_overuse / style_overuse` + `high`（每章 ≤1 次，非 budget_mode）→ 回流 `line_editor`（仅修文字不改剧情事实）；
+    - 其余 → 进入 `state_writeback`（`ChapterCommitExtractor` 单次合并提取场记板 `ChapterHandoff` + 摘要 + 节拍指纹 + 账本增量 + 债务，并经 `ProjectUnitOfWork.commit_chapter` 一次原子落盘 `chapters/*.json` + `novel.json` + `graph.json`）→ `END`
+  - 运行时不可序列化句柄（`ProjectUnitOfWork` / 缓存 `LLMClient` / 开关）通过 `ChapterRuntime` 经 LangGraph `config={"configurable": {"runtime": runtime}}` 注入
 - 反馈重写：`pipeline.apply_feedback` → `Writer.rewrite_chapter()`
 
 **关键文件**:

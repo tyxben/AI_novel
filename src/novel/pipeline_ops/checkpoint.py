@@ -182,11 +182,16 @@ def load_checkpoint(ckpt_path: Path) -> dict | None:
         return None
     with open(ckpt_path, encoding="utf-8") as f:
         data = json.load(f)
-    # JSON round-trip converts int dict keys to strings; restore retry_counts
-    if "retry_counts" in data and isinstance(data["retry_counts"], dict):
-        data["retry_counts"] = {
-            int(k): v for k, v in data["retry_counts"].items()
-        }
+    # JSON round-trip converts int dict keys to strings; restore retry_counts & replan_counts
+    for _int_key_dict in ("retry_counts", "replan_counts"):
+        if _int_key_dict in data and isinstance(data[_int_key_dict], dict):
+            restored: dict = {}
+            for k, v in data[_int_key_dict].items():
+                try:
+                    restored[int(k)] = v
+                except (TypeError, ValueError):
+                    restored[k] = v
+            data[_int_key_dict] = restored
     # Heal any historical duplication in the chapters list on every load.
     if "chapters" in data and isinstance(data["chapters"], list):
         data["chapters"] = _dedupe_chapters_list(data["chapters"])
@@ -205,6 +210,7 @@ def _drop_stale_llm_provider(state: dict) -> None:
 
     Mutates ``state`` in place.
     """
+    from src.llm.llm_client import _PROVIDER_KEY_ENV
     from src.utils.api_keys import get_api_key
 
     llm_cfg = state.get("config", {}).get("llm")
@@ -213,14 +219,7 @@ def _drop_stale_llm_provider(state: dict) -> None:
     provider = llm_cfg.get("provider")
     if not provider or provider == "auto":
         return
-    env_key_map = {
-        "openai": "OPENAI_API_KEY",
-        "deepseek": "DEEPSEEK_API_KEY",
-        "gemini": "GEMINI_API_KEY",
-        "kimi": "MOONSHOT_API_KEY",
-        "zhipu": "ZHIPU_API_KEY",
-    }
-    env_key = env_key_map.get(provider)
+    env_key = _PROVIDER_KEY_ENV.get(provider)
     # Unknown providers (e.g. ollama) and explicit api_key entries are
     # left alone — only purge when we *know* the env-key is required
     # and missing.

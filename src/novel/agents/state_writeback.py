@@ -16,7 +16,13 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
+from uuid import uuid4
+
+try:
+    from langchain_core.runnables import RunnableConfig
+except ImportError:  # pragma: no cover
+    RunnableConfig = dict  # type: ignore[misc, assignment]
 
 from src.novel.agents.state import Decision, NovelState
 
@@ -935,7 +941,7 @@ def _extract_and_record_debts(
         ):
             continue
         obligation_tracker.add_debt(
-            debt_id=debt.get("debt_id") or f"debt_{chapter_number}_{added}",
+            debt_id=debt.get("debt_id") or f"debt_{chapter_number}_{len(existing)}_{uuid4().hex[:6]}",
             source_chapter=chapter_number,
             debt_type=debt.get("type", "pay_within_3"),
             description=desc,
@@ -957,14 +963,14 @@ def _extract_and_record_debts(
 # ---------------------------------------------------------------------------
 
 
-def state_writeback_node(state: NovelState) -> dict[str, Any]:
-    """LangGraph node: StateWriteback.
+def state_writeback_node(state: NovelState, config: Optional[RunnableConfig] = None) -> dict[str, Any]:
+    """LangGraph node: CommitWriteback（仅在定稿后执行，零废稿污染）。
 
-    Post-write state extraction and persistence:
-    1. Read chapter text and metadata from state
-    2. Extract narrative changes (LLM or rule-based)
-    3. Write changes back to persistent storage
-    4. Return state updates with decisions log
+    1. 复用 ChapterRuntime 注入的唯一 ProjectUnitOfWork / NovelMemory（杜绝双实例互踩 graph.json）；
+    2. 调用 ChapterCommitExtractor 单次合并提取 handoff / actual_summary / beat_signature /
+       ledger_changes / debts_added（把原先 4 次独立后处理 LLM 调用收敛为 1 次）；
+    3. 写入 StateWriteback.write_back 与 ObligationTracker，并将 committed_extract 写入 state
+       供外层 UoW 原子 commit_chapter 落盘。
     """
     decisions: list[Decision] = []
     errors: list[dict] = []
@@ -976,51 +982,84 @@ def state_writeback_node(state: NovelState) -> dict[str, Any]:
             "completed_nodes": ["state_writeback"],
         }
 
+    runtime = (config or {}).get("configurable", {}).get("runtime") if isinstance(config, dict) else None
+
     current_chapter = state.get("current_chapter", 1)
     characters = state.get("characters") or []
     world_setting = state.get("world_setting")
     chapter_brief = state.get("current_chapter_brief")
-    obligation_tracker = state.get("obligation_tracker")
+    ch_outline = state.get("current_chapter_outline") or {}
+    ch_title = str(ch_outline.get("title") or "") if isinstance(ch_outline, dict) else ""
 
-    # Get LLM client (optional — lightweight task, use quality_review config)
+    obligation_tracker = (
+        getattr(runtime, "obligation_tracker", None) if runtime is not None else None
+    ) or state.get("obligation_tracker")
+
+    # Get LLM client (优先复用 runtime)
     llm = None
-    try:
-        from src.llm.llm_client import create_llm_client
-        from src.novel.llm_utils import get_stage_llm_config
+    if runtime is not None and hasattr(runtime, "get_llm"):
+        try:
+            llm = runtime.get_llm("quality_review", state)
+        except Exception:
+            llm = None
+    if llm is None:
+        try:
+            from src.llm.llm_client import create_llm_client
+            from src.novel.llm_utils import get_stage_llm_config
 
-        llm_config = get_stage_llm_config(state, "quality_review")
-        llm = create_llm_client(llm_config)
-    except Exception:
-        log.info("LLM not available, StateWriteback will use rule-based extraction")
+            llm_config = get_stage_llm_config(state, "quality_review")
+            llm = create_llm_client(llm_config)
+        except Exception:
+            log.info("LLM not available, StateWriteback will use rule-based extraction")
 
     writeback = StateWriteback(llm)
 
-    # --- Step 1: Extract changes ---
+    # --- Step 1: 单次合并提取（handoff + summary + beat_signature + ledger_changes + debts） ---
+    committed_extract: dict[str, Any] = {}
     try:
-        changes = writeback.extract_changes(
+        from src.novel.services.chapter_commit_extractor import ChapterCommitExtractor
+
+        extractor = ChapterCommitExtractor(llm)
+        committed_extract = extractor.extract(
             chapter_text=chapter_text,
             chapter_number=current_chapter,
+            title=ch_title,
             characters=characters,
-            world_setting=world_setting,
-            chapter_brief=chapter_brief,
+            chapter_brief=chapter_brief if isinstance(chapter_brief, dict) else None,
         )
+        changes = committed_extract.get("ledger_changes") or _empty_changes()
     except Exception as exc:
-        log.error("StateWriteback extraction failed: %s", exc)
-        return {
-            "errors": [{"agent": "StateWriteback", "message": f"Extraction failed: {exc}"}],
-            "completed_nodes": ["state_writeback"],
-        }
-
-    # --- Step 2: Get or create memory (if possible) ---
-    memory = None
-    novel_id = state.get("novel_id", "")
-    workspace = state.get("workspace", "")
-    if novel_id and workspace:
+        log.warning("ChapterCommitExtractor 失败，回退 StateWriteback.extract_changes: %s", exc)
         try:
-            from src.novel.storage.novel_memory import NovelMemory
-            memory = NovelMemory(novel_id, workspace)
-        except Exception:
-            log.debug("StateWriteback: NovelMemory not available")
+            changes = writeback.extract_changes(
+                chapter_text=chapter_text,
+                chapter_number=current_chapter,
+                characters=characters,
+                world_setting=world_setting,
+                chapter_brief=chapter_brief,
+            )
+        except Exception as exc2:
+            log.error("StateWriteback extraction failed: %s", exc2)
+            return {
+                "errors": [{"agent": "StateWriteback", "message": f"Extraction failed: {exc2}"}],
+                "completed_nodes": ["state_writeback"],
+            }
+
+    # --- Step 2: 优先复用 UoW 的唯一 NovelMemory（彻底避免双实例覆盖 graph.json） ---
+    borrowed_memory = getattr(runtime, "memory", None) if runtime is not None else None
+    memory = borrowed_memory
+    owns_memory = False
+    if memory is None:
+        novel_id = state.get("novel_id", "")
+        workspace = state.get("workspace", "")
+        if novel_id and workspace:
+            try:
+                from src.novel.storage.novel_memory import NovelMemory
+
+                memory = NovelMemory(novel_id, workspace)
+                owns_memory = True
+            except Exception:
+                log.debug("StateWriteback: NovelMemory not available")
 
     # --- Step 3: Write back ---
     try:
@@ -1044,23 +1083,59 @@ def state_writeback_node(state: NovelState) -> dict[str, Any]:
             )],
         }
     finally:
-        # Close memory on every exit path (success AND write_back failure)
-        if memory:
+        # 仅关闭自己临时创建的 memory；UoW 借来的 memory 由 UoW 统一保存和关闭
+        if owns_memory and memory:
             try:
                 memory.close()
             except Exception:
                 pass
 
-    # --- Step 4: Narrative debt extraction (DebtExtractor → ObligationTracker) ---
+    # --- Step 4: Narrative debt registration（优先消费合并提取结果，必要时补充 DebtExtractor） ---
     debts_added = 0
-    debt_extractor = state.get("debt_extractor")
-    if debt_extractor is not None and obligation_tracker is not None:
-        try:
-            debts_added = _extract_and_record_debts(
-                debt_extractor, obligation_tracker, chapter_text, current_chapter
-            )
-        except Exception as exc:
-            log.warning("StateWriteback: 债务提取失败（非阻塞）: %s", exc)
+    if obligation_tracker is not None:
+        extracted_debts = committed_extract.get("debts_added") or []
+        if extracted_debts:
+            try:
+                from src.novel.services.debt_extractor import DebtExtractor
+
+                try:
+                    existing = obligation_tracker.get_debts_by_source(current_chapter)
+                except Exception:
+                    existing = []
+                for debt in extracted_debts:
+                    desc = str(debt.get("description") or "").strip()
+                    if not desc:
+                        continue
+                    if any(
+                        old.get("description") == desc or DebtExtractor._is_similar(debt, old)
+                        for old in existing
+                    ):
+                        continue
+                    obligation_tracker.add_debt(
+                        debt_id=debt.get("debt_id") or f"debt_{current_chapter}_{len(existing)}_{uuid4().hex[:6]}",
+                        source_chapter=current_chapter,
+                        debt_type=debt.get("type", "pay_within_3"),
+                        description=desc,
+                        target_chapter=debt.get("target_chapter"),
+                        urgency_level=debt.get("urgency_level", "normal"),
+                        character_pending=debt.get("character_pending_actions"),
+                        emotional_debt=debt.get("emotional_debt"),
+                    )
+                    existing.append(debt)
+                    debts_added += 1
+            except Exception as exc:
+                log.warning("StateWriteback: 合并提取债务登记失败: %s", exc)
+        else:
+            debt_extractor = (
+                getattr(runtime, "debt_extractor", None) if runtime is not None else None
+            ) or state.get("debt_extractor")
+            if debt_extractor is not None:
+                try:
+                    debts_added = _extract_and_record_debts(
+                        debt_extractor, obligation_tracker, chapter_text, current_chapter
+                    )
+                except Exception as exc:
+                    log.warning("StateWriteback: 债务提取失败（非阻塞）: %s", exc)
     summary["debts_added"] = debts_added
 
     decisions.append(
@@ -1077,8 +1152,18 @@ def state_writeback_node(state: NovelState) -> dict[str, Any]:
         )
     )
 
-    return {
+    # 显式返回被 write_back 更新后的 characters / world_setting / outline，
+    # 防止真 LangGraph 下因原地改局部变量（如 world_setting 原为 None 时新建 dict）静默丢失！
+    result_updates: dict[str, Any] = {
+        "committed_extract": committed_extract,
         "decisions": decisions,
         "errors": errors,
         "completed_nodes": ["state_writeback"],
     }
+    if state.get("characters") is not None:
+        result_updates["characters"] = state["characters"]
+    if state.get("world_setting") is not None:
+        result_updates["world_setting"] = state["world_setting"]
+    if state.get("outline") is not None:
+        result_updates["outline"] = state["outline"]
+    return result_updates

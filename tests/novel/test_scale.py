@@ -115,10 +115,15 @@ def test_short_story_5chapters(pipeline: NovelPipeline, fake_llm: ScriptedFakeLL
     kinds = fake_llm.calls_by_kind
     assert kinds["main_outline"] >= 1
     assert kinds["chapter_brief"] == 5
-    assert kinds["scene_text"] == 15  # 5 章 × 3 场景
+    assert kinds["scene_text"] == 5   # Writers' Room 整章一气呵成：5 章 × 1 次
+    assert kinds["line_edit"] == 5    # 标准模式 LineEditor 精修：5 章 × 1 次
     assert kinds["review"] == 5
     assert kinds["state_extraction"] == 5
-    assert kinds["actual_summary"] == 5
+    # actual_summary 与 beat_signature 已合并进单次 ChapterCommitExtractor，不再额外调用 actual_summary LLM
+    novel_data = fm.load_novel(novel_id) or {}
+    outline_chs = novel_data.get("outline", {}).get("chapters", [])
+    assert all(ch.get("actual_summary") for ch in outline_chs[:5])
+    assert len(novel_data.get("chapter_handoffs") or {}) == 5
 
 
 # ---------------------------------------------------------------------------

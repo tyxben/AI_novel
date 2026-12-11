@@ -171,13 +171,9 @@ class ContinuityService:
                 sections.append(f"- {item}")
             sections.append("")
 
-        # previous_ending — verbatim last sentences
-        ending = brief.get("previous_ending", "")
-        if ending:
-            sections.append("### 上章结尾原文（本章必须从这里接续）")
-            sections.append(f"「{ending}」")
-            sections.append("⚠️ 本章第一段必须在时间、空间、人物动作上与上述结尾无缝衔接，禁止跳过任何未完成的事件。")
-            sections.append("")
+        # 注：禁止再把上章末尾生原文（previous_ending）注入 continuity_brief：
+        # 1) continuity_brief 会被 Writer 注入全部场景，直接诱发跨章与章内复读；
+        # 2) 上章精准衔接现由结构化场记板 ChapterHandoff（第三人称客观状态）承载。
 
         # open_threads
         items = brief.get("open_threads", [])
@@ -230,13 +226,26 @@ class ContinuityService:
                 sections.append(f"- {item}")
             sections.append("")
 
-        # Style anchoring section (Intervention D)
+        # Style anchoring section (Intervention D — VoiceBible 完整渲染)
         style_brief = brief.get("style_brief")
         if style_brief:
-            sections.append("### 风格锚定要求\n")
-            sections.append("**量化目标**：")
+            sections.append("### 风格锚定要求（叙事声音）\n")
+            voice_desc = style_brief.get("voice_description", "")
+            if voice_desc:
+                sections.append(f"**核心语感**：{voice_desc}")
+            pov = style_brief.get("narrative_pov", "")
+            if pov:
+                sections.append(f"**叙述视角**：{pov}")
+            reg = style_brief.get("register_style", "")
+            if reg:
+                sections.append(f"**语域要求**：{reg}")
+            dlg = style_brief.get("dialogue_style", "")
+            if dlg:
+                sections.append(f"**对话质感**：{dlg}")
 
             targets = style_brief.get("quantitative_targets", {})
+            if targets:
+                sections.append("**节奏参考**：")
             if "avg_sentence_length" in targets:
                 r = targets["avg_sentence_length"]
                 sections.append(f"- 句长：{r[0]:.0f}-{r[1]:.0f} 字")
@@ -245,7 +254,7 @@ class ContinuityService:
                 sections.append(f"- 对话占比：{r[0]*100:.0f}%-{r[1]*100:.0f}%")
             if "sensory_density" in targets:
                 r = targets["sensory_density"]
-                sections.append(f"- 感官描述：不超过 {r[1]:.1f} 次/千字")
+                sections.append(f"- 感官描写密度：约 {r[0]:.1f}-{r[1]:.1f} 次/千字")
 
             exemplars = style_brief.get("exemplar_paragraphs", [])
             if exemplars:
@@ -366,6 +375,9 @@ class ContinuityService:
         return {
             "quantitative_targets": targets,
             "voice_description": style_bible.get("voice_description", ""),
+            "narrative_pov": style_bible.get("narrative_pov", ""),
+            "register_style": style_bible.get("register_style", ""),
+            "dialogue_style": style_bible.get("dialogue_style", ""),
             "exemplar_paragraphs": style_bible.get("exemplar_paragraphs", []),
             "anti_patterns": style_bible.get("anti_patterns", []),
         }

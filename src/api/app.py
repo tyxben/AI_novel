@@ -21,7 +21,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.task_queue.db import TaskDB
-from src.task_queue.models import TaskType, TaskStatus
+from src.task_queue.routes import SubmitRequest, register_task_routes
 from src.task_queue.workers import run_task
 from src.api.helpers import configure_task_queue
 
@@ -72,10 +72,15 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    # ---- Mount task queue routes from existing server ----
-    # We re-implement the task endpoints here instead of importing the
-    # existing app to avoid duplicate DB/executor instances.
-    _register_task_routes(app)
+    # ---- Shared task queue routes (single source of truth in src/task_queue/routes.py) ----
+    from src.api import helpers as _h
+
+    register_task_routes(
+        app,
+        get_db=lambda: _h._task_db,
+        get_executor=lambda: _h._task_executor,
+        get_runner=lambda: run_task,
+    )
 
     # ---- Include domain routers ----
     from src.api.novel_routes import router as novel_router
@@ -95,69 +100,6 @@ def create_app() -> FastAPI:
     app.include_router(narrative_router)
 
     return app
-
-
-# ---------------------------------------------------------------------------
-# Task queue endpoints (same API as src/task_queue/server.py)
-# ---------------------------------------------------------------------------
-
-from pydantic import BaseModel
-
-
-class SubmitRequest(BaseModel):
-    task_type: TaskType
-    params: dict = {}
-
-
-def _register_task_routes(app: FastAPI):
-    """Register task CRUD endpoints on the app.
-
-    All endpoints read from helpers._task_db / _task_executor so that
-    tests can inject mocks via configure_task_queue().
-    """
-    from src.api import helpers as _h
-
-    @app.post("/api/tasks", status_code=201, tags=["tasks"])
-    def submit_task(req: SubmitRequest):
-        persist_params = {k: v for k, v in req.params.items() if k != "_keys"}
-        task = _h._task_db.create_task(req.task_type, persist_params)
-        _h._task_executor.submit(run_task, task.task_id, task.task_type, dict(req.params), _h._task_db)
-        return {"task_id": task.task_id}
-
-    @app.get("/api/tasks", tags=["tasks"])
-    def list_tasks(limit: int = 50):
-        limit = max(1, min(limit, 200))
-        tasks = _h._task_db.list_tasks(limit=limit)
-        return [t.model_dump() for t in tasks]
-
-    @app.get("/api/tasks/{task_id}", tags=["tasks"])
-    def get_task(task_id: str):
-        from fastapi import HTTPException
-        task = _h._task_db.get_task(task_id)
-        if not task:
-            raise HTTPException(404, "Task not found")
-        return task.model_dump()
-
-    @app.post("/api/tasks/{task_id}/cancel", tags=["tasks"])
-    def cancel_task(task_id: str):
-        from fastapi import HTTPException
-        task = _h._task_db.get_task(task_id)
-        if not task:
-            raise HTTPException(404, "Task not found")
-        if task.status in (TaskStatus.completed, TaskStatus.failed, TaskStatus.cancelled):
-            return {"msg": "Task already finished"}
-        _h._task_db.update_status(task_id, TaskStatus.cancelled)
-        return {"msg": "Cancelled"}
-
-    @app.delete("/api/tasks/{task_id}", status_code=204, tags=["tasks"])
-    def delete_task(task_id: str):
-        from fastapi import HTTPException
-        if not _h._task_db.delete_task(task_id):
-            raise HTTPException(404, "Task not found")
-
-    @app.get("/api/health", tags=["system"])
-    def health():
-        return {"status": "ok"}
 
 
 # ---------------------------------------------------------------------------

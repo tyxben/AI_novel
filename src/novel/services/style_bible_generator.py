@@ -119,18 +119,30 @@ _GENERATE_BIBLE_USER = """
    - exclamation_ratio: 感叹句占比范围 [min, max]（0.0-1.0）
 
 2. **voice_description**（文风描述，50字以内）：
-   简洁描述该风格的核心特征，如"短句快节奏，对话密集，避免长段心理独白"
+   简洁描述该风格的核心特征，如"凝练克制的书面叙事，注重细节张力与动作映照"
 
-3. **exemplar_paragraphs**（范例段落，列表，2-3 段）：
-   每段 ~200 字，体现该风格的典型写法。必须符合题材和主题。
+3. **narrative_pov**（叙述视角，可选）：
+   如"第三人称贴身有限视角"或"第一人称冷静叙述"
 
-4. **anti_patterns**（禁用模式，列表，3-5 项）：
-   该风格下应避免的写法，如"避免'XX的XX气息'堆叠""禁止超过3行的心理独白"
+4. **register_style**（书面语域要求，可选）：
+   明确书面语底线，如"凝练自然的书面文学语言，杜绝口水话、现代网络段子腔与直白情绪播报"
+
+5. **dialogue_style**（对话风格要求，可选）：
+   如"台词精炼克制带潜台词，按角色身份区分句式，忌冗长说教"
+
+6. **exemplar_paragraphs**（范例段落，列表，2-3 段）：
+   每段 ~200 字，体现该风格的典型书面文学写法。必须符合题材和主题。
+
+7. **anti_patterns**（禁用模式，列表，3-5 项）：
+   该风格下应避免的写法，如"避免口语化过渡词与直白情绪说明""避免'XX的XX气息'堆叠"
 
 输出 JSON：
 {{
   "quantitative_targets": {{...}},
   "voice_description": "...",
+  "narrative_pov": "...",
+  "register_style": "...",
+  "dialogue_style": "...",
   "exemplar_paragraphs": ["段落1", "段落2"],
   "anti_patterns": ["禁用1", "禁用2", ...]
 }}
@@ -219,6 +231,9 @@ class StyleBibleGenerator:
             bible = StyleBible(
                 quantitative_targets=data["quantitative_targets"],
                 voice_description=data["voice_description"],
+                narrative_pov=str(data.get("narrative_pov") or "第三人称有限视角"),
+                register_style=str(data.get("register_style") or ""),
+                dialogue_style=str(data.get("dialogue_style") or ""),
                 exemplar_paragraphs=data["exemplar_paragraphs"],
                 anti_patterns=data.get("anti_patterns", []),
                 volume_overrides=None,

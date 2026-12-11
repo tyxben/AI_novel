@@ -36,7 +36,12 @@ from __future__ import annotations
 import logging
 import re as _re
 from datetime import datetime, timezone
-from typing import Any, get_args
+from typing import Any, Optional, get_args
+
+try:
+    from langchain_core.runnables import RunnableConfig
+except ImportError:  # pragma: no cover
+    RunnableConfig = dict  # type: ignore[misc, assignment]
 
 from src.llm.llm_client import LLMClient
 from src.novel.agents.state import Decision, NovelState
@@ -62,11 +67,11 @@ _SYSTEM_PROMPT_TEMPLATE = """你是一位资深小说编辑，正在给一本中
 每条只判 "pass"（是 / 无问题）或 "fail"（否 / 存在问题），
 不要泛泛打分，不要写套话。
 
-检查清单（必须逐项判定，共 9 条）：
+检查清单（必须逐项判定，共 10 条）：
 1. [pacing] 本章主冲突是否有实质推进，而非原地踏步或注水拖沓？
 2. [characterization] 主要角色的言行是否符合其已建立的动机与性格，无性格漂移或配角脸谱化？
 3. [world_consistency] 本章是否未与已建立的世界观/设定矛盾，新引入的元素均有铺垫？
-4. [dialogue] 对话是否自然、人物口吻有区分，且能推进剧情（无雷同腔调、无冗长独白）？
+4. [dialogue] 对话是否自然克制、人物口吻有区分且带潜台词（无雷同腔调、无水字数寒暄或长篇说教）？
 5. [trope_overuse] 本章是否克制使用套路化表达？
    下面是本书的观察名单（watchlist，不是禁用名单）：{watchlist_block}
    判断准则（**根据场景判断**，不要机械数次数）：
@@ -76,8 +81,9 @@ _SYSTEM_PROMPT_TEMPLATE = """你是一位资深小说编辑，正在给一本中
 6. [transition] 本章开头是否与上一章结尾衔接顺畅，无脱节、无首句复读、无悬念断裂？
 7. [logic] 情节、时间线与人物动作是否合理自洽，无矛盾？
 8. [consistency] 本章是否与前文事实、角色状态、伏笔承诺保持一致？
-9. [cross_chapter_repetition] 本章的桥段/场景是否与近几章（见用户消息里的
+9. [cross_chapter_repetition] 本章的桥段/场景/解决手段是否与近几章（见用户消息里的
    近章摘要列表）明显雷同？未提供摘要列表时本条按 pass 处理。
+10. [prose_register] 本章叙述是否保持标准书面文学质感（无过多口语化、口水话、现代网络段子腔、或直白情绪播报）？若口语化/说明文倾向严重，判 fail 且 severity=high。
 
 严格输出 JSON：
 {{
@@ -93,7 +99,7 @@ _SYSTEM_PROMPT_TEMPLATE = """你是一位资深小说编辑，正在给一本中
 }}
 
 要求：
-- checklist 必须覆盖全部 9 项，id 与上面清单一一对应，不得遗漏、不得新增
+- checklist 必须覆盖全部 10 项，id 与上面清单一一对应，不得遗漏、不得新增
 - pass=false 时必须给 evidence（原文引用或一句说明，≤50字）；pass=true 时 evidence 留空
 - severity 仅在 pass=false 时有意义：low|medium|high，拿不准用 medium
 - specific_revisions：有 fail 项时至少 1 条，针对最严重的问题；全部 pass 时可给空数组
@@ -114,7 +120,8 @@ _CHECKLIST_ITEMS: tuple[tuple[int, str, str], ...] = (
     (6, "transition", "本章开头是否与上一章结尾衔接顺畅"),
     (7, "logic", "情节、时间线与人物动作是否合理自洽"),
     (8, "consistency", "本章是否与前文事实、角色状态、伏笔承诺保持一致"),
-    (9, "cross_chapter_repetition", "本章桥段/场景是否与近几章明显雷同"),
+    (9, "cross_chapter_repetition", "本章桥段/场景/解决手段是否与近几章明显雷同"),
+    (10, "prose_register", "本章叙述是否保持标准书面文学质感（无过多口语化、口水话或直白情绪播报）"),
 )
 
 _CHECKLIST_QUESTION_BY_ID: dict[int, tuple[str, str]] = {
@@ -851,20 +858,9 @@ def _level_counts(result: CritiqueResult) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
-def reviewer_node(state: NovelState) -> dict[str, Any]:
-    """LangGraph 节点：Reviewer。
-
-    取代旧 ``consistency_checker + style_keeper + quality_reviewer`` 三节点。
-
-    行为：
-    - 从 state 里拉 chapter_text / chapter_outline / ledger / style_profile
-    - 跑 :meth:`Reviewer.review`
-    - 把 CritiqueResult 写回 ``state["current_chapter_quality"]``（保持旧字段名
-      给 state_writeback 继续用，但内容结构已换）
-    - 不修改正文、不回调 writer（零自动重写）
-    """
+def reviewer_node(state: NovelState, config: Optional[RunnableConfig] = None) -> dict[str, Any]:
+    """LangGraph 节点：Reviewer（主编审稿，驱动图内条件路由：replan / line_edit / commit）。"""
     from src.llm.llm_client import create_llm_client
-
     from src.novel.llm_utils import get_stage_llm_config
 
     decisions: list[Decision] = []
@@ -881,16 +877,28 @@ def reviewer_node(state: NovelState) -> dict[str, Any]:
             "completed_nodes": ["reviewer"],
         }
 
-    # --- LLM (可选) ---
-    llm = None
-    try:
-        llm_config = get_stage_llm_config(state, "quality_review")
-        llm = create_llm_client(llm_config)
-    except Exception:
-        log.info("LLM 不可用，Reviewer 仅跑规则维度")
+    runtime = (config or {}).get("configurable", {}).get("runtime") if isinstance(config, dict) else None
 
-    # --- LedgerStore (可选) ---
-    ledger = state.get("ledger_store")
+    # --- LLM (优先复用 runtime) ---
+    llm = None
+    if runtime is not None and hasattr(runtime, "get_llm"):
+        try:
+            llm = runtime.get_llm("quality_review", state)
+        except Exception:
+            llm = None
+    if llm is None:
+        try:
+            llm_config = get_stage_llm_config(state, "quality_review")
+            llm = create_llm_client(llm_config)
+        except Exception:
+            log.info("LLM 不可用，Reviewer 仅跑规则维度")
+
+    # --- LedgerStore (优先 runtime) ---
+    ledger = (
+        getattr(runtime, "ledger", None)
+        if runtime is not None
+        else None
+    ) or state.get("ledger_store")
 
     # --- StyleProfile (可选) ---
     style_profile = state.get("style_profile")
@@ -958,7 +966,9 @@ def reviewer_node(state: NovelState) -> dict[str, Any]:
     # 任务书为空时跳过；任何异常降级为"不标"，绝不阻断审稿。
     brief_report: dict[str, Any] | None = None
     brief = state.get("current_chapter_brief") or ch_outline.get("chapter_brief") or {}
-    validator = state.get("brief_validator")
+    validator = (
+        getattr(runtime, "brief_validator", None) if runtime is not None else None
+    ) or state.get("brief_validator")
     if validator is None and llm is not None:
         try:
             from src.novel.tools.brief_validator import BriefValidator

@@ -111,13 +111,16 @@ def _dispatch(task_type: TaskType, params: dict, progress_cb) -> dict:
 
 def _run_novel_create(params: dict, progress_cb) -> dict:
     from src.novel.pipeline import NovelPipeline
+    from src.novel.templates.style_presets import default_style_for_genre
 
     pipe = NovelPipeline(workspace=params.get("workspace", "workspace"))
+    genre = params["genre"]
+    style = params.get("style") or default_style_for_genre(genre)
     return pipe.create_novel(
-        genre=params["genre"],
+        genre=genre,
         theme=params["theme"],
         target_words=params.get("target_words", 100000),
-        style=params.get("style", "webnovel.shuangwen"),
+        style=style,
         template=params.get("template", "cyclic_upgrade"),
         custom_ideas=params.get("custom_ideas", ""),
         author_name=params.get("author_name", ""),

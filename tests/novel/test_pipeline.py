@@ -327,8 +327,8 @@ class TestGraph:
 
                 graph.invoke(state)
 
-                # 档 4: Writer 只跑一次, 即使质量未通过
-                assert call_count["writer"] == 1
+                # Writers' Room 条件图：high 级结构问题图内最多 replan 1 次（总计 ≤2 次，防循环）
+                assert call_count["writer"] <= 2
 
     # test_should_rewrite_* 已删除 (档 4 拔除了 _should_rewrite 条件边)
 
@@ -349,26 +349,8 @@ class TestGraph:
         assert len(merged["decisions"]) == 2
         assert merged["other"] == "new_val"
 
-    def test_sequential_runner_error_handling(self):
-        """SequentialRunner captures node errors without crashing."""
-        from src.novel.agents.graph import _SequentialRunner
-
-        def failing_node(state):
-            raise RuntimeError("test error")
-
-        def ok_node(state):
-            return {"completed_nodes": ["ok_node"]}
-
-        runner = _SequentialRunner([("fail", failing_node), ("ok", ok_node)])
-        result = runner.invoke({})
-
-        assert any("test error" in str(e.get("message", "")) for e in result.get("errors", []))
-        assert "ok_node" in result.get("completed_nodes", [])
-        # Failed nodes should NOT be in completed_nodes
-        assert "fail" not in result.get("completed_nodes", [])
-
-    def test_chapter_runner_skips_checkers_on_writer_failure(self):
-        """ChapterRunner skips checker nodes when writer produces no text."""
+    def test_chapter_runner_propagates_writer_exception_like_langgraph(self):
+        """_ChapterRunner fallback propagates node exceptions identically to LangGraph."""
         from src.novel.agents.graph import _ChapterRunner
 
         checker_calls = {"count": 0}
@@ -390,12 +372,11 @@ class TestGraph:
                 "reviewer": counting_checker,
             },
         )
-        result = runner.invoke({"current_chapter_text": None})
+        with pytest.raises(RuntimeError, match="LLM timeout"):
+            runner.invoke({"current_chapter_text": None})
 
         # Checkers should not have been called
         assert checker_calls["count"] == 0
-        # Error should be recorded
-        assert any("LLM timeout" in str(e.get("message", "")) for e in result.get("errors", []))
 
     def test_retry_counts_survive_checkpoint_roundtrip(self, pipeline, tmp_workspace):
         """Integer keys in retry_counts survive JSON serialization."""

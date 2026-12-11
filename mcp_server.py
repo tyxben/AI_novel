@@ -17,18 +17,19 @@ mcp = FastMCP("AI Creative Workshop")
 # Lazy singleton for NovelPipeline
 # ---------------------------------------------------------------------------
 
+# Optional test injection hook; production calls create a fresh NovelPipeline
+# per invocation so concurrent requests never share mutable memory handles.
 _pipeline_instance = None
 _DEFAULT_WORKSPACE = "workspace"
 
 
 def _get_pipeline():
-    """Return a lazily-initialized NovelPipeline singleton."""
-    global _pipeline_instance
-    if _pipeline_instance is None:
-        from src.novel.pipeline import NovelPipeline
+    """Return a fresh NovelPipeline (or injected test instance)."""
+    if _pipeline_instance is not None:
+        return _pipeline_instance
+    from src.novel.pipeline import NovelPipeline
 
-        _pipeline_instance = NovelPipeline(workspace=_DEFAULT_WORKSPACE)
-    return _pipeline_instance
+    return NovelPipeline(workspace=_DEFAULT_WORKSPACE)
 
 
 # ---------------------------------------------------------------------------
