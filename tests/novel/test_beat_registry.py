@@ -324,8 +324,10 @@ def test_beat_registry_end_to_end(tmp_path: Path, monkeypatch):
     gen = pipeline.generate_chapters(created["project_path"], silent=True)
     assert gen["chapters_generated"] == [1, 2, 3], gen["errors"]
 
-    # 1) 抽取路由被每章命中
-    assert fake.calls_by_kind["beat_extraction"] == 3
+    # 1) 桥段抽取已合并进 ChapterCommitExtractor（state_extraction）或独立 beat_extraction
+    assert (
+        fake.calls_by_kind["beat_extraction"] + fake.calls_by_kind["state_extraction"]
+    ) >= 3
 
     # 2) 登记库持久化到 novel.json，标签与 fake 路由一致
     fm = pipeline._get_file_manager()

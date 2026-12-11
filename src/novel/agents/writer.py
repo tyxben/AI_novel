@@ -9,15 +9,21 @@ from __future__ import annotations
 import logging
 import re as _re
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
+
+try:
+    from langchain_core.runnables import RunnableConfig
+except ImportError:  # pragma: no cover
+    RunnableConfig = dict  # type: ignore[misc, assignment]
 
 from src.llm.llm_client import LLMClient, LLMResponse, create_llm_client
 from src.novel.llm_utils import get_stage_llm_config
 from src.novel.models.chapter import Chapter, Scene
+from src.novel.models.chapter_handoff import ChapterBeatSheet, ChapterHandoff
 from src.novel.models.character import CharacterProfile
 from src.novel.models.novel import ChapterOutline
 from src.novel.models.world import WorldSetting
-from src.novel.templates.style_presets import get_style
+from src.novel.templates.style_presets import default_style_for_genre, get_style
 from src.novel.tools.writer_postprocess import (
     DEDUP_HARD_DELETE as _DEDUP_HARD_DELETE,
     DEDUP_STRIP_OVERLAP as _DEDUP_STRIP_OVERLAP,
@@ -49,37 +55,25 @@ _MAX_CONTINUATIONS = 3  # 最多续写次数，防止无限循环
 # ---------------------------------------------------------------------------
 
 _ANTI_AI_FLAVOR = (
-    "【重要】以下短语和写法是典型 AI 生成痕迹，必须完全避免：\n"
-    "- 禁止使用：内心翻涌、莫名的力量、不由得、深深的、满满的、"
-    "说实话、老实说、竟然（过度使用）、一股莫名的、仿佛、宛如（过度使用）\n"
-    "- 禁止空洞抒情和无意义排比\n"
-    "- 禁止所有角色说话语气雷同\n"
-    "- 用具体动作和细节代替抽象形容\n"
-    "- 对话要符合角色性格和身份，不同角色说话方式必须有区别\n"
+    "【书面文学质感与去口语化底线】\n"
+    "- 叙述段坚持凝练自然的书面语，杜绝口水话、播报腔与现代网络段子词（如“说实话”“老实讲”“不得不说”“简直了”“话说回来”）\n"
+    "- 禁用高频 AI 套话：内心翻涌、莫名的力量、不由得、深深的、满满的、一股莫名的、过度使用“仿佛/宛如/竟然”\n"
+    "- 情绪与紧张感通过动作、眼神、停顿、呼吸与环境映照呈现，禁止直白写“他非常愤怒/害怕/震惊”\n"
+    "- 对话克制有潜台词，按角色身份与性格区分句式长短，禁止千人一面或长篇说教解释\n"
 )
 
 _ANTI_REPETITION = (
-    "【反重复规则 — 严格遵守】\n"
-    "1. 禁止重复前文已经出现过的场景、事件或描写。如果前文已经写过导弹攻击，不要再写一次类似场景\n"
-    "2. 禁止在不同章节中重复使用同一个比喻或意象。一个比喻全书只能用一次\n"
-    "3. 如果前文回顾中已有某个信息（角色说过的话、发生过的事），本场景中必须推进到新的内容，不能重述\n"
-    "4. 每个场景必须包含至少一个前文中没有出现过的新信息、新发现或新转折\n"
-    "5. 不同角色说话必须有明显区别：\n"
-    "   - 指挥官：简短命令式，不解释\n"
-    "   - 科学家：用数据和术语，但夹带个人情绪\n"
-    "   - 工程师：关注实际操作，用具体数字\n"
-    "   - 普通船员：口语化，会害怕、会抱怨\n"
-    "6. 禁止不同角色说出措辞相似的台词。每个角色有自己的语言习惯和口头禅\n"
+    "【反重复与叙事推进原则】\n"
+    "1. 禁止重复前文已经写过的同类事件、桥段套路或比喻意象；前文已交代的信息直接向前推进，不再复述\n"
+    "2. 每个节拍必须带来新的局势变化、信息增量或关系位移\n"
+    "3. 不同角色语言节奏、用词克制度与表达方式必须有清晰区分，禁止不同角色说出雷同句式\n"
 )
 
 _NARRATIVE_LOGIC = (
-    "【叙事逻辑规则 — 必须遵守】\n"
-    "1. 每个提出的方案/计划必须有明确结局（成功、失败、或被放弃），不能悬而未决就开始新方案\n"
-    "2. 出场的角色必须有交代：如果角色去执行任务，后续必须写到他的结果（成功/失败/牺牲）\n"
-    "3. 角色的死亡/受伤只能发生一次，且必须前后一致。已死的角色不能再出现\n"
-    "4. 数字和距离等具体细节必须与前文保持一致（如果前文说距离0.3光年，后文不能变成柯伊伯带）\n"
-    "5. 关键转折不能依赖巧合（如'突然引擎自启'），必须有前文铺垫的合理解释\n"
-    "6. 同一个事件只能出现一次。如果前文已经写过新闻发布会，不要再写第二次\n"
+    "【叙事因果与事实一致性】\n"
+    "1. 角色行动遵循因果链（动机→行动→阻力→后果），禁止无铺垫巧合（deus ex machina）强行破局\n"
+    "2. 出场角色的去向、伤势、生死与承诺必须前后自洽；已死或已离场角色不可违背设定出场\n"
+    "3. 时间、地点、距离、数量等具体事实严格与前文及场记板一致\n"
 )
 
 _CHARACTER_NAME_LOCK = (
@@ -386,19 +380,35 @@ class Writer:
                 f"节奏要求：{pos.get('pacing_instruction', '')}\n"
             )
 
-        # 构建章节任务书提示
+        # 构建章节任务书提示（修复旧版只读错位字段、丢弃 end_hook / 伏笔 / 债务 / 事实的问题）
         chapter_brief_prompt = ""
         if self._chapter_brief and isinstance(self._chapter_brief, dict):
             brief = self._chapter_brief
-            brief_lines = ["【本章任务书 — 场景必须服务于以下目标】"]
-            if brief.get("main_conflict"):
-                brief_lines.append(f"- 本章主冲突：{brief['main_conflict']}")
+            brief_lines = ["【本章任务书 — 必须自然落地】"]
+            conflict = brief.get("goal") or brief.get("main_conflict")
+            if conflict:
+                brief_lines.append(f"- 本章核心目标：{conflict}")
+            if brief.get("opening_connection"):
+                brief_lines.append(f"- 开篇承接：{brief['opening_connection']}")
+            if brief.get("tone_notes"):
+                brief_lines.append(f"- 语感与节奏：{brief['tone_notes']}")
+            if brief.get("novelty_requirement"):
+                brief_lines.append(f"- 差异化要求：{brief['novelty_requirement']}")
             if brief.get("payoff"):
                 brief_lines.append(f"- 本章必须兑现：{brief['payoff']}")
             if brief.get("character_arc_step"):
                 brief_lines.append(f"- 角色变化：{brief['character_arc_step']}")
-            if brief.get("end_hook_type"):
-                brief_lines.append(f"- 章尾钩子：{brief['end_hook_type']}")
+            for fs in (brief.get("must_collect_foreshadowings") or brief.get("foreshadowing_collect") or [])[:4]:
+                brief_lines.append(f"- 回收伏笔：{fs}")
+            for dt in (brief.get("must_fulfill_debts") or [])[:4]:
+                brief_lines.append(f"- 兑现债务：{dt}")
+            for wf in (brief.get("world_facts_to_respect") or [])[:5]:
+                brief_lines.append(f"- 遵守前文事实：{wf}")
+            if brief.get("end_hook"):
+                ht = f"（{brief['end_hook_type']}）" if brief.get("end_hook_type") else ""
+                brief_lines.append(f"- 章尾钩子{ht}：{brief['end_hook']}")
+            elif brief.get("end_hook_type"):
+                brief_lines.append(f"- 章尾钩子类型：{brief['end_hook_type']}")
             if len(brief_lines) > 1:
                 chapter_brief_prompt = "\n".join(brief_lines) + "\n"
 
@@ -689,12 +699,33 @@ class Writer:
         budget_mode: bool = False,
         feedback_prompt: str = "",
         continuity_brief: str = "",
+        *,
+        writing_mode: str = "per_scene",
+        beat_sheet: ChapterBeatSheet | dict[str, Any] | None = None,
+        style_bible: dict[str, Any] | None = None,
+        previous_handoff: ChapterHandoff | dict[str, Any] | None = None,
     ) -> Chapter:
-        """生成完整章节（逐场景生成，滑动窗口传递上下文）。"""
+        """统一章节生成入口：支持整章一气呵成（continuous）与分场景兼容（per_scene）。"""
         # 从 chapter_outline 设置章节任务书
         brief = getattr(chapter_outline, "chapter_brief", None)
         if brief and isinstance(brief, dict) and brief:
             self.set_chapter_brief(brief)
+
+        if writing_mode == "continuous":
+            return self.generate_chapter_continuous(
+                chapter_outline=chapter_outline,
+                beat_sheet=beat_sheet,
+                characters=characters,
+                world_setting=world_setting,
+                style_name=style_name,
+                style_bible=style_bible,
+                previous_handoff=previous_handoff,
+                fallback_context=context,
+                continuity_brief=continuity_brief,
+                debt_summary=debt_summary,
+                feedback_prompt=feedback_prompt,
+                scene_plans=scene_plans,
+            )
 
         scenes: list[Scene] = []
         running_context = ""   # 本章内滑动窗口，不混入跨章 context
@@ -738,10 +769,15 @@ class Writer:
                     "- 可以留一个引向下章的钩子（一句话暗示即可），但本章的主要情节必须闭合"
                 )
 
-            # 叙事债务仅注入第一个场景
-            scene_debt_summary = debt_summary if plan_idx == 0 else ""
+            # 叙事债务：首场景与收束场景均可见，避免后半章遗忘债务
+            scene_debt_summary = debt_summary if (plan_idx == 0 or is_last_scene) else ""
 
-            scene_context = context if plan_idx == 0 else running_context
+            # 修复双份前文喂入 Bug：第 2+ 场景已通过 scenes_written_summary 传递前文，
+            # 不再把 running_context 重复塞进 context，防止两遍前文诱发章内复读。
+            scene_context = context if plan_idx == 0 else ""
+            # 修复 continuity_brief 跨场景重复注入：连续性大段摘要主给第 1 场景，
+            # 后续场景专注推进，避免反复回绕上章结尾。
+            scene_continuity = continuity_brief if plan_idx == 0 else ""
             scene = self.generate_scene(
                 scene_plan=plan,
                 chapter_outline=chapter_outline,
@@ -753,7 +789,7 @@ class Writer:
                 debt_summary=scene_debt_summary,
                 budget_mode=budget_mode,
                 feedback_prompt=feedback_prompt,
-                continuity_brief=continuity_brief,
+                continuity_brief=scene_continuity,
             )
 
             # 【修复】场景去重：移除与前文重复的段落
@@ -779,11 +815,9 @@ class Writer:
 
             scenes.append(scene)
 
-            # 【修复】滑动窗口加大，保留更多前文
-            running_context = truncate_text(
-                running_context + "\n" + scene.text,
-                _MAX_CONTEXT_CHARS,
-            )
+            # 保留末尾（tail-keep），修复原先 truncate_text 砍尾留头 Bug
+            combined = (running_context + "\n" + scene.text).strip()
+            running_context = combined[-_MAX_CONTEXT_CHARS:] if len(combined) > _MAX_CONTEXT_CHARS else combined
 
         full_text = "\n\n".join(s.text for s in scenes)
         # 章节级 sanitize 由 post_writer 节点统一兜底（B 阶段瘦身）。
@@ -797,6 +831,271 @@ class Writer:
             chapter_number=chapter_outline.chapter_number,
             title=chapter_outline.title,
             scenes=scenes,
+            full_text=full_text,
+            word_count=total_words,
+            outline=chapter_outline,
+            status="draft",
+        )
+
+    # ------------------------------------------------------------------
+    # 整章一气呵成生成（Writers' Room 默认主路径）
+    # ------------------------------------------------------------------
+
+    def generate_chapter_continuous(
+        self,
+        chapter_outline: ChapterOutline,
+        beat_sheet: ChapterBeatSheet | dict[str, Any] | None,
+        characters: list[CharacterProfile],
+        world_setting: WorldSetting,
+        style_name: str,
+        *,
+        style_bible: dict[str, Any] | None = None,
+        previous_handoff: ChapterHandoff | dict[str, Any] | None = None,
+        fallback_context: str = "",
+        continuity_brief: str = "",
+        debt_summary: str = "",
+        feedback_prompt: str = "",
+        scene_plans: list[dict[str, Any]] | None = None,
+    ) -> Chapter:
+        """整章单趟连贯生成（Writers' Room 主路径）。
+
+        以专业作家“一气呵成写初稿”的范式替代 800 字硬拆拼接：
+        - 高信噪比 4 块结构：1. 叙事声音与示范 -> 2. 世界与出场角色卡 -> 3. 上章场记板 -> 4. 编剧室因果节拍表；
+        - 彻底消除场景边界断层、双份前文喂入与每 800 字强制收尾重启。
+        """
+        target_words = int(getattr(chapter_outline, "estimated_words", 0) or 2800)
+        if isinstance(beat_sheet, dict) and beat_sheet.get("target_words"):
+            target_words = int(beat_sheet["target_words"])
+        elif isinstance(beat_sheet, ChapterBeatSheet):
+            target_words = beat_sheet.target_words
+        target_words = max(1200, min(target_words, 5000))
+        soft_floor = max(int(target_words * 0.78), 1000)
+        hard_cap = int(target_words * 1.25)
+
+        # 1. 叙事声音块（VoiceBible 优先 + 风格预设示范）
+        voice_parts = [self._get_style_prompt(style_name)]
+        if style_bible and isinstance(style_bible, dict):
+            sb_lines = ["【本书声音圣经（Voice Bible）】"]
+            if style_bible.get("voice_description"):
+                sb_lines.append(f"- 叙事语感：{style_bible['voice_description']}")
+            if style_bible.get("narrative_pov"):
+                sb_lines.append(f"- 叙述视角：{style_bible['narrative_pov']}")
+            if style_bible.get("register_style"):
+                sb_lines.append(f"- 书面语域：{style_bible['register_style']}")
+            if style_bible.get("dialogue_style"):
+                sb_lines.append(f"- 对话要求：{style_bible['dialogue_style']}")
+            anti = style_bible.get("anti_patterns") or []
+            if anti:
+                sb_lines.append("- 禁用写法：" + "；".join(str(a) for a in anti[:5]))
+            exemplars = style_bible.get("exemplar_paragraphs") or []
+            if exemplars:
+                sb_lines.append("【范文示范（学习节奏与笔触，勿照抄内容）】")
+                sb_lines.append(str(exemplars[0]))
+            if len(sb_lines) > 1:
+                voice_parts.append("\n".join(sb_lines))
+        voice_block = "\n\n".join(p for p in voice_parts if p)
+
+        # 2. 桥段负面清单（保留于 system_prompt 供模型硬遵守）
+        beat_avoidance = ""
+        forbidden: list[str] = []
+        overused: list[str] = []
+        if isinstance(beat_sheet, ChapterBeatSheet):
+            forbidden = list(beat_sheet.forbidden_beats)
+            overused = list(beat_sheet.overused_beats)
+        elif isinstance(beat_sheet, dict):
+            forbidden = [str(b) for b in (beat_sheet.get("forbidden_beats") or []) if b]
+            overused = [str(b) for b in (beat_sheet.get("overused_beats") or []) if b]
+        elif self._chapter_brief and isinstance(self._chapter_brief, dict):
+            forbidden = [str(b) for b in (self._chapter_brief.get("forbidden_beats") or []) if b]
+            overused = [str(b) for b in (self._chapter_brief.get("overused_beats") or []) if b]
+        if forbidden or overused:
+            lines = ["【桥段负面清单 — 硬性约束，严禁换皮复用】"]
+            if forbidden:
+                lines.append(
+                    "- 本章不得使用以下桥段及其变体（近几章已出现，严禁换皮复用）："
+                    + "、".join(forbidden)
+                )
+            if overused:
+                lines.append("- 全书高频桥段，本章尽量避开：" + "、".join(overused))
+            beat_avoidance = "\n".join(lines) + "\n\n"
+
+        # 3. 精炼高信噪比 System Prompt（保留 "你是一位专业小说写手" 路由标识）
+        world_desc = self._build_world_description(world_setting)
+        main_storyline_block = ""
+        if self._main_storyline:
+            sl = self._main_storyline
+            main_storyline_block = (
+                f"【故事主线】主角目标：{sl.get('protagonist_goal', '')} | "
+                f"核心冲突：{sl.get('core_conflict', '')} | 赌注：{sl.get('stakes', '')}\n"
+            )
+        if self._story_position:
+            pos = self._story_position
+            main_storyline_block += (
+                f"【当前故事位置】第 {pos.get('current', 1)} 章 / 共 {pos.get('total', 1)} 章"
+                f"（进度 {pos.get('progress_pct', 0)}%），节奏要求：{pos.get('pacing_instruction', '')}\n"
+            )
+        if main_storyline_block:
+            main_storyline_block += "\n"
+
+        continuity_sys_block = (
+            f"【连续性与伏笔账本约束】\n{continuity_brief[:1600]}\n\n"
+            if continuity_brief
+            else ""
+        )
+
+        system_prompt = (
+            f"{voice_block}\n\n"
+            f"你是一位专业小说写手，正在创作第{chapter_outline.chapter_number}章"
+            f"「{chapter_outline.title}」的完整正文（目标 {target_words} 字，范围 {soft_floor}-{hard_cap} 字）。\n\n"
+            f"{main_storyline_block}"
+            f"{beat_avoidance}"
+            f"{continuity_sys_block}"
+            f"【世界观底板】\n{world_desc}\n\n"
+            f"{_ANTI_AI_FLAVOR}\n"
+            f"{_ANTI_REPETITION}\n"
+            f"{_NARRATIVE_LOGIC}\n"
+            f"{_CHARACTER_NAME_LOCK}"
+        )
+
+        # 4. 组装 User Prompt：出场角色卡 + 上章场记板 + 编剧室节拍表 + 事实底线
+        user_sections: list[str] = []
+
+        # 出场角色卡（优先过滤出场角色，避免无关角色稀释注意力）
+        involved_names: set[str] = set()
+        if isinstance(beat_sheet, ChapterBeatSheet):
+            for b in beat_sheet.beats:
+                involved_names.update(b.characters)
+            involved_names.update(beat_sheet.active_characters)
+        elif isinstance(beat_sheet, dict):
+            for b in beat_sheet.get("beats") or []:
+                if isinstance(b, dict):
+                    involved_names.update(b.get("characters") or [])
+        if scene_plans:
+            for sp in scene_plans:
+                if isinstance(sp, dict):
+                    involved_names.update(sp.get("characters_involved") or sp.get("characters") or [])
+        if chapter_outline.involved_characters:
+            involved_names.update(chapter_outline.involved_characters)
+
+        selected_chars = [c for c in characters if c.name in involved_names] or characters[:6]
+        if selected_chars:
+            char_lines = ["【本章出场角色卡与说话辨识度】"]
+            all_valid_names: list[str] = []
+            for c in characters:
+                all_valid_names.append(c.name)
+                if c.alias:
+                    all_valid_names.extend(c.alias)
+            for c in selected_chars[:8]:
+                desc = f"- {c.name}（{c.gender}，{c.age}岁，{c.occupation}）"
+                if c.appearance:
+                    app = c.appearance
+                    desc += f"：{app.build}，{app.hair}，{app.clothing_style}"
+                if c.personality.speech_style:
+                    desc += f" | 说话方式：{c.personality.speech_style}"
+                if c.personality.catchphrases:
+                    desc += f"（口头禅：{'、'.join(c.personality.catchphrases[:2])}）"
+                char_lines.append(desc)
+            char_lines.append(f"合法角色名白名单：{'、'.join(all_valid_names[:25])}（严禁改名或造占位符）")
+            user_sections.append("\n".join(char_lines))
+
+        # 上章场记板（精准时空/状态衔接，零生原文）
+        handoff_text = ""
+        if isinstance(previous_handoff, ChapterHandoff):
+            handoff_text = previous_handoff.format_for_prompt()
+        elif isinstance(previous_handoff, dict) and previous_handoff:
+            try:
+                handoff_text = ChapterHandoff(**previous_handoff).format_for_prompt()
+            except Exception:
+                handoff_text = ""
+        if handoff_text:
+            user_sections.append(handoff_text)
+        elif fallback_context:
+            user_sections.append(
+                f"【上章衔接要点 — 开篇第一段必须自然承接，严禁照抄文字】\n{fallback_context}"
+            )
+
+        # 编剧室因果节拍表
+        beat_block = ""
+        if isinstance(beat_sheet, ChapterBeatSheet):
+            beat_block = beat_sheet.format_for_writer()
+        elif isinstance(beat_sheet, dict) and beat_sheet:
+            try:
+                beat_block = ChapterBeatSheet(**beat_sheet).format_for_writer()
+            except Exception:
+                beat_block = ""
+        if beat_block:
+            user_sections.append(beat_block)
+        else:
+            fallback_lines = [
+                f"【第{chapter_outline.chapter_number}章 写作任务】",
+                f"- 目标：{chapter_outline.goal}",
+                f"- 情绪基调：{chapter_outline.mood}",
+            ]
+            if scene_plans:
+                for idx, sp in enumerate(scene_plans, 1):
+                    loc = sp.get("location") or ""
+                    tm = sp.get("time_anchor") or sp.get("time") or ""
+                    g = sp.get("summary") or sp.get("goal") or ""
+                    fallback_lines.append(f"  节拍{idx}（{tm} {loc}）：{g}")
+            user_sections.append("\n".join(fallback_lines))
+
+        # 精简后的债务与反馈补充（continuity_brief 已置于 system_prompt，避免重复塞入）
+        if debt_summary:
+            user_sections.append(f"【待推进的叙事债务与卷末收束】\n{debt_summary[:1200]}")
+        if feedback_prompt:
+            user_sections.append(f"【作者/审稿特别要求】\n{feedback_prompt[:800]}")
+
+        user_sections.append(
+            "【成稿交付要求】\n"
+            f"- 直接输出第{chapter_outline.chapter_number}章完整连贯正文，不要输出章节标题、节拍编号、小标题或任何元信息。\n"
+            f"- 各节拍之间用自然叙事与时空过渡衔接，不要在节拍中间生硬收尾重启；整章结尾给出一句自然有力的章末钩子。\n"
+            f"- 目标字数 {target_words} 字（保持在 {soft_floor}-{hard_cap} 字之间），段落呼吸自然，语言凝练有画面感。"
+        )
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "\n\n".join(user_sections)},
+        ]
+
+        # 单章输出 token 预算：中文 1 字约 1.5~1.8 token
+        max_tokens = min(6144, max(2400, int(target_words * 1.8)))
+        soft_max_chars = min(int(target_words * 1.45), int(max_tokens * 1.4))
+        response = self.llm.chat(messages, temperature=0.8, max_tokens=max_tokens)
+        full_text = self._continue_if_truncated(
+            response,
+            messages,
+            temperature=0.8,
+            max_tokens=max_tokens,
+            soft_max_chars=soft_max_chars,
+        )
+        # 整章模式严禁在 1.25x 处粗暴拦腰砍断章尾高潮与钩子：
+        # 仅在极端失控超长（>= 2.0x target）时才做安全硬截，常规篇幅由 LineEditor 自然精炼。
+        runaway_cap = max(int(target_words * 2.0), hard_cap + 1200)
+        full_text = self._trim_to_hard_cap(full_text, runaway_cap, target_words)
+        full_text = _sanitize_chapter_text(full_text)
+        full_text = self._check_character_names(full_text, characters)
+
+        total_words = count_words(full_text)
+        scene_obj = Scene(
+            scene_number=1,
+            location=(
+                (scene_plans[0].get("location") if scene_plans and isinstance(scene_plans[0], dict) else "")
+                or "整章连贯"
+            ),
+            time=(
+                (scene_plans[0].get("time") if scene_plans and isinstance(scene_plans[0], dict) else "")
+                or "连续推进"
+            ),
+            characters=[c.name for c in selected_chars[:6]] or ["unknown"],
+            goal=chapter_outline.goal or "推进本章剧情",
+            text=full_text,
+            word_count=total_words,
+        )
+
+        return Chapter(
+            chapter_number=chapter_outline.chapter_number,
+            title=chapter_outline.title,
+            scenes=[scene_obj],
             full_text=full_text,
             word_count=total_words,
             outline=chapter_outline,
@@ -1229,44 +1528,54 @@ class Writer:
 # ---------------------------------------------------------------------------
 
 
-def writer_node(state: dict) -> dict:
-    """LangGraph 节点函数。
-
-    从 state 中读取当前章节计划，调用 Writer 生成章节正文。
-    """
+def writer_node(state: dict, config: Optional[RunnableConfig] = None) -> dict:
+    """LangGraph 节点函数：作家写初稿（默认整章一气呵成，可按需切回分场景模式）。"""
     decisions: list[dict] = []
     errors: list[dict] = []
 
-    # 创建 LLM 客户端
-    llm_config = get_stage_llm_config(state, "scene_writing")
-    try:
-        llm = create_llm_client(llm_config)
-    except Exception as exc:
-        return {
-            "errors": [{"agent": "Writer", "message": f"LLM 初始化失败: {exc}"}],
-            "completed_nodes": ["writer"],
-        }
+    runtime = (config or {}).get("configurable", {}).get("runtime") if isinstance(config, dict) else None
+
+    # 创建 LLM 客户端（优先复用 runtime，兼容独立测试调用）
+    llm = None
+    if runtime is not None and hasattr(runtime, "get_llm"):
+        try:
+            llm = runtime.get_llm("scene_writing", state)
+        except Exception as exc:
+            log.warning("Writer runtime LLM 获取失败: %s", exc)
+    if llm is None:
+        llm_config = get_stage_llm_config(state, "scene_writing")
+        try:
+            llm = create_llm_client(llm_config)
+        except Exception as exc:
+            return {
+                "errors": [{"agent": "Writer", "message": f"LLM 初始化失败: {exc}"}],
+                "completed_nodes": ["writer"],
+            }
 
     writer = Writer(llm)
 
     current_chapter = state.get("current_chapter", 1)
     total_chapters = state.get("total_chapters", 1)
     scene_plans = state.get("current_scenes") or []
-    style_name = state.get("style_name", "webnovel.shuangwen")
+    genre = state.get("genre", "")
+    style_name = state.get("style_name") or default_style_for_genre(genre)
 
-    # Read budget mode from state
     budget_mode_writer = state.get("budget_mode", False)
     feedback_prompt = state.get("feedback_prompt", "")
     debt_summary = state.get("debt_summary", "")
     continuity_brief = state.get("continuity_brief", "")
+    style_bible = state.get("style_bible")
+    previous_handoff = state.get("previous_handoff")
+    beat_sheet = state.get("current_beat_sheet")
 
-    # Priority: current chapter rewrite feedback > previous chapter feedback
     current_rewrite = state.get("current_chapter_rewrite_prompt", "")
     if current_rewrite:
-        feedback_prompt = current_rewrite  # Override with rewrite-specific feedback
+        feedback_prompt = current_rewrite
     elif not feedback_prompt:
-        # Get feedback from previous chapter via FeedbackInjector if not already set
-        feedback_injector = state.get("feedback_injector")
+        # 兼容 FeedbackInjector 通道（优先 runtime，其次 state）
+        feedback_injector = (
+            getattr(runtime, "feedback_injector", None) if runtime is not None else None
+        ) or state.get("feedback_injector")
         novel_id = state.get("novel_id", "")
         if feedback_injector and novel_id:
             try:
@@ -1282,7 +1591,6 @@ def writer_node(state: dict) -> dict:
     storyline_progress = ""
     if outline_data and isinstance(outline_data, dict):
         main_storyline = outline_data.get("main_storyline", {})
-        # 从当前章节大纲中提取主线推进信息
         ch_outline_for_progress = state.get("current_chapter_outline")
         if ch_outline_for_progress and isinstance(ch_outline_for_progress, dict):
             storyline_progress = (
@@ -1298,15 +1606,15 @@ def writer_node(state: dict) -> dict:
             storyline_progress=storyline_progress,
         )
 
-    # 设置章节任务书
-    ch_outline_for_brief = state.get("current_chapter_outline")
-    if ch_outline_for_brief and isinstance(ch_outline_for_brief, dict):
-        chapter_brief = ch_outline_for_brief.get("chapter_brief")
-        if chapter_brief and isinstance(chapter_brief, dict):
-            writer.set_chapter_brief(chapter_brief)
-
-    # 从 state 中恢复 ChapterOutline
+    # 设置章节任务书（优先读取最新 current_chapter_brief，再回退 outline 嵌套 dict）
     ch_outline_data = state.get("current_chapter_outline")
+    chapter_brief_dict = (
+        state.get("current_chapter_brief")
+        or (ch_outline_data.get("chapter_brief") if isinstance(ch_outline_data, dict) else None)
+    )
+    if chapter_brief_dict and isinstance(chapter_brief_dict, dict):
+        writer.set_chapter_brief(chapter_brief_dict)
+
     if not ch_outline_data:
         return {
             "errors": [{"agent": "Writer", "message": "当前章节大纲不存在"}],
@@ -1321,7 +1629,6 @@ def writer_node(state: dict) -> dict:
             "completed_nodes": ["writer"],
         }
 
-    # 恢复角色和世界观
     characters = []
     for c_data in state.get("characters", []):
         try:
@@ -1336,13 +1643,10 @@ def writer_node(state: dict) -> dict:
             world_setting = WorldSetting(**world_data) if isinstance(world_data, dict) else world_data
         except Exception:
             pass
-
     if world_setting is None:
         world_setting = WorldSetting(era="未知", location="未知")
 
-    # 前文衔接：用 chapter_brief 的结构化摘要，不再读上章原文（防 verbatim 复读）
-    # chapter_planner_node 写入两个位置：current_chapter_brief (Pydantic dump) +
-    # current_chapter_outline.chapter_brief (legacy dict)。优先取前者，fallback 后者。
+    # 降级衔接上下文（当缺少结构化 ChapterHandoff 时启用）
     context = ""
     if current_chapter > 1:
         brief = (
@@ -1360,13 +1664,13 @@ def writer_node(state: dict) -> dict:
             parts.append(f"上章钩子：{end_hook}")
         context = "\n".join(parts)
 
-    # 如果没有 scene_plans，生成默认 3 场景
     if not scene_plans:
         scene_plans = [
             {"scene_number": i + 1, "target_words": chapter_outline.estimated_words // 3}
             for i in range(3)
         ]
 
+    writing_mode = state.get("writing_mode", "continuous")
     try:
         chapter = writer.generate_chapter(
             chapter_outline=chapter_outline,
@@ -1379,15 +1683,20 @@ def writer_node(state: dict) -> dict:
             budget_mode=budget_mode_writer,
             feedback_prompt=feedback_prompt,
             continuity_brief=continuity_brief,
+            writing_mode=writing_mode,
+            beat_sheet=beat_sheet,
+            style_bible=style_bible,
+            previous_handoff=previous_handoff,
         )
 
         decisions.append({
             "agent": "Writer",
             "step": "generate_chapter",
-            "decision": f"生成第{current_chapter}章完成",
-            "reason": f"共{len(chapter.scenes)}个场景，总字数{chapter.word_count}",
+            "decision": f"生成第{current_chapter}章完成（{writing_mode}）",
+            "reason": f"共{len(chapter.scenes)}幕，总字数{chapter.word_count}",
             "data": {
                 "chapter_number": current_chapter,
+                "writing_mode": writing_mode,
                 "scene_count": len(chapter.scenes),
                 "word_count": chapter.word_count,
             },

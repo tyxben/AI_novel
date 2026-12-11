@@ -503,11 +503,11 @@ def test_e2e_high_structure_replans_and_rewrites(fake_pipeline, monkeypatch):
     assert fake.calls_by_kind["review"] == 3
     # replan 轮的规划 prompt 带着问题清单
     assert len(fake.replan_brief_prompts) == 1
-    # ch1 场景被写了两轮（3 场景 × 2），ch2 一轮
+    # 整章一气呵成模式：ch1 被写了两轮（2 次），ch2 一轮（1 次）
     ch1_scenes = [s for ch, s in fake.scene_system_prompts if ch == 1]
     ch2_scenes = [s for ch, s in fake.scene_system_prompts if ch == 2]
-    assert len(ch1_scenes) == 6
-    assert len(ch2_scenes) == 3
+    assert len(ch1_scenes) == 2
+    assert len(ch2_scenes) == 1
 
     # decisions：ch1 触发 replan；ch2 无问题不产生 review_triage 记录
     decisions = _triage_decisions_from_checkpoint(
@@ -516,6 +516,8 @@ def test_e2e_high_structure_replans_and_rewrites(fake_pipeline, monkeypatch):
     assert len(decisions) == 1
     assert decisions[0]["data"]["replan_triggered"] is True
     assert decisions[0]["data"]["replan_triggers"][0]["type"] == "pacing"
+    # 关键验证：写回在 replan 之后才执行，state_extraction 每章只执行 1 次（废稿零污染！）
+    assert fake.calls_by_kind["state_extraction"] == 2
 
     # replan 后 reviewer 结果替换首轮：落盘章节不再携带 pacing 问题
     ckpt = fake_pipeline._load_checkpoint(created["novel_id"]) or {}

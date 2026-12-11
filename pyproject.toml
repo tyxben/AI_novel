@@ -10,6 +10,7 @@ readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 dependencies = [
+    "pydantic>=2.0",
     "click>=8.0",
     "pyyaml>=6.0",
     "rich>=13.0",
@@ -93,8 +94,10 @@ all = [
 novel-video = "main:cli"
 
 [tool.setuptools]
-py-modules = ["main"]
-packages = ["src", "src.segmenter", "src.promptgen", "src.imagegen", "src.videogen", "src.tts", "src.video", "src.llm", "src.utils", "src.agents", "src.tools", "src.task_queue", "src.novel", "src.novel.agents", "src.novel.models", "src.novel.storage", "src.novel.templates", "src.novel.tools", "src.novel.services", "src.scriptplan", "src.ppt"]
+py-modules = ["main", "mcp_server"]
+
+[tool.setuptools.packages.find]
+include = ["src*"]
 
 [tool.pytest.ini_options]
 markers = [

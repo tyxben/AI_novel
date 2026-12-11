@@ -1,20 +1,44 @@
 """OpenAI + DeepSeek 后端 (共用 OpenAI 兼容协议)。"""
 
 import logging
+import re
 
 from src.llm.llm_client import LLMClient, LLMResponse
 from src.utils.api_keys import get_api_key
 
-log = logging.getLogger("novel")
+log = logging.getLogger("llm")
+
+# 剥离推理模型（如 MiniMax-M2.5 / DeepSeek-R1 / QwQ）在 content 中夹带的 <think>...</think>
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+
+
+def _strip_think_tags(text: str) -> str:
+    if not text or ("<think>" not in text and "</think>" not in text):
+        return text
+    # 1. 移除完整的 <think>...</think> 块
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    # 2. 处理仅出现孤立 </think> 的情况（例如预填 <think> 模板或前端截断开标签）
+    if "</think>" in cleaned:
+        cleaned = cleaned.rsplit("</think>", 1)[-1]
+    # 3. 处理开头或正文中途出现的未闭合 <think>...（例如触达 max_tokens 被截断）
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>", 1)[0]
+    return cleaned.strip()
 
 
 class OpenAIBackend(LLMClient):
-    """基于 OpenAI SDK 的后端，同时支持 OpenAI 和 DeepSeek。"""
+    """基于 OpenAI SDK 的后端，支持 OpenAI 及所有 OpenAI 兼容服务。"""
 
     def __init__(self, config: dict) -> None:
         self._model = config.get("model", "gpt-4o-mini")
         self._base_url = config.get("base_url")
         self._api_key_env = config.get("api_key_env", "OPENAI_API_KEY")
+        self._default_headers = config.get("default_headers")
+        self._fixed_temperature = config.get("fixed_temperature")
+        # 推理思考模型（如 kimi-for-coding / MiniMax-M2.5 / R1）的思维链消耗计入 max_tokens，
+        # 若调用方只给 2500~4500 往往被思考过程吃光导致正文空响应或 JSON 截断。
+        self._reasoning_token_overhead = int(config.get("reasoning_token_overhead") or 0)
+        self._max_tokens_ceiling = int(config.get("max_tokens_ceiling") or 16384)
         self._api_key = config.get("api_key") or get_api_key(self._api_key_env)
         if not self._api_key:
             raise RuntimeError(
@@ -32,6 +56,8 @@ class OpenAIBackend(LLMClient):
                 kwargs["api_key"] = self._api_key
             if self._base_url:
                 kwargs["base_url"] = self._base_url
+            if self._default_headers:
+                kwargs["default_headers"] = dict(self._default_headers)
             kwargs["timeout"] = 600.0
             self._client = OpenAI(**kwargs)
         return self._client
@@ -44,20 +70,31 @@ class OpenAIBackend(LLMClient):
         max_tokens: int | None = None,
     ) -> LLMResponse:
         client = self._get_client()
+        eff_temp = (
+            float(self._fixed_temperature)
+            if self._fixed_temperature is not None
+            else temperature
+        )
         kwargs: dict = {
             "model": self._model,
-            "temperature": temperature,
+            "temperature": eff_temp,
             "messages": messages,
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
         if max_tokens is not None:
+            eff_max_tokens = max_tokens
+            if self._reasoning_token_overhead > 0:
+                eff_max_tokens = min(
+                    self._max_tokens_ceiling,
+                    max_tokens + self._reasoning_token_overhead,
+                )
             # Newer OpenAI models (gpt-5+, o3+) require max_completion_tokens
             model = self._model.lower()
             if any(model.startswith(p) for p in ("gpt-5", "o3", "o4")):
-                kwargs["max_completion_tokens"] = max_tokens
+                kwargs["max_completion_tokens"] = eff_max_tokens
             else:
-                kwargs["max_tokens"] = max_tokens
+                kwargs["max_tokens"] = eff_max_tokens
 
         try:
             response = client.chat.completions.create(**kwargs)
@@ -74,8 +111,9 @@ class OpenAIBackend(LLMClient):
                 "total_tokens": response.usage.total_tokens,
             }
 
+        raw_content = choice.message.content or ""
         return LLMResponse(
-            content=choice.message.content or "",
+            content=_strip_think_tags(raw_content),
             model=response.model,
             usage=usage,
             finish_reason=choice.finish_reason,

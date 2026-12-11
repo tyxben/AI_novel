@@ -28,7 +28,7 @@ class NovelCreateRequest(BaseModel):
     genre: str = Field(..., min_length=1, description="题材（必填）")
     theme: str
     target_words: int = 100000
-    style: str = "webnovel.shuangwen"
+    style: str = ""
     template: str = "cyclic_upgrade"
     custom_ideas: str = ""
     author_name: str = ""
@@ -497,32 +497,32 @@ def publish_chapters(novel_id: str, req: ChapterPublishRequest):
 def list_conversations(novel_id: str):
     """List all chat conversations for a novel."""
     validate_id(novel_id)
-    db = _get_structured_db(novel_id)
-    return db.list_conversations(novel_id)
+    with _get_structured_db(novel_id) as db:
+        return db.list_conversations(novel_id)
 
 
 @router.post("/{novel_id}/conversations", status_code=201)
 def create_conversation(novel_id: str, req: CreateConversationRequest):
     """Create a new chat conversation."""
     validate_id(novel_id)
-    db = _get_structured_db(novel_id)
-    return db.create_conversation(novel_id, title=req.title)
+    with _get_structured_db(novel_id) as db:
+        return db.create_conversation(novel_id, title=req.title)
 
 
 @router.get("/{novel_id}/conversations/{session_id}/messages")
 def get_conversation_messages(novel_id: str, session_id: str):
     """Get all messages in a conversation."""
     validate_id(novel_id)
-    db = _get_structured_db(novel_id)
-    return db.get_conversation_messages(session_id)
+    with _get_structured_db(novel_id) as db:
+        return db.get_conversation_messages(session_id)
 
 
 @router.delete("/{novel_id}/conversations/{session_id}")
 def delete_conversation(novel_id: str, session_id: str):
     """Delete a conversation and its messages."""
     validate_id(novel_id)
-    db = _get_structured_db(novel_id)
-    db.delete_conversation(session_id)
+    with _get_structured_db(novel_id) as db:
+        db.delete_conversation(session_id)
     return {"ok": True}
 
 
@@ -544,16 +544,16 @@ def agent_chat(novel_id: str, req: AgentChatRequest, request: Request):
     if not req.message or not req.message.strip():
         raise HTTPException(400, "message is required")
 
-    # Session persistence: create or reuse conversation
-    db = _get_structured_db(novel_id)
-    session_id = req.session_id
-    if not session_id:
-        title = req.message[:20].strip() + ("..." if len(req.message) > 20 else "")
-        conv = db.create_conversation(novel_id, title=title)
-        session_id = conv["session_id"]
+    # Session persistence: create or reuse conversation (ensure DB closed)
+    with _get_structured_db(novel_id) as db:
+        session_id = req.session_id
+        if not session_id:
+            title = req.message[:20].strip() + ("..." if len(req.message) > 20 else "")
+            conv = db.create_conversation(novel_id, title=title)
+            session_id = conv["session_id"]
 
-    # Save user message immediately
-    db.add_message(session_id, "user", req.message.strip())
+        # Save user message immediately
+        db.add_message(session_id, "user", req.message.strip())
 
     task_id = submit_to_queue("novel_agent_chat", {
         "workspace": get_workspace(),

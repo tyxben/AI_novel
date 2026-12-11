@@ -43,6 +43,7 @@ IssueType = Literal[
     "cross_chapter_verbatim",   # 跨章 verbatim 复读（C 阶段 P2 兜底网，2026-04-28）
     "brief_fulfillment",        # 章节任务书未兑现（BriefValidator，reviewer_node 并入）
     "cross_chapter_repetition", # 与近 N 章桥段/场景雷同（P0-2 checklist 跨章项）
+    "prose_register",           # 过于口语化 / 口水话 / 违背书面语域（Writers' Room 新增）
     "other",
 ]
 
@@ -76,13 +77,21 @@ LEVEL_BY_ISSUE_TYPE: dict[str, IssueLevel] = {
     # outline：涉及已建立世界观/前文事实/卷级方向，重写本章未必能解决
     "world_consistency": "outline",
     "consistency": "outline",
-    # prose：文笔执行层问题，不重写只记录
+    # prose：文笔执行层问题（high 级可在图内回流 LineEditor 局部提纯）
+    "prose_register": "prose",
     "dialogue": "prose",
     "trope_overuse": "prose",
     "style_overuse": "prose",
     "characterization": "prose",
     "other": "prose",
 }
+
+_LINE_EDIT_ELIGIBLE_TYPES: frozenset[str] = frozenset({
+    "prose_register",
+    "dialogue",
+    "trope_overuse",
+    "style_overuse",
+})
 
 # 未知 dimension 一律落 prose（动作最少、最安全的一档）
 _DEFAULT_ISSUE_LEVEL: IssueLevel = "prose"
@@ -268,6 +277,7 @@ def triage_issues(issues: list) -> dict[str, list[dict]]:
         "chapter_structure": [],
         "outline": [],
         "replan_triggers": [],
+        "line_edit_triggers": [],
     }
     for item in issues or []:
         if isinstance(item, CritiqueIssue):
@@ -288,6 +298,12 @@ def triage_issues(issues: list) -> dict[str, list[dict]]:
         buckets[level].append(entry)
         if level == "chapter_structure" and entry["severity"] == "high":
             buckets["replan_triggers"].append(entry)
+        if (
+            level == "prose"
+            and entry["severity"] == "high"
+            and entry["type"] in _LINE_EDIT_ELIGIBLE_TYPES
+        ):
+            buckets["line_edit_triggers"].append(entry)
     return buckets
 
 

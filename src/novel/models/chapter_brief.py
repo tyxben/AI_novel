@@ -29,6 +29,13 @@ class SceneSummary(BaseModel):
     # Optional hints the Writer can use; kept flexible so legacy
     # scene_plans dicts deserialize cleanly.
     title: str | None = None
+    location: str | None = None
+    time_anchor: str | None = None
+    pov_character: str | None = None
+    want: str | None = None
+    obstacle: str | None = None
+    turn: str | None = None
+    exit_state: str | None = None
     target_words: int | None = None
     mood: str | None = None
     tension_level: float | None = None
@@ -85,34 +92,32 @@ class ChapterBrief(BaseModel):
         description="全书频次 ≥K 的桥段标签（K=ScaleProfile.beat_overuse_threshold），软性警告。",
     )
 
+    # --- Writers' Room 连续性与差异化字段 -----------------------------
+    opening_connection: str = Field(
+        default="",
+        description="开头如何承接上章场记板（时间/地点/动作）",
+    )
+    novelty_requirement: str = Field(
+        default="",
+        description="相对近 5-8 章的差异化设计（地点/冲突/解决手段变换）",
+    )
+
     # --- legacy compatibility ----------------------------------------
-    # Some call sites (Writer prompts, pipeline) still expect the
-    # unstructured ``chapter_brief`` dict keys.  We expose them back
-    # through :meth:`to_legacy_chapter_brief` instead of duplicating.
-
     def to_legacy_chapter_brief(self) -> dict[str, Any]:
-        """Return the dict shape expected by ``Writer.set_chapter_brief``.
-
-        Writer reads ``main_conflict / payoff / foreshadowing_plant /
-        foreshadowing_collect / end_hook / end_hook_type /
-        character_arc_step`` from the dict embedded on
-        ``ChapterOutline.chapter_brief``.  We map our first-class fields
-        into that shape so the Writer stays unchanged during Phase 2-δ.
-
-        NOTE: ``previous_chapter_tail_summary`` and
-        ``previous_chapter_end_hook`` are **intentionally omitted** —
-        they are per-run derived summaries of the *prior* chapter and
-        must not be persisted into ``novel.json`` (would stale within
-        one regeneration).  The runtime path keeps them on
-        ``state["current_chapter_brief"]`` via the Pydantic dump
-        instead.
-        """
+        """Return the dict shape expected by Writer prompts (修复旧版错位映射)."""
         return {
             "main_conflict": self.goal,
-            "payoff": self.tone_notes,
+            "goal": self.goal,
+            "tone_notes": self.tone_notes,
+            "opening_connection": self.opening_connection,
+            "novelty_requirement": self.novelty_requirement,
+            "payoff": "；".join(self.must_fulfill_debts[:3]) if self.must_fulfill_debts else "",
             "character_arc_step": "",
             "foreshadowing_plant": [],
             "foreshadowing_collect": list(self.must_collect_foreshadowings),
+            "must_collect_foreshadowings": list(self.must_collect_foreshadowings),
+            "must_fulfill_debts": list(self.must_fulfill_debts),
+            "world_facts_to_respect": list(self.world_facts_to_respect),
             "end_hook": self.end_hook,
             "end_hook_type": self.end_hook_type,
             "forbidden_beats": list(self.forbidden_beats),

@@ -232,6 +232,8 @@ class ScriptedFakeLLM:
             return "generic_json", "{}"
 
         # 非 JSON 路由
+        if "文字责编" in system:
+            return "line_edit", self._line_edit(user)
         if "你是一位专业小说写手" in system:
             return "scene_text", self._scene_text(system)
         if "你是小说大纲助手" in system:
@@ -536,10 +538,19 @@ class ScriptedFakeLLM:
         return {
             "revised_goal": f"推进{place}一线的核心冲突（{ch}）",
             "revision_reason": "no_revision",
+            "opening_connection": f"紧接第{max(1, ch - 1)}章末定格画面，在{place}展开行动",
+            "novelty_requirement": f"切换至{place}并以非武力博弈推进",
             "scenes": [
                 {
                     "scene_number": s,
                     "title": f"{place}·{_EVENTS[(ch + s) % len(_EVENTS)]}",
+                    "location": f"{place}·第{s}区域",
+                    "time_anchor": f"第{ch}日{'清晨' if s == 1 else '午后' if s == 2 else '入夜'}",
+                    "pov_character": "陆辰",
+                    "want": f"查明{_pick(rng, _MOTIFS)}的线索",
+                    "obstacle": f"遭遇暗处势力拦截（{ch}-{s}）",
+                    "turn": f"借势反制并发现新破绽（{ch}-{s}）",
+                    "exit_state": f"携关键线索转入下一节拍（{ch}-{s}）",
                     "summary": f"第{s}场：围绕{_pick(rng, _MOTIFS)}展开行动",
                     "characters_involved": ["陆辰"],
                     "mood": _MOODS[(ch + s) % len(_MOODS)],
@@ -549,10 +560,28 @@ class ScriptedFakeLLM:
                 }
                 for s in (1, 2, 3)
             ],
-            "tone_notes": "节奏紧凑，章尾留悬。",
+            "tone_notes": "节奏紧凑，书面语感凝练，章尾留悬。",
             "end_hook": f"就在众人以为尘埃落定之时，{place}深处忽然传来一声异响（{ch}）。",
             "end_hook_type": "悬疑",
         }
+
+    @staticmethod
+    def _line_edit(user: str) -> str:
+        """从 LineEditor user prompt 中提取原稿并微调返回（保持字数安全围栏）。"""
+        marker = "初稿（约"
+        idx = user.find(marker)
+        if idx != -1:
+            nl = user.find("\n", idx)
+            if nl != -1:
+                body = user[nl + 1:]
+                tail_marker = "\n\n请在不改动任何剧情事实"
+                end_idx = body.find(tail_marker)
+                if end_idx != -1:
+                    body = body[:end_idx]
+                cleaned = body.strip()
+                if cleaned:
+                    return cleaned
+        return "夜色渐沉，风掠过青石檐角，众人各自收拢思绪，静待天明。"
 
     @staticmethod
     def _review() -> dict:
@@ -561,7 +590,7 @@ class ScriptedFakeLLM:
         dimensions = [
             "pacing", "characterization", "world_consistency", "dialogue",
             "trope_overuse", "transition", "logic", "consistency",
-            "cross_chapter_repetition",
+            "cross_chapter_repetition", "prose_register",
         ]
         return {
             "checklist": [
@@ -574,10 +603,35 @@ class ScriptedFakeLLM:
         }
 
     def _state_extraction(self, user: str) -> dict:
-        m = re.search(r"第\s*(\d+)\s*章正文", user)
+        m = re.search(r"第\s*(\d+)\s*章", user)
         ch = int(m.group(1)) if m else 1
         place = _PLACES[ch % len(_PLACES)]
+        beat1 = _BEAT_LABELS[(ch * 2) % len(_BEAT_LABELS)]
+        beat2 = _BEAT_LABELS[(ch * 2 + 1) % len(_BEAT_LABELS)]
         return {
+            "handoff": {
+                "end_time": f"第{ch}日入夜",
+                "end_location": place,
+                "present_characters": [
+                    {
+                        "name": "陆辰",
+                        "location": place,
+                        "physical_state": "气息平稳",
+                        "emotion": "警觉克制",
+                        "immediate_action": f"驻足查探{place}异动",
+                    }
+                ],
+                "unresolved_moment": f"第{ch}章尾声于{place}出现异兆，局势悬而未决。",
+                "facts_established": [f"陆辰于第{ch}章抵达{place}并掌握新线索"],
+                "chapter_summary": f"陆辰在第{ch}章前往{place}查明异象并破解暗算。",
+            },
+            "beat_signature": {
+                "setting_type": place,
+                "conflict_type": _EVENTS[ch % len(_EVENTS)],
+                "resolution_mode": ["以智破局", "借力打力", "战略撤退", "硬撼取胜"][ch % 4],
+                "scene_type": _BEAT_SCENE_TYPES[ch % len(_BEAT_SCENE_TYPES)],
+                "beats": [beat1, beat2],
+            },
             "character_updates": [],
             "world_updates": [],
             "foreshadowing_planted": [],
@@ -609,7 +663,9 @@ class ScriptedFakeLLM:
         if m:
             ch, scene = int(m.group(1)), int(m.group(3))
         else:
-            ch, scene = 1, 1
+            m_ch = re.search(r"创作第\s*(\d+)\s*章", system)
+            ch = int(m_ch.group(1)) if m_ch else 1
+            scene = 1
         self.scene_system_prompts.append((ch, system))
         m_tw = re.search(r"目标\s*(\d+)\s*字", system)
         target = int(m_tw.group(1)) if m_tw else 800
@@ -619,8 +675,8 @@ class ScriptedFakeLLM:
         motif = _MOTIFS[(ch * 7 + 3) % len(_MOTIFS)]
         event = _EVENTS[(ch + scene) % len(_EVENTS)]
 
-        # 目标长度：贴近 target 但绝不触碰 hard_cap（=1.2*target）
-        want = min(max(int(target * 0.9), 600), 1300)
+        # 目标长度：贴近 target 但绝不触碰 hard_cap（=1.25*target）
+        want = min(max(int(target * 0.88), 600), 2600)
 
         # 章级句子去重：多数模板不含 {weather}，(模板,填充) 组合仍可能撞句，
         # 而 Writer.generate_chapter 的段间去重以整句为单位，重复率 ≥60% 会

@@ -97,6 +97,18 @@ class StyleBible(BaseModel):
         max_length=300,
         description="~50 word description of the target voice",
     )
+    narrative_pov: str = Field(
+        default="第三人称有限视角",
+        description="叙述视角与心理距离，如 '第三人称贴身有限视角' / '第一人称冷峻叙述'",
+    )
+    register_style: str = Field(
+        default="",
+        description="书面语域与文风底线，如 '凝练克制的书面叙事，禁用口水话与网络段子腔'",
+    )
+    dialogue_style: str = Field(
+        default="",
+        description="对话风格规范，如 '台词精炼带潜台词，用动作替代直白情绪宣泄'",
+    )
     exemplar_paragraphs: list[str] = Field(
         ...,
         min_length=2,

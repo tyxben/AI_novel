@@ -68,16 +68,29 @@ def post_writer_node(state: NovelState) -> dict[str, Any]:
         }
 
     cleaned = sanitize_chapter_text(chapter_text)
+
+    # 将确定性章内去重前移到审稿与写回之前，避免 Reviewer/Writeback 读取重复残段
+    try:
+        from src.novel.services.dedup_dialogue import (
+            strip_intra_chapter_dialogue_repeats,
+            strip_repeated_paragraph_blocks,
+        )
+
+        cleaned = strip_intra_chapter_dialogue_repeats(cleaned)
+        cleaned = strip_repeated_paragraph_blocks(cleaned)
+    except Exception as exc:
+        log.warning("[post_writer] 章内去重失败 (非关键): %s", exc)
+
     if cleaned != chapter_text:
         delta = len(chapter_text) - len(cleaned)
         log.info(
-            "[post_writer] chapter sanitize: %d 字 → %d 字 (delta=%d)",
+            "[post_writer] chapter sanitize+dedup: %d 字 → %d 字 (delta=%d)",
             len(chapter_text), len(cleaned), delta,
         )
         decisions.append({
             "agent": "PostWriter",
             "step": "sanitize",
-            "decision": "chapter-level UI 元素清洗",
+            "decision": "chapter-level 清洗与章内去重",
             "reason": f"原文 {len(chapter_text)} 字 → 清洗后 {len(cleaned)} 字",
             "data": {"delta_chars": delta},
             "timestamp": datetime.now(timezone.utc).isoformat(),
