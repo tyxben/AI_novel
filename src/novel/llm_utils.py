@@ -16,35 +16,53 @@ _STAGE_KEYS = frozenset({
     "quality_review",
     "consistency_check",
     "style_rewrite",
+    "fast_model",
+    "line_editing",
+    "commit_extraction",
+    "brief_validation",
 })
+
+_DEFAULT_STAGE_MODEL = "deepseek-chat"
 
 
 def get_stage_llm_config(state: dict, stage_key: str) -> dict:
     """Build LLM config with a stage-specific model override.
 
     Reads ``state["config"]["llm"]`` (a dict produced by
-    ``NovelConfig.model_dump()``), pulls out the model name for
-    *stage_key*, strips all stage keys so they don't confuse
-    ``create_llm_client``, and sets ``model`` to the stage value.
+    ``NovelConfig.model_dump()``), resolves fast/slow model tiering:
+    - ``commit_extraction`` / ``brief_validation``: explicit -> ``fast_model`` -> ``quality_review``
+    - ``quality_review``: uses ``fast_model`` only when ``fast_model`` is set and
+      ``quality_review`` was left at its untouched default while ``scene_writing``
+      was explicitly customized (so explicit ``quality_review="deepseek-chat"``
+      with default main model is never silently hijacked)
+    - ``line_editing``: explicit -> ``scene_writing``
+    - other stages (``consistency_check``, creative stages): explicit stage model
 
-    If the stage key is missing or its value is falsy, the returned dict
-    simply omits ``model`` so that ``create_llm_client`` falls back to
-    its default auto-detection behaviour.
-
-    Args:
-        state: The novel state dict (must contain ``config.llm``).
-        stage_key: One of ``'outline_generation'``, ``'character_design'``,
-            ``'scene_writing'``, ``'quality_review'``,
-            ``'consistency_check'``, ``'style_rewrite'``.
-
-    Returns:
-        A **new** dict safe to pass to ``create_llm_client``.
+    Strips all stage keys so they don't confuse ``create_llm_client``, and
+    sets ``model`` to the resolved value.
     """
     config = state.get("config") or {}
     llm_cfg = dict(config.get("llm") or {})
 
-    # Extract the stage-specific model name before stripping
-    model = llm_cfg.get(stage_key)
+    explicit = llm_cfg.get(stage_key)
+    fast_model = llm_cfg.get("fast_model")
+    scene_model = llm_cfg.get("scene_writing")
+    review_model = llm_cfg.get("quality_review")
+
+    if stage_key in ("commit_extraction", "brief_validation"):
+        model = explicit or fast_model or review_model
+    elif stage_key == "quality_review":
+        if (
+            fast_model
+            and (not explicit or (explicit == _DEFAULT_STAGE_MODEL and scene_model and scene_model != _DEFAULT_STAGE_MODEL))
+        ):
+            model = fast_model
+        else:
+            model = explicit or fast_model
+    elif stage_key == "line_editing":
+        model = explicit or scene_model
+    else:
+        model = explicit
 
     # Remove all stage keys — they are not recognised by create_llm_client
     for key in _STAGE_KEYS:

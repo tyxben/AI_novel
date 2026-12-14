@@ -220,21 +220,24 @@ class ChapterCommitExtractor:
 
             if attempt == 0:
                 first_raw = raw
-                h_raw = raw.get("handoff") if isinstance(raw.get("handoff"), dict) else {}
-                missing_fields = [
-                    f for f in ("end_time", "end_location") if not str(h_raw.get(f) or "").strip()
-                ]
-                if len(missing_fields) == 2:
-                    log.warning(
-                        "ChapterCommitExtractor 第%d章首次提取缺少时空锚点 %s，自动重试一次",
-                        chapter_number,
-                        missing_fields,
-                    )
-                    retry_hint = (
-                        "\n\n【重试提醒】上次输出缺少 handoff.end_time 与 handoff.end_location，"
-                        "请务必根据正文结尾准确填写这两项字段，并保持完整 JSON 结构。"
-                    )
-                    continue
+                h_raw = raw.get("handoff") if isinstance(raw.get("handoff"), dict) else None
+                # 仅在模型明确按新版 schema 返回了 handoff 对象却把时空锚点全留空时重试；
+                # 兼容旧版平铺 ledger_changes JSON（无 handoff 键）不额外浪费二次调用。
+                if h_raw is not None:
+                    missing_fields = [
+                        f for f in ("end_time", "end_location") if not str(h_raw.get(f) or "").strip()
+                    ]
+                    if len(missing_fields) == 2:
+                        log.warning(
+                            "ChapterCommitExtractor 第%d章首次提取缺少时空锚点 %s，自动重试一次",
+                            chapter_number,
+                            missing_fields,
+                        )
+                        retry_hint = (
+                            "\n\n【重试提醒】上次输出缺少 handoff.end_time 与 handoff.end_location，"
+                            "请务必根据正文结尾准确填写这两项字段，并保持完整 JSON 结构。"
+                        )
+                        continue
                 final_raw = raw
                 break
             else:

@@ -12,7 +12,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from src.api.helpers import validate_id, get_workspace, submit_to_queue, extract_api_keys
+from src.api.helpers import validate_id, get_workspace, submit_to_queue, extract_api_keys, get_task_db
 
 log = logging.getLogger("api.novel")
 
@@ -585,9 +585,13 @@ def read_chapter(novel_id: str, chapter_num: int):
     if not text:
         text = fm.load_chapter_text(novel_id, chapter_num) or ""
 
-    # Check published status
+    # Check published status & attach Writers' Room handoff / beats metadata
     novel_data = _load_novel_json(novel_id)
     published_chapters = novel_data.get("published_chapters", [])
+    handoffs = novel_data.get("chapter_handoffs") or {}
+    handoff = handoffs.get(str(chapter_num))
+    beat_reg = (novel_data.get("beat_registry") or {}).get("chapters") or {}
+    beats_meta = beat_reg.get(str(chapter_num))
 
     return {
         "number": chapter_num,
@@ -597,7 +601,125 @@ def read_chapter(novel_id: str, chapter_num: int):
         "quality_score": ch_data.get("quality_score"),
         "style_score": ch_data.get("style_score"),
         "published": chapter_num in published_chapters,
+        "handoff": handoff,
+        "beats": beats_meta,
     }
+
+
+@router.get("/{novel_id}/writers-room")
+def get_writers_room_telemetry(novel_id: str):
+    """返回项目的 Writers' Room 编剧室可视化状态（StyleBible / 场记板 / 节拍库 / 卷级待办 / 精修与回流日志）。"""
+    validate_id(novel_id)
+    novel_data = _load_novel_json(novel_id)
+    novel_dir = _novels_dir() / novel_id
+    ckpt_path = novel_dir / "checkpoint.json"
+    ckpt: dict[str, Any] = {}
+    if ckpt_path.exists():
+        try:
+            ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        except Exception:
+            ckpt = {}
+
+    decisions = ckpt.get("decisions") or []
+    writers_room_decisions = [
+        d for d in decisions
+        if isinstance(d, dict)
+        and (
+            d.get("agent") in ("LineEditor", "GraphRouter")
+            or d.get("step") in ("review_triage", "line_edit", "line_edit_rework", "replan", "replan_rollback")
+        )
+    ][-20:]
+
+    # 仅返回最近 20 章场记板，避免超长篇（500章）单接口负载过大
+    all_handoffs = novel_data.get("chapter_handoffs") or {}
+    sorted_h_keys = sorted(
+        all_handoffs.keys(),
+        key=lambda k: int(k) if str(k).isdigit() else 0,
+    )[-20:]
+    recent_handoffs = {k: all_handoffs[k] for k in sorted_h_keys}
+
+    return {
+        "novel_id": novel_id,
+        "title": novel_data.get("title", ""),
+        "style_name": novel_data.get("style_name", ""),
+        "style_bible": novel_data.get("style_bible") or {},
+        "chapter_handoffs": recent_handoffs,
+        "beat_registry": novel_data.get("beat_registry") or {},
+        "outline_level_issues": (novel_data.get("outline_level_issues") or [])[-30:],
+        "replan_counts": ckpt.get("replan_counts") or {},
+        "recent_decisions": writers_room_decisions,
+    }
+
+
+def _task_belongs_to_novel(task: Any, novel_id: str) -> bool:
+    """校验任务归属，防止通过任意 novel_id 读取其他小说或视频任务数据。"""
+    params = getattr(task, "params", None)
+    if not isinstance(params, dict):
+        return False
+    if params.get("novel_id") == novel_id:
+        return True
+    proj = str(params.get("project_path") or "")
+    if proj and Path(proj).name == novel_id:
+        return True
+    return False
+
+
+@router.get("/{novel_id}/tasks/{task_id}/events")
+async def stream_task_events(novel_id: str, task_id: str):
+    """SSE 流式推送章节生成任务进度，消除前端轮询与黑屏等待。"""
+    import asyncio
+    from fastapi.responses import StreamingResponse
+
+    validate_id(novel_id)
+    validate_id(task_id)
+    db = get_task_db()
+
+    # 预先同步校验任务存在性与归属，非法访问直接返回标准 HTTP 404
+    initial_task = await asyncio.to_thread(db.get_task, task_id)
+    if not initial_task or not _task_belongs_to_novel(initial_task, novel_id):
+        raise HTTPException(404, f"Task {task_id} not found for novel {novel_id}")
+
+    async def _event_gen():
+        last_payload = ""
+        idle_ticks = 0
+        for _ in range(600):
+            task = await asyncio.to_thread(db.get_task, task_id)
+            if not task or not _task_belongs_to_novel(task, novel_id):
+                yield f"event: error\ndata: {json.dumps({'message': 'Task not found'}, ensure_ascii=False)}\n\n"
+                return
+            payload_obj = {
+                "task_id": task_id,
+                "status": task.status.value if hasattr(task.status, "value") else str(task.status),
+                "progress": task.progress,
+                "progress_msg": task.progress_msg,
+                "result": task.result,
+                "error": task.error,
+            }
+            payload = json.dumps(payload_obj, ensure_ascii=False)
+            if payload != last_payload:
+                yield f"event: progress\ndata: {payload}\n\n"
+                last_payload = payload
+                idle_ticks = 0
+            else:
+                idle_ticks += 1
+                if idle_ticks >= 15:
+                    yield ": keepalive\n\n"
+                    idle_ticks = 0
+            if payload_obj["status"] in ("completed", "failed", "cancelled"):
+                yield f"event: done\ndata: {payload}\n\n"
+                return
+            await asyncio.sleep(1.0)
+        yield f"event: timeout\ndata: {json.dumps({'task_id': task_id, 'message': 'stream timeout'}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 @router.patch("/{novel_id}/chapters/{chapter_num}")

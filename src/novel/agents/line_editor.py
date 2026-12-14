@@ -231,7 +231,7 @@ def line_editor_node(state: dict, config: Optional[RunnableConfig] = None) -> di
             from src.llm.llm_client import create_llm_client
             from src.novel.llm_utils import get_stage_llm_config
 
-            llm_cfg = get_stage_llm_config(state, "scene_writing")
+            llm_cfg = get_stage_llm_config(state, "line_editing")
             llm = create_llm_client(llm_cfg)
         except Exception as exc:
             log.warning("LineEditor LLM 初始化失败，保留初稿: %s", exc)

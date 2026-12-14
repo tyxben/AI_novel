@@ -69,6 +69,20 @@ const API_KEYS: KeyConfig[] = [
     icon: Brain,
   },
   {
+    name: "minimax",
+    envKey: "MINIMAX_API_KEY",
+    label: "MiniMax API Key (M4 / M3.1-Flash)",
+    placeholder: "sk-cp-...",
+    icon: Brain,
+  },
+  {
+    name: "kimi_coding",
+    envKey: "KIMI_CODING_API_KEY",
+    label: "Kimi Code API Key",
+    placeholder: "sk-kimi-...",
+    icon: Brain,
+  },
+  {
     name: "siliconflow",
     envKey: "SILICONFLOW_API_KEY",
     label: "SiliconFlow API Key",
@@ -198,6 +212,10 @@ export default function SettingsPage() {
 
   // Default settings
   const [llmProvider, setLlmProvider] = useState("auto");
+  const [mainModel, setMainModel] = useState("");
+  const [fastModel, setFastModel] = useState("");
+  const [reasoningEffort, setReasoningEffort] = useState("auto");
+  const [syncStatus, setSyncStatus] = useState<{ status: "idle" | "saving" | "ok" | "error"; message?: string }>({ status: "idle" });
   const [imageBackend, setImageBackend] = useState("siliconflow");
   const [videoBackend, setVideoBackend] = useState("none");
   const [workers, setWorkers] = useState(1);
@@ -218,6 +236,9 @@ export default function SettingsPage() {
     setKeys(keyValues);
 
     if (saved._llmProvider) setLlmProvider(saved._llmProvider);
+    if (saved._mainModel) setMainModel(saved._mainModel);
+    if (saved._fastModel) setFastModel(saved._fastModel);
+    if (saved._reasoningEffort) setReasoningEffort(saved._reasoningEffort);
     if (saved._imageBackend) setImageBackend(saved._imageBackend);
     if (saved._videoBackend) setVideoBackend(saved._videoBackend);
     if (saved._workers) setWorkers(parseInt(saved._workers, 10) || 1);
@@ -227,6 +248,9 @@ export default function SettingsPage() {
   const persistSettings = useCallback(() => {
     const toSave: Record<string, string> = {
       _llmProvider: llmProvider,
+      _mainModel: mainModel,
+      _fastModel: fastModel,
+      _reasoningEffort: reasoningEffort,
       _imageBackend: imageBackend,
       _videoBackend: videoBackend,
       _workers: String(workers),
@@ -235,7 +259,7 @@ export default function SettingsPage() {
       if (keys[k.name]) toSave[k.envKey] = keys[k.name];
     });
     saveSettings(toSave);
-  }, [keys, llmProvider, imageBackend, videoBackend, workers]);
+  }, [keys, llmProvider, mainModel, fastModel, reasoningEffort, imageBackend, videoBackend, workers]);
 
   useEffect(() => {
     persistSettings();
@@ -243,6 +267,45 @@ export default function SettingsPage() {
 
   const handleKeyChange = (name: string, value: string) => {
     setKeys((prev) => ({ ...prev, [name]: value }));
+  };
+
+  const handleSyncBackendSettings = async () => {
+    setSyncStatus({ status: "saving" });
+    try {
+      const novelLlm: Record<string, string> = {};
+      if (mainModel.trim()) {
+        novelLlm.outline_generation = mainModel.trim();
+        novelLlm.character_design = mainModel.trim();
+        novelLlm.scene_writing = mainModel.trim();
+        novelLlm.line_editing = mainModel.trim();
+      }
+      if (fastModel.trim()) {
+        novelLlm.fast_model = fastModel.trim();
+      }
+      // "auto" 表示沿用后端模型默认（如 MiniMax-M4 自动 low），不发送无效字面值 "auto"
+      if (reasoningEffort && reasoningEffort !== "auto") {
+        novelLlm.reasoning_effort = reasoningEffort;
+      }
+      const llmPayload: Record<string, string> = { provider: llmProvider };
+      if (mainModel.trim()) llmPayload.model = mainModel.trim();
+
+      const res = await fetch(`${API_BASE}/api/settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          llm: llmPayload,
+          ...(Object.keys(novelLlm).length > 0 ? { novel: { llm: novelLlm } } : {}),
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setSyncStatus({ status: "ok", message: "已同步保存到后端配置" });
+    } catch (e) {
+      setSyncStatus({
+        status: "error",
+        message: e instanceof Error ? `同步失败: ${e.message}` : "同步失败",
+      });
+    }
   };
 
   const handleTestKey = async (name: string) => {
@@ -291,6 +354,35 @@ export default function SettingsPage() {
           },
         }));
         return;
+      }
+
+      // 调用后端真实连通性校验接口，后端离线时优雅降级为格式检查
+      try {
+        const res = await fetch(`${API_BASE}/api/settings/test-key`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ provider: keyConfig.name, api_key: value }),
+          signal: AbortSignal.timeout(12000),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.status === "ok") {
+            setTestResults((prev) => ({
+              ...prev,
+              [name]: { status: "success", message: data.message || "连接测试通过" },
+            }));
+            return;
+          }
+          if (data.status === "error") {
+            setTestResults((prev) => ({
+              ...prev,
+              [name]: { status: "error", message: data.message || "密钥无效" },
+            }));
+            return;
+          }
+        }
+      } catch {
+        // 后端未启动时降级为本地保存提示
       }
 
       // Mark as success if format looks OK
@@ -380,14 +472,84 @@ export default function SettingsPage() {
                   className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2.5 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
                 >
                   <option value="auto">自动检测 (推荐)</option>
+                  <option value="minimax">MiniMax (M4 / M3.1-Flash)</option>
+                  <option value="kimi_coding">Kimi Code</option>
                   <option value="gemini">Google Gemini</option>
                   <option value="deepseek">DeepSeek</option>
                   <option value="openai">OpenAI</option>
                   <option value="ollama">Ollama (本地)</option>
                 </select>
                 <p className="mt-1 text-xs text-slate-400">
-                  自动检测优先级：Gemini &gt; DeepSeek &gt; OpenAI &gt; Ollama
+                  自动检测优先级：Gemini &gt; DeepSeek &gt; SiliconFlow &gt; OpenAI &gt; Kimi &gt; MiniMax &gt; Ollama
                 </p>
+              </div>
+
+              {/* Fast/Slow Model Tiering */}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-600">
+                    主创作模型（规划 / 正文 / 精修）
+                  </label>
+                  <input
+                    type="text"
+                    value={mainModel}
+                    onChange={(e) => setMainModel(e.target.value)}
+                    placeholder="如 MiniMax-M4 / deepseek-chat"
+                    className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-600">
+                    快速辅助模型（审稿 / 场记板 / 校验）
+                  </label>
+                  <input
+                    type="text"
+                    value={fastModel}
+                    onChange={(e) => setFastModel(e.target.value)}
+                    placeholder="如 MiniMax-M3.1-Flash"
+                    className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                  />
+                </div>
+              </div>
+
+              {/* Reasoning Effort */}
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-600">
+                  思考深度（Reasoning Effort，适用 MiniMax-M4 等推理模型）
+                </label>
+                <select
+                  value={reasoningEffort}
+                  onChange={(e) => setReasoningEffort(e.target.value)}
+                  className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                >
+                  <option value="auto">自动（MiniMax-M4 默认 low，推荐）</option>
+                  <option value="low">low（快速稳定）</option>
+                  <option value="medium">medium（深度思考）</option>
+                  <option value="high">high（极深思考，较慢）</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleSyncBackendSettings}
+                  disabled={syncStatus.status === "saving"}
+                  className="inline-flex items-center gap-1.5 rounded-[12px] bg-accent px-3.5 py-2 text-xs font-medium text-white transition hover:bg-accent/90 disabled:opacity-50"
+                >
+                  {syncStatus.status === "saving" && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  同步模型配置到后端
+                </button>
+                {syncStatus.message && (
+                  <span
+                    className={`text-xs ${
+                      syncStatus.status === "ok" ? "text-emerald-600" : "text-rose-600"
+                    }`}
+                  >
+                    {syncStatus.message}
+                  </span>
+                )}
               </div>
 
               {/* Image Backend */}

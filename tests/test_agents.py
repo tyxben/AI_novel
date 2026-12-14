@@ -1325,7 +1325,7 @@ class TestCLI:
                 mode_param = param
                 break
         assert mode_param is not None
-        assert mode_param.type.choices == ["classic", "agent"]
+        assert list(mode_param.type.choices) == ["classic", "agent"]
         assert mode_param.default == "classic"
 
     def test_cli_run_has_budget_mode_option(self):

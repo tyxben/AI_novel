@@ -1,0 +1,289 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { BookOpen, AlertTriangle, Sparkles, RefreshCw, X } from "lucide-react";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+
+interface HandoffItem {
+  chapter_number?: number;
+  end_time?: string;
+  end_location?: string;
+  unresolved_moment?: string;
+  chapter_summary?: string;
+  beat_signature?: {
+    beats?: string[];
+    scene_type?: string;
+  };
+}
+
+interface OutlineIssueItem {
+  chapter_number?: number;
+  type?: string;
+  severity?: string;
+  reason?: string;
+}
+
+interface DecisionItem {
+  agent?: string;
+  step?: string;
+  decision?: string;
+  reason?: string;
+}
+
+interface WritersRoomTelemetry {
+  novel_id: string;
+  title: string;
+  style_name: string;
+  style_bible?: {
+    narrative_pov?: string;
+    register_style?: string;
+    dialogue_style?: string;
+    voice_description?: string;
+  };
+  chapter_handoffs: Record<string, HandoffItem>;
+  outline_level_issues: OutlineIssueItem[];
+  replan_counts: Record<string, number>;
+  recent_decisions: DecisionItem[];
+}
+
+export function WritersRoomDrawer({
+  novelId,
+  open,
+  onClose,
+}: {
+  novelId: string;
+  open: boolean;
+  onClose: () => void;
+}) {
+  const [data, setData] = useState<WritersRoomTelemetry | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const loadTelemetry = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoading(true);
+    setError(null);
+    try {
+      const safeId = encodeURIComponent(novelId);
+      const res = await fetch(`${API_BASE}/api/novels/${safeId}/writers-room`, {
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      if (!controller.signal.aborted) {
+        setData(json);
+      }
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (!controller.signal.aborted) {
+        setError(e instanceof Error ? e.message : "加载编剧室数据失败");
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
+    }
+  }, [novelId]);
+
+  useEffect(() => {
+    if (!open) return;
+    loadTelemetry();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      abortRef.current?.abort();
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open, loadTelemetry, onClose]);
+
+  if (!open) return null;
+
+  const handoffKeys = Object.keys(data?.chapter_handoffs ?? {}).sort(
+    (a, b) => Number(a) - Number(b)
+  );
+  const hasStyleBible = Boolean(
+    data?.style_bible?.narrative_pov ||
+      data?.style_bible?.register_style ||
+      data?.style_bible?.dialogue_style ||
+      data?.style_bible?.voice_description
+  );
+  const replanEntries = Object.entries(data?.replan_counts ?? {}).filter(
+    ([, count]) => Number(count) > 0
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/30 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Writers' Room 编剧室状态"
+      onClick={onClose}
+    >
+      <div
+        className="flex h-full w-full max-w-xl flex-col bg-white shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-accent" />
+            <h2 className="text-base font-semibold text-ink">
+              Writers&apos; Room 编剧室状态
+            </h2>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadTelemetry}
+              disabled={loading}
+              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50"
+              title="刷新"
+            >
+              <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50"
+              title="关闭"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4 text-sm">
+          {error && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              {error}
+            </div>
+          )}
+
+          {data && (
+            <>
+              {/* StyleBible */}
+              <section className="rounded-2xl border border-slate-200 p-4">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="font-medium text-ink">文风圣经 (StyleBible)</span>
+                  <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600">
+                    {data.style_name || "自动推导"}
+                  </span>
+                </div>
+                <div className="space-y-1.5 text-xs text-slate-600">
+                  {data.style_bible?.narrative_pov && (
+                    <p><strong>视角：</strong>{data.style_bible.narrative_pov}</p>
+                  )}
+                  {data.style_bible?.register_style && (
+                    <p><strong>语域：</strong>{data.style_bible.register_style}</p>
+                  )}
+                  {data.style_bible?.dialogue_style && (
+                    <p><strong>对话：</strong>{data.style_bible.dialogue_style}</p>
+                  )}
+                  {!hasStyleBible && (
+                    <p className="text-slate-400">暂无 StyleBible 详情</p>
+                  )}
+                </div>
+              </section>
+
+              {/* Chapter Handoffs */}
+              <section className="rounded-2xl border border-slate-200 p-4">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 font-medium text-ink">
+                    <BookOpen className="h-4 w-4 text-accent" />
+                    跨章场记板 ({handoffKeys.length} 章)
+                  </span>
+                  {replanEntries.length > 0 && (
+                    <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] text-indigo-700">
+                      触发重规划：{replanEntries.map(([ch, c]) => `Ch${ch}×${c}`).join(" ")}
+                    </span>
+                  )}
+                </div>
+                {handoffKeys.length === 0 ? (
+                  <p className="text-xs text-slate-400">尚未生成场记板记录</p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {handoffKeys.slice(-8).map((k) => {
+                      const h = data.chapter_handoffs[k];
+                      return (
+                        <div key={k} className="rounded-xl bg-slate-50 p-3 text-xs">
+                          <div className="flex items-center justify-between font-medium text-ink">
+                            <span>第 {k} 章定格</span>
+                            <span className="text-slate-500">
+                              {[h.end_time, h.end_location].filter(Boolean).join(" · ") || "—"}
+                            </span>
+                          </div>
+                          {h.unresolved_moment && (
+                            <p className="mt-1 text-slate-600">钩子：{h.unresolved_moment}</p>
+                          )}
+                          {h.beat_signature?.beats && h.beat_signature.beats.length > 0 && (
+                            <div className="mt-1.5 flex flex-wrap gap-1">
+                              {h.beat_signature.beats.map((b, i) => (
+                                <span
+                                  key={i}
+                                  className="rounded bg-white px-1.5 py-0.5 text-[11px] text-slate-600 ring-1 ring-slate-200"
+                                >
+                                  {b}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Outline Level Issues */}
+              <section className="rounded-2xl border border-slate-200 p-4">
+                <div className="mb-2 flex items-center gap-1.5 font-medium text-ink">
+                  <AlertTriangle className="h-4 w-4 text-amber-500" />
+                  卷级大纲待办 ({data.outline_level_issues.length})
+                </div>
+                {data.outline_level_issues.length === 0 ? (
+                  <p className="text-xs text-slate-400">暂无大纲级设定矛盾</p>
+                ) : (
+                  <ul className="space-y-1.5 text-xs text-slate-600">
+                    {data.outline_level_issues.slice(-10).map((it, idx) => (
+                      <li key={idx} className="rounded-lg bg-amber-50/60 px-2.5 py-1.5">
+                        <span className="font-medium text-amber-800">
+                          第{it.chapter_number ?? "?"}章 [{it.type}/{it.severity}]
+                        </span>{" "}
+                        {it.reason}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
+              {/* Recent Engine Decisions */}
+              <section className="rounded-2xl border border-slate-200 p-4">
+                <div className="mb-2 font-medium text-ink">
+                  近期精修与审稿回流轨迹 ({data.recent_decisions.length})
+                </div>
+                {data.recent_decisions.length === 0 ? (
+                  <p className="text-xs text-slate-400">暂无记录</p>
+                ) : (
+                  <div className="space-y-1.5 text-xs text-slate-600">
+                    {data.recent_decisions.slice(-10).reverse().map((d, idx) => (
+                      <div key={idx} className="rounded-lg bg-slate-50 px-2.5 py-1.5">
+                        <span className="font-medium text-ink">[{d.agent || d.step}]</span>{" "}
+                        {d.decision}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

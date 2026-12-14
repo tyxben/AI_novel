@@ -314,9 +314,21 @@ class KnowledgeGraph:
 
     # ========== 序列化 ==========
 
+    @staticmethod
+    def _supports_edges_kwarg(fn: Any) -> bool:
+        import inspect
+
+        try:
+            return "edges" in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+
     def save(self, path: str) -> None:
-        """保存为 JSON 文件"""
-        data = json_graph.node_link_data(self.graph)
+        """保存为 JSON 文件（固定 edges="links" 保证 NetworkX 3.3/3.4/3.6+ 跨版本格式一致）。"""
+        if self._supports_edges_kwarg(json_graph.node_link_data):
+            data = json_graph.node_link_data(self.graph, edges="links")
+        else:
+            data = json_graph.node_link_data(self.graph)
         file_path = Path(path)
         # 使用 .json 后缀，即使传入 .pkl 也写 JSON
         if file_path.suffix == ".pkl":
@@ -327,7 +339,7 @@ class KnowledgeGraph:
 
     @classmethod
     def load(cls, path: str) -> "KnowledgeGraph":
-        """从 JSON 文件加载"""
+        """从 JSON 文件加载（对称兼容旧版 "links" 与新版 "edges" 两种序列化格式）。"""
         kg = cls()
         file_path = Path(path)
         # 兼容 .pkl 后缀（实际存 .json）
@@ -339,7 +351,32 @@ class KnowledgeGraph:
             return kg
         with open(file_path, encoding="utf-8") as f:
             data = json.load(f)
-        kg.graph = json_graph.node_link_graph(data, multigraph=True, directed=True)
+        if isinstance(data, dict):
+            has_edges_kw = cls._supports_edges_kwarg(json_graph.node_link_graph)
+            if "links" in data and "edges" not in data:
+                if has_edges_kw:
+                    kg.graph = json_graph.node_link_graph(
+                        data, multigraph=True, directed=True, edges="links"
+                    )
+                else:
+                    kg.graph = json_graph.node_link_graph(
+                        data, multigraph=True, directed=True
+                    )
+            elif "edges" in data and "links" not in data:
+                if has_edges_kw:
+                    kg.graph = json_graph.node_link_graph(
+                        data, multigraph=True, directed=True, edges="edges"
+                    )
+                else:
+                    # 旧版 NX <3.4 读新版 "edges" 文件时归一化为 "links"
+                    normalized = {**data, "links": data["edges"]}
+                    kg.graph = json_graph.node_link_graph(
+                        normalized, multigraph=True, directed=True
+                    )
+            else:
+                kg.graph = json_graph.node_link_graph(
+                    data, multigraph=True, directed=True
+                )
         return kg
 
     def close(self) -> None:

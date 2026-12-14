@@ -49,6 +49,22 @@ class LLMConfig(BaseModel):
         "deepseek-chat", description="一致性检查模型"
     )
     style_rewrite: str = Field("deepseek-chat", description="风格改写模型")
+    fast_model: str | None = Field(
+        None,
+        description="快速结构化辅助模型（未单独覆写时自动用于审稿、场记板提取、任务书校验等非正文阶段）",
+    )
+    line_editing: str | None = Field(
+        None,
+        description="LineEditor 精修模型（缺省回落至 scene_writing）",
+    )
+    commit_extraction: str | None = Field(
+        None,
+        description="章后 ChapterCommitExtractor 提取模型（缺省回落至 fast_model → quality_review）",
+    )
+    brief_validation: str | None = Field(
+        None,
+        description="BriefValidator 校验模型（缺省回落至 fast_model → quality_review）",
+    )
     reasoning_effort: str | None = Field(
         None,
         description="推理强度覆盖（如 low/medium/high，空字符串可关闭 MiniMax-M4 默认 low）",

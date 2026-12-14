@@ -261,14 +261,19 @@ def review_triage_node(state: dict, config: Optional[RunnableConfig] = None) -> 
             "completed_nodes": ["review_triage"],
         }
 
-    # --- 分支 3：定稿放行 → state_writeback（并按章去重记录 outline 级卷级待办） ---
+    # --- 分支 3：定稿放行 → state_writeback（按章覆盖并去重本章内重复的 outline 级卷级待办） ---
     outline_issues_update: list[dict] = [
         it for it in (state.get("outline_level_issues") or [])
         if not (isinstance(it, dict) and it.get("chapter_number") == ch_num)
     ]
     if buckets["outline"]:
         cur_vol = state.get("current_volume")
+        seen_ch_sigs: set[tuple[str, str]] = set()
         for e in buckets["outline"]:
+            sig = (str(e["type"]), str(e["reason"])[:60])
+            if sig in seen_ch_sigs:
+                continue
+            seen_ch_sigs.add(sig)
             outline_issues_update.append({
                 "chapter_number": ch_num,
                 "volume": cur_vol,

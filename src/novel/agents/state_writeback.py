@@ -995,11 +995,11 @@ def state_writeback_node(state: NovelState, config: Optional[RunnableConfig] = N
         getattr(runtime, "obligation_tracker", None) if runtime is not None else None
     ) or state.get("obligation_tracker")
 
-    # Get LLM client (优先复用 runtime)
+    # Get LLM client (优先复用 runtime，走 commit_extraction 快模型路由)
     llm = None
     if runtime is not None and hasattr(runtime, "get_llm"):
         try:
-            llm = runtime.get_llm("quality_review", state)
+            llm = runtime.get_llm("commit_extraction", state)
         except Exception:
             llm = None
     if llm is None:
@@ -1007,7 +1007,7 @@ def state_writeback_node(state: NovelState, config: Optional[RunnableConfig] = N
             from src.llm.llm_client import create_llm_client
             from src.novel.llm_utils import get_stage_llm_config
 
-            llm_config = get_stage_llm_config(state, "quality_review")
+            llm_config = get_stage_llm_config(state, "commit_extraction")
             llm = create_llm_client(llm_config)
         except Exception:
             log.info("LLM not available, StateWriteback will use rule-based extraction")

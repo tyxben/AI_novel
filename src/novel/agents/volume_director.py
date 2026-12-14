@@ -762,10 +762,10 @@ class VolumeDirector:
             round(len(fulfilled) / total_fs, 3) if total_fs > 0 else 0.0
         )
 
-        # P1-2：审稿 outline 级问题卷级待办。pipeline 生成期把 outline 级
-        # 审稿发现写入 novel.json.outline_level_issues（按章记录），此处
-        # 按本卷章节范围过滤进结算报告；不修本章，只保证卷结算时可见。
+        # P1-2：审稿 outline 级问题卷级待办。按本卷章节范围过滤并按 (chapter, type, reason[:60]) 去重，
+        # 保留各章完整审计记录，同时消除同章内的重复告警。
         outline_issues: list[dict] = []
+        seen_outline_sigs: set[tuple[int, str, str]] = set()
         if start_ch and end_ch:
             for entry in novel_data.get("outline_level_issues") or []:
                 if not isinstance(entry, dict):
@@ -775,6 +775,10 @@ class VolumeDirector:
                 except (TypeError, ValueError):
                     continue
                 if start_ch <= ch_n <= end_ch:
+                    sig = (ch_n, str(entry.get("type") or ""), str(entry.get("reason") or "")[:60])
+                    if sig in seen_outline_sigs:
+                        continue
+                    seen_outline_sigs.add(sig)
                     outline_issues.append(entry)
         if outline_issues:
             notes.append(

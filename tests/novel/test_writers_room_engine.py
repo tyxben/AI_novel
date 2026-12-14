@@ -1123,5 +1123,321 @@ def test_chapter_planner_craft_fields_passthrough_and_update_brief():
     assert sp0["reaction_focus"] == "掌柜手顿在算盘上，周围茶客骤然安静"
 
 
+def test_fast_slow_model_tiering_routes_auxiliary_stages_to_fast_model():
+    """V3 Phase 1.1: 配置 fast_model 时，审稿/场记板提取/任务书校验走快模型，创作/精修保持主模型。"""
+    from src.novel.config import LLMConfig, NovelConfig
+    from src.novel.llm_utils import get_stage_llm_config
+
+    cfg = NovelConfig(
+        llm=LLMConfig(
+            outline_generation="MiniMax-M4",
+            character_design="MiniMax-M4",
+            scene_writing="MiniMax-M4",
+            fast_model="MiniMax-M3.1-Flash",
+        )
+    ).model_dump()
+    state = {"config": cfg}
+
+    assert get_stage_llm_config(state, "scene_writing")["model"] == "MiniMax-M4"
+    assert get_stage_llm_config(state, "line_editing")["model"] == "MiniMax-M4"
+    assert get_stage_llm_config(state, "quality_review")["model"] == "MiniMax-M3.1-Flash"
+    assert get_stage_llm_config(state, "commit_extraction")["model"] == "MiniMax-M3.1-Flash"
+    assert get_stage_llm_config(state, "brief_validation")["model"] == "MiniMax-M3.1-Flash"
+    for stage in ("scene_writing", "line_editing", "quality_review", "commit_extraction", "brief_validation"):
+        resolved = get_stage_llm_config(state, stage)
+        assert "fast_model" not in resolved
+        assert "commit_extraction" not in resolved
+
+
+def test_entity_extractor_denoises_quantifiers_and_preserves_proper_nouns():
+    """V3 Phase 1.2 & P0-2: 规则实体提取剥离量词/虚词残片，同时零误伤 14 个经典专有名词。"""
+    from src.novel.services.entity_extractor import RuleBasedExtractor
+
+    ext = RuleBasedExtractor()
+    text = (
+        "他自袖中取出一枚缺角印，又按住法镜，而受理印已落。"
+        "他修炼《九阳真经》多年，来到青萍宗与青云山，手中长剑名为玄天剑。"
+        "众人站在山门前，毫无办法。"
+        "名录载：天道宗、人间界、天地会、万道宗、无极宗、不周山、"
+        "如意城、浮云城、落日城、破天剑、点苍派、盖世帮、守山阁、无名岛。"
+    )
+    names = {e.canonical_name for e in ext.extract_entities(text, chapter=1)}
+    for expected in (
+        "九阳真经", "青萍宗", "青云山", "玄天剑",
+        "天道宗", "人间界", "天地会", "万道宗", "无极宗", "不周山",
+        "如意城", "浮云城", "落日城", "破天剑", "点苍派", "盖世帮", "守山阁", "无名岛",
+    ):
+        assert expected in names, f"专有名词被误伤或截断: {expected} (实际: {names})"
+    for bad in ("枚缺角印", "一枚缺角印", "住法镜", "而受理印", "山门", "办法", "极宗", "周山", "苍派"):
+        assert bad not in names, f"脏实体未过滤: {bad}"
+
+
+def test_milestone_smart_match_and_clean_short_title_extraction():
+    """V3 Phase 1.3: 里程碑支持摘要+双字词根匹配与 4 中 3 放行；立项提取干净短书名。"""
+    from src.novel.pipeline import NovelPipeline
+    from src.novel.services.milestone_tracker import MilestoneTracker
+
+    # 1. 短书名提取
+    long_theme = "《仙界破产清算人》：现代破产清算律师穿越成濒临倒闭的青萍宗外门账房，接手三百年飞升贷。"
+    assert NovelPipeline._extract_clean_title({}, "仙侠", long_theme) == "仙界破产清算人"
+    assert NovelPipeline._extract_clean_title({"title": "青萍重整录"}, "仙侠", long_theme) == "青萍重整录"
+    assert NovelPipeline._extract_clean_title({}, "玄幻", "废柴逆袭") == "玄幻 - 废柴逆袭"
+
+    # 2. 里程碑智能匹配：正文中写“资产估值虚高/重复计算利息/自动续贷”，摘要补足“本息核减”
+    vols = [{
+        "volume_number": 1,
+        "start_chapter": 1,
+        "end_chapter": 10,
+        "narrative_milestones": [{
+            "milestone_id": "vol1_m2",
+            "description": "核减虚高本息并揭露重复计息与资产高估",
+            "target_chapter_range": [2, 4],
+            "verification_type": "auto_keyword",
+            "verification_criteria": ["真实本息", "自动续贷", "重复计息", "资产高估"],
+            "status": "pending",
+        }],
+    }]
+    tracker = MilestoneTracker({"outline": {"volumes": vols}})
+    done = tracker.check_milestone_completion(
+        chapter_num=3,
+        chapter_text="沈砚指出资产估值高估，且票号擅自自动续贷，同一笔收益重复计息。",
+        chapter_summary="本章完成本息核减并揭露高估与续贷漏洞。",
+    )
+    assert done == ["vol1_m2"]
+
+    # P1-3 反例：否定句与远距词根绝不能触发假阳性
+    neg_cases = [
+        (["击败魔尊"], "魔尊没有被击败，反而重伤了他。"),
+        (["突破金丹"], "他尚未突破，金丹仍有裂纹。"),
+        (["宗门大比"], "宗门弟子在擂台大比上争执不休。"),
+    ]
+    for kws, txt in neg_cases:
+        t_neg = MilestoneTracker({
+            "outline": {
+                "volumes": [{
+                    "volume_number": 1,
+                    "start_chapter": 1,
+                    "end_chapter": 5,
+                    "narrative_milestones": [{
+                        "milestone_id": "m_neg",
+                        "description": "反例测试",
+                        "target_chapter_range": [1, 5],
+                        "verification_type": "auto_keyword",
+                        "verification_criteria": kws,
+                        "status": "pending",
+                    }],
+                }]
+            }
+        })
+        assert t_neg.check_milestone_completion(chapter_num=1, chapter_text=txt) == [], f"不应假阳性命中: {kws} <- {txt}"
+
+
+def test_outline_level_issues_dedup_and_volume_settlement():
+    """V3 Phase 2.2: review_triage 与 VolumeDirector.settle_volume 对同源 outline_level_issues 去重收敛。"""
+    from src.novel.agents.volume_director import VolumeDirector
+
+    # review_triage 同章重复 outline issue 去重、不同章独立保留
+    res = graph_mod.review_triage_node({
+        "current_chapter": 3,
+        "current_volume": 1,
+        "current_chapter_text": "正文" * 20,
+        "current_chapter_quality": {
+            "issues": [
+                {"type": "world_consistency", "severity": "high", "reason": "灵脉品阶前后不一致：第1章写下品，本章写中品"},
+                {"type": "world_consistency", "severity": "high", "reason": "灵脉品阶前后不一致：第1章写下品，本章写中品"},
+                {"type": "consistency", "severity": "medium", "reason": "新发现的独立设定问题"},
+            ]
+        },
+        "outline_level_issues": [
+            {"chapter_number": 2, "volume": 1, "type": "world_consistency", "severity": "high", "reason": "第2章旧问题"},
+        ],
+    })
+    assert len(res["outline_level_issues"]) == 3
+    assert [it["chapter_number"] for it in res["outline_level_issues"]] == [2, 3, 3]
+
+    # VolumeDirector.settle_volume 同章重复去重、跨章保留审计记录
+    vd = VolumeDirector(llm=None)
+    report = vd.settle_volume(
+        novel={
+            "outline": {"volumes": [{"volume_number": 1, "title": "第一卷", "chapters": [1, 2, 3]}]},
+            "chapters": [{"chapter_number": 1}, {"chapter_number": 2}, {"chapter_number": 3}],
+            "outline_level_issues": [
+                {"chapter_number": 1, "type": "world_consistency", "severity": "high", "reason": "灵脉品阶前后不一致"},
+                {"chapter_number": 1, "type": "world_consistency", "severity": "high", "reason": "灵脉品阶前后不一致"},
+                {"chapter_number": 3, "type": "consistency", "severity": "medium", "reason": "角色年龄偏差"},
+            ],
+        },
+        volume_number=1,
+    )
+    assert len(report.outline_issues) == 2
+
+
+def test_openai_backend_chat_stream_strips_split_think_tags():
+    """V3 Phase 3.3 & P1-4: chat_stream 剥离跨 chunk 完整/孤立 </think>，并在提前 break 时关闭流。"""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from src.llm.openai_backend import OpenAIBackend
+
+    class _ClosableStream:
+        def __init__(self, pieces):
+            self._it = iter([
+                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=p))])
+                for p in pieces
+            ])
+            self.closed = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._it)
+
+        def close(self):
+            self.closed = True
+
+    backend = OpenAIBackend({"model": "MiniMax-M3.1-Flash", "api_key": "test"})
+    assert backend._reasoning_effort == "low"
+    fake_client = MagicMock()
+    backend._client = fake_client
+
+    # 1. 跨 chunk <think>...</think>
+    s1 = _ClosableStream(["<thi", "nk>内部推理", "内容</th", "ink>\n  正文第一句。", "正文第二句。"])
+    fake_client.chat.completions.create.return_value = s1
+    out1 = "".join(backend.chat_stream([{"role": "user", "content": "hi"}]))
+    assert out1 == "正文第一句。正文第二句。"
+    assert s1.closed is True
+
+    # 2. 孤立 </think>（跨 chunk 闭标签与尾随空白被干净剥离）
+    s2 = _ClosableStream(["思考</th", "ink>\n   干净正文输出。"])
+    fake_client.chat.completions.create.return_value = s2
+    out2 = "".join(backend.chat_stream([{"role": "user", "content": "hi"}]))
+    assert out2 == "干净正文输出。"
+    assert "</think>" not in out2
+    assert s2.closed is True
+
+    # 3. 调用方中途 break 同样在 finally 关闭连接
+    s3 = _ClosableStream(["第一段很长足够超过缓冲窗口的正文内容。", "第二段正文。"])
+    fake_client.chat.completions.create.return_value = s3
+    gen = backend.chat_stream([{"role": "user", "content": "hi"}])
+    first_chunk = next(gen)
+    gen.close()
+    assert first_chunk
+    assert s3.closed is True
+
+
+def test_api_writers_room_sse_and_settings_key_forwarding(tmp_path: Path, monkeypatch):
+    """V3 Phase 3 & P0-1/P0-3/P1-5: /writers-room、SSE 归属校验与响应头、test-key 及 extract_api_keys 白名单。"""
+    import json
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from src.api.app import create_app
+    from src.api.helpers import configure_task_queue, extract_api_keys
+    from src.novel.storage.knowledge_graph import KnowledgeGraph
+    from src.task_queue.db import TaskDB
+    from src.task_queue.models import TaskStatus, TaskType
+
+    ws = tmp_path / "ws"
+    novel_dir = ws / "novels" / "novel_wr01"
+    novel_dir.mkdir(parents=True)
+    (novel_dir / "novel.json").write_text(
+        json.dumps(
+            {
+                "novel_id": "novel_wr01",
+                "title": "仙界破产清算人",
+                "genre": "仙侠",
+                "style_name": "wuxia.modern",
+                "style_bible": {"narrative_pov": "第三人称有限视角"},
+                "chapter_handoffs": {"1": {"end_location": "青萍宗旧档库", "end_time": "午初"}},
+                "beat_registry": {"chapters": {"1": {"beats": ["山门拦封"], "scene_type": "对话"}}},
+                "outline_level_issues": [{"chapter_number": 1, "type": "consistency", "severity": "medium", "reason": "待核对"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (novel_dir / "checkpoint.json").write_text(
+        json.dumps(
+            {
+                "replan_counts": {"1": 0},
+                "decisions": [{"agent": "LineEditor", "step": "line_edit", "decision": "第1章文字精修完成"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("src.api.novel_routes.get_workspace", lambda: str(ws))
+    db = TaskDB(tmp_path / "tasks.db")
+    task = db.create_task(TaskType("novel_generate"), {"novel_id": "novel_wr01", "start_chapter": 1})
+    db.update_progress(task.task_id, 1.0, "done")
+    db.update_status(task.task_id, TaskStatus.completed)
+    configure_task_queue(db, None)
+
+    app = create_app()
+    client = TestClient(app)
+
+    # 1. /writers-room 正常返回
+    resp = client.get("/api/novels/novel_wr01/writers-room")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["title"] == "仙界破产清算人"
+    assert body["chapter_handoffs"]["1"]["end_location"] == "青萍宗旧档库"
+    assert len(body["outline_level_issues"]) == 1
+    assert body["recent_decisions"][0]["agent"] == "LineEditor"
+
+    # 2. P0-1 & P1-5: SSE 正常推送 + 响应头 + 跨项目越权返回 404
+    sse_ok = client.get(f"/api/novels/novel_wr01/tasks/{task.task_id}/events")
+    assert sse_ok.status_code == 200
+    assert sse_ok.headers.get("cache-control") == "no-cache"
+    assert sse_ok.headers.get("x-accel-buffering") == "no"
+    assert "event: progress" in sse_ok.text
+    assert "event: done" in sse_ok.text
+
+    sse_denied = client.get(f"/api/novels/novel_other/tasks/{task.task_id}/events")
+    assert sse_denied.status_code == 404
+
+    # 3. P0-3: extract_api_keys 允许 MINIMAX_API_KEY 和 KIMI_CODING_API_KEY
+    fake_req = SimpleNamespace(
+        headers={"x-api-keys": json.dumps({"MINIMAX_API_KEY": "sk-mm", "KIMI_CODING_API_KEY": "sk-kc", "EVIL_KEY": "x"})}
+    )
+    extracted = extract_api_keys(fake_req)
+    assert extracted == {"MINIMAX_API_KEY": "sk-mm", "KIMI_CODING_API_KEY": "sk-kc"}
+
+    # 4. test-key 对 minimax / kimi_coding 的路由校验（mock httpx.get）
+    seen_urls: list[tuple[str, dict]] = []
+
+    def _fake_get(url, headers=None, timeout=10.0):
+        seen_urls.append((url, dict(headers or {})))
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr("httpx.get", _fake_get)
+    r_mm = client.post("/api/settings/test-key", json={"provider": "minimax", "api_key": "sk-test"})
+    assert r_mm.status_code == 200 and r_mm.json()["status"] == "ok"
+    r_kc = client.post("/api/settings/test-key", json={"provider": "kimi_coding", "api_key": "sk-test"})
+    assert r_kc.status_code == 200 and r_kc.json()["status"] == "ok"
+    assert any("minimaxi.com" in u for u, _ in seen_urls)
+    assert any("kimi.com/coding" in u and h.get("User-Agent") == "KimiCLI/1.0" for u, h in seen_urls)
+
+    # 5. P2: KnowledgeGraph 对 "links" 与 "edges" 两种格式对称兼容加载
+    kg_links_path = tmp_path / "kg_links.json"
+    kg_edges_path = tmp_path / "kg_edges.json"
+    kg_base = KnowledgeGraph()
+    kg_base.add_character("c1", "沈砚")
+    kg_base.add_character("c2", "谢无咎")
+    kg_base.add_relationship("c1", "c2", "对立", intensity=8, chapter=1)
+    kg_base.save(str(kg_links_path))
+    raw_kg = json.loads(kg_links_path.read_text(encoding="utf-8"))
+    edge_key = "links" if "links" in raw_kg else "edges"
+    raw_edges = {k: v for k, v in raw_kg.items() if k != edge_key}
+    raw_edges["edges"] = raw_kg[edge_key]
+    kg_edges_path.write_text(json.dumps(raw_edges, ensure_ascii=False), encoding="utf-8")
+
+    assert KnowledgeGraph.load(str(kg_links_path)).graph.number_of_nodes() == 2
+    assert KnowledgeGraph.load(str(kg_edges_path)).graph.number_of_nodes() == 2
+
+
+
+
+
 
 
