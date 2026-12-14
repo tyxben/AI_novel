@@ -1256,9 +1256,9 @@ def chapter_planner_node(state: dict, config: Optional[RunnableConfig] = None) -
             ]
             beat_digest = f"目标：{proposal.brief.goal or ''}；节拍：{' / '.join(b for b in scene_bits if b)}"
             recent_for_gate = [
-                {"chapter_number": n, "summary": prev_summary_map[n]}
+                {"chapter_number": n, "summary": summary_by_num[n][1]}
                 for n in sorted_nums[-5:]
-                if n in prev_summary_map
+                if n in summary_by_num
             ]
             rep_dec = decision_gate.check_beat_repetition(beat_digest, recent_for_gate)
             decisions.append({
