@@ -1307,6 +1307,14 @@ class NovelPipeline:
         except Exception as exc:
             log.warning("自动补全 actual_summary 失败: %s", exc)
 
+        decision_gate = None
+        try:
+            from src.novel.services.decision_gate import create_decision_gate
+
+            decision_gate = create_decision_gate(state.get("config"))
+        except Exception as exc:
+            log.warning("初始化 System One DecisionGate 失败（已忽略）: %s", exc)
+
         runtime = ChapterRuntime(
             uow=uow,
             enable_line_edit=not budget_mode,
@@ -1315,6 +1323,7 @@ class NovelPipeline:
             obligation_tracker=obligation_tracker,
             brief_validator=brief_validator,
             debt_extractor=debt_extractor,
+            decision_gate=decision_gate,
         )
 
         return {
@@ -1322,6 +1331,7 @@ class NovelPipeline:
             "fm": fm,
             "uow": uow,
             "runtime": runtime,
+            "decision_gate": decision_gate,
             "state": state,
             "outline": outline,
             "total_chapters": total_chapters,
@@ -2165,6 +2175,7 @@ class NovelPipeline:
                     chapter_num=ch_num,
                     chapter_text=chapter_text,
                     chapter_summary=actual_summary or None,
+                    decision_gate=ctx.get("decision_gate"),
                 )
                 if _completed_ms:
                     log.info("Completed milestones at ch%d: %s", ch_num, _completed_ms)

@@ -29,6 +29,21 @@ interface DecisionItem {
   step?: string;
   decision?: string;
   reason?: string;
+  data?: {
+    flagged_spans?: Array<{ paras?: string; axis?: string; prob_yes?: number }>;
+    uncertain_dimensions?: string[];
+    failed_dimensions?: string[];
+    passed_count?: number;
+    total_latency_ms?: number;
+    latency_ms?: number;
+    prob_yes?: number;
+    zone?: string;
+    jev_triage?: {
+      recommended_route?: string;
+      confidence?: number;
+      latency_ms?: number;
+    } | null;
+  };
 }
 
 interface WritersRoomTelemetry {
@@ -262,21 +277,89 @@ export function WritersRoomDrawer({
                 )}
               </section>
 
-              {/* Recent Engine Decisions */}
+              {/* Recent Engine Decisions + System One Radar Badges */}
               <section className="rounded-2xl border border-slate-200 p-4">
-                <div className="mb-2 font-medium text-ink">
-                  近期精修与审稿回流轨迹 ({data.recent_decisions.length})
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="font-medium text-ink">
+                    近期精修、审稿回流与 System One 雷达 ({data.recent_decisions.length})
+                  </span>
                 </div>
                 {data.recent_decisions.length === 0 ? (
                   <p className="text-xs text-slate-400">暂无记录</p>
                 ) : (
-                  <div className="space-y-1.5 text-xs text-slate-600">
-                    {data.recent_decisions.slice(-10).reverse().map((d, idx) => (
-                      <div key={idx} className="rounded-lg bg-slate-50 px-2.5 py-1.5">
-                        <span className="font-medium text-ink">[{d.agent || d.step}]</span>{" "}
-                        {d.decision}
-                      </div>
-                    ))}
+                  <div className="space-y-2 text-xs text-slate-600">
+                    {data.recent_decisions.slice(-12).reverse().map((d, idx) => {
+                      const isGate = Boolean(
+                        d.step?.startsWith("decision_gate") || d.data?.jev_triage
+                      );
+                      const spans = d.data?.flagged_spans ?? [];
+                      const failedDims = d.data?.failed_dimensions ?? [];
+                      const uncDims = d.data?.uncertain_dimensions ?? [];
+                      const jevTriage = d.data?.jev_triage;
+                      const latencyMs =
+                        d.data?.total_latency_ms ?? d.data?.latency_ms ?? jevTriage?.latency_ms;
+                      return (
+                        <div
+                          key={idx}
+                          className={`rounded-xl px-2.5 py-2 ${
+                            isGate
+                              ? "border border-indigo-100 bg-indigo-50/40"
+                              : "bg-slate-50"
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <span className="font-medium text-ink">
+                                [{d.agent || d.step}]
+                              </span>{" "}
+                              {d.decision}
+                            </div>
+                            {typeof latencyMs === "number" && (
+                              <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[10px] text-slate-500 ring-1 ring-slate-200">
+                                {Math.round(latencyMs)}ms
+                              </span>
+                            )}
+                          </div>
+                          {(spans.length > 0 ||
+                            failedDims.length > 0 ||
+                            uncDims.length > 0 ||
+                            jevTriage?.recommended_route) && (
+                            <div className="mt-1.5 flex flex-wrap gap-1">
+                              {spans.map((sp, i) => (
+                                <span
+                                  key={`sp-${i}`}
+                                  className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+                                >
+                                  第{sp.paras}段 · {sp.axis}
+                                </span>
+                              ))}
+                              {failedDims.map((dim) => (
+                                <span
+                                  key={`f-${dim}`}
+                                  className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-700"
+                                >
+                                  高风险:{dim}
+                                </span>
+                              ))}
+                              {uncDims.map((dim) => (
+                                <span
+                                  key={`u-${dim}`}
+                                  className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700 ring-1 ring-amber-200"
+                                >
+                                  重点深查:{dim}
+                                </span>
+                              ))}
+                              {jevTriage?.recommended_route && (
+                                <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                                  Jev路由:{jevTriage.recommended_route} (
+                                  {Math.round((jevTriage.confidence ?? 0) * 100)}%)
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </section>

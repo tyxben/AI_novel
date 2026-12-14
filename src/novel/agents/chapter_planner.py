@@ -541,7 +541,7 @@ class ChapterPlanner:
 
         try:
             response: LLMResponse = self.llm.chat(
-                messages, temperature=0.6, json_mode=True, max_tokens=4500
+                messages, temperature=0.6, json_mode=True, max_tokens=8192
             )
         except Exception as exc:
             log.warning("ChapterPlanner LLM call failed: %s", exc)
@@ -1236,6 +1236,73 @@ def chapter_planner_node(state: dict, config: Optional[RunnableConfig] = None) -
             "errors": errors,
             "completed_nodes": ["chapter_planner"],
         }
+
+    # --- System One（真·Jev）开写前防撞梗门控 ---
+    # 节拍表刚出（~300字）先做一次 ~300ms 的跨章新鲜度判定：
+    # 仅在首轮规划、有近期摘要且高置信判为撞梗（confident_fail）时触发 1 次节拍重规划，
+    # 把套路雷同直接拦在动笔写 3,000 字之前！
+    decision_gate = getattr(runtime, "decision_gate", None) if runtime is not None else None
+    if (
+        decision_gate is not None
+        and not replan_feedback
+        and previous_summaries
+        and hasattr(decision_gate, "check_beat_repetition")
+    ):
+        try:
+            scene_bits = [
+                str(sp.get("summary") or sp.get("goal") or "")[:60]
+                for sp in (proposal.scene_plans or [])[:4]
+                if isinstance(sp, dict)
+            ]
+            beat_digest = f"目标：{proposal.brief.goal or ''}；节拍：{' / '.join(b for b in scene_bits if b)}"
+            recent_for_gate = [
+                {"chapter_number": n, "summary": prev_summary_map[n]}
+                for n in sorted_nums[-5:]
+                if n in prev_summary_map
+            ]
+            rep_dec = decision_gate.check_beat_repetition(beat_digest, recent_for_gate)
+            decisions.append({
+                "agent": "ChapterPlanner",
+                "step": "decision_gate_beat_repetition",
+                "decision": (
+                    f"第{chapter_number}章开写前防撞梗拦截（P(fresh)={rep_dec.prob_yes:.2f}），自动重规划节拍"
+                    if rep_dec.zone == "confident_fail"
+                    else f"第{chapter_number}章开写前新鲜度通过（P(fresh)={rep_dec.prob_yes:.2f}）"
+                ),
+                "reason": f"zone={rep_dec.zone}, latency_ms={rep_dec.latency_ms:.0f}",
+                "data": rep_dec.to_dict(),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+            if rep_dec.zone == "confident_fail":
+                log.info(
+                    "第%d章 System One 开写前拦截撞梗节拍(P(fresh)=%.2f, %.0fms)，触发一次重出节拍",
+                    chapter_number, rep_dec.prob_yes, rep_dec.latency_ms,
+                )
+                try:
+                    retry_proposal = planner.propose_chapter_brief(
+                        novel=novel_data,
+                        volume_number=volume_number,
+                        chapter_number=chapter_number,
+                        chapter_outline=chapter_outline,
+                        previous_tail=prev_tail,
+                        previous_summaries=previous_summaries,
+                        continuity_brief=continuity_brief,
+                        upcoming_outlines=upcoming_outlines,
+                        forbidden_beats=beat_constraints.get("forbidden_beats") or [],
+                        overused_beats=beat_constraints.get("overused_beats") or [],
+                        replan_issues=[
+                            "[pre_write_repetition] System One 节拍预审判定本章节拍与近几章桥段高度雷同，"
+                            "请彻底更换核心场景地点、冲突推进方式与破局手段，确保全新戏码！"
+                        ],
+                        previous_handoff=previous_handoff,
+                        recent_beat_signatures=recent_beat_signatures,
+                    )
+                    if retry_proposal and retry_proposal.scene_plans:
+                        proposal = retry_proposal
+                except Exception as retry_exc:
+                    log.warning("第%d章防撞梗重规划失败，保留原节拍: %s", chapter_number, retry_exc)
+        except Exception as exc:
+            log.warning("第%d章 System One 开写前防撞梗检查异常（已跳过）: %s", chapter_number, exc)
 
     brief = proposal.brief
     scene_plans = proposal.scene_plans

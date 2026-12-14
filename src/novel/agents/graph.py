@@ -178,9 +178,61 @@ def review_triage_node(state: dict, config: Optional[RunnableConfig] = None) -> 
     used_replan = int(replan_counts.get(ch_num, replan_counts.get(str(ch_num), 0)) or 0)
     used_line_edit = int(state.get("line_edit_count") or 0)
     budget_mode = bool(state.get("budget_mode", False))
+    can_replan = used_replan < max_replan
+    can_line_edit = (used_line_edit < max_line_edit) and enable_line_edit and (not budget_mode)
+
+    # --- System One（真·Jev）结构化审稿路由 Choice ---
+    # 仅消费 ~150 tokens 的结构化 issue 列表，在无 high 硬触发但累计多条 medium 问题时
+    # 做出智能仲裁（升级 line_edit 或 replan），避免机械放行带病稿件。
+    jev_triage_data: dict[str, Any] | None = None
+    decision_gate = getattr(runtime, "decision_gate", None) if runtime is not None else None
+    if (
+        decision_gate is not None
+        and hasattr(decision_gate, "route_review_triage")
+        and (can_replan or can_line_edit)
+    ):
+        try:
+            jev_choice = decision_gate.route_review_triage(
+                issues,
+                can_replan=can_replan,
+                can_line_edit=can_line_edit,
+            )
+            jev_route_key = jev_choice.best_option.split("：", 1)[0].split(":", 1)[0].strip().lower()
+            jev_triage_data = {
+                "recommended_route": jev_route_key,
+                "confidence": round(jev_choice.confidence, 4),
+                "latency_ms": round(jev_choice.latency_ms, 1),
+            }
+            # 若规则层无 high 触发，但存在 ≥2 条 medium 级问题且 Jev 高置信建议返工，则采纳智能路由
+            if not buckets["replan_triggers"] and not buckets.get("line_edit_triggers"):
+                med_issues = [
+                    i for i in issues
+                    if isinstance(i, dict) and str(i.get("severity") or "").lower() == "medium"
+                ]
+                if len(med_issues) >= 2:
+                    if jev_route_key == "replan" and can_replan and jev_choice.confidence >= 0.80:
+                        buckets["replan_triggers"] = [
+                            {"type": str(i.get("type") or "logic"), "reason": str(i.get("reason") or "")}
+                            for i in med_issues[:6]
+                        ]
+                        log.info(
+                            "第%d章 System One 审稿路由仲裁升级 replan（%d条medium问题, conf=%.2f, %.0fms）",
+                            ch_num, len(med_issues), jev_choice.confidence, jev_choice.latency_ms,
+                        )
+                    elif jev_route_key == "line_edit" and can_line_edit and jev_choice.confidence >= 0.75:
+                        buckets["line_edit_triggers"] = [
+                            {"type": str(i.get("type") or "prose_register"), "reason": str(i.get("reason") or "")}
+                            for i in med_issues[:6]
+                        ]
+                        log.info(
+                            "第%d章 System One 审稿路由仲裁升级 line_edit（%d条medium问题, conf=%.2f, %.0fms）",
+                            ch_num, len(med_issues), jev_choice.confidence, jev_choice.latency_ms,
+                        )
+        except Exception as exc:
+            log.warning("第%d章 System One 审稿路由异常，回退确定性路由: %s", ch_num, exc)
 
     # --- 分支 1：结构/连续性/跨章重复 high → 图内回流 chapter_planner ---
-    if buckets["replan_triggers"] and used_replan < max_replan:
+    if buckets["replan_triggers"] and can_replan:
         replan_counts.pop(str(ch_num), None)
         replan_counts[ch_num] = used_replan + 1
         feedback_list = [f"[{t['type']}] {t['reason']}" for t in buckets["replan_triggers"][:8]]
@@ -219,6 +271,7 @@ def review_triage_node(state: dict, config: Optional[RunnableConfig] = None) -> 
                     "prose": len(buckets["prose"]),
                     "chapter_structure": len(buckets["chapter_structure"]),
                     "outline": len(buckets["outline"]),
+                    "jev_triage": jev_triage_data,
                 },
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }],
@@ -255,6 +308,7 @@ def review_triage_node(state: dict, config: Optional[RunnableConfig] = None) -> 
                     "prose": len(buckets["prose"]),
                     "chapter_structure": len(buckets["chapter_structure"]),
                     "outline": len(buckets["outline"]),
+                    "jev_triage": jev_triage_data,
                 },
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }],
@@ -303,6 +357,7 @@ def review_triage_node(state: dict, config: Optional[RunnableConfig] = None) -> 
                 "prose": len(buckets["prose"]),
                 "chapter_structure": len(buckets["chapter_structure"]),
                 "outline": len(buckets["outline"]),
+                "jev_triage": jev_triage_data,
             },
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }],

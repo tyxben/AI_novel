@@ -950,7 +950,7 @@ class TestCharacterProfile:
         CharacterProfile(
             name="A",
             gender="男",
-            age=200,
+            age=1_000_000,
             occupation="O",
             appearance=valid_appearance,
             personality=valid_personality,
@@ -968,7 +968,7 @@ class TestCharacterProfile:
             CharacterProfile(
                 name="A",
                 gender="男",
-                age=201,
+                age=1_000_001,
                 occupation="O",
                 appearance=valid_appearance,
                 personality=valid_personality,

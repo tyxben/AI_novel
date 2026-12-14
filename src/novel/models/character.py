@@ -99,7 +99,7 @@ class CharacterProfile(BaseModel):
 
     # 基础属性
     gender: Literal["男", "女", "其他"] = Field(..., description="性别")
-    age: int = Field(..., ge=0, le=200)
+    age: int = Field(..., ge=0, le=1_000_000, description="年龄（支持修仙/玄幻/科幻长寿角色）")
     occupation: str = Field(..., min_length=1)
     role: str = Field(
         "配角", description="角色类型：主角/反派/配角/导师/爱情线等"

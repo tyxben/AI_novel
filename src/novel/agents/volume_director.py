@@ -663,6 +663,7 @@ class VolumeDirector:
         novel: Novel | dict,
         volume_number: int,
         ledger: "LedgerStore | None" = None,
+        file_manager: Any | None = None,
     ) -> VolumeSettlementReport:
         """生成卷结算报告。
 
@@ -701,14 +702,36 @@ class VolumeDirector:
         else:
             start_ch = end_ch = 0
 
-        # 统计本卷实际已写章节数
+        # 统计本卷实际已写章节数：
+        # 1) 优先取 novel_data.chapters（内存或完整导出格式）；
+        # 2) 若 novel.json 不内嵌正文（标准磁盘结构），自动回退读 file_manager 或 outline.chapters.actual_summary。
         chapters_all = novel_data.get("chapters", []) or []
         written = [
             ch for ch in chapters_all
             if isinstance(ch, dict)
             and start_ch <= int(ch.get("chapter_number", 0) or 0) <= end_ch
         ]
-        chapter_count = len(written)
+        written_nums: set[int] = {
+            int(ch.get("chapter_number", 0) or 0) for ch in written
+        }
+        if not written_nums and file_manager is not None and novel_data.get("novel_id"):
+            try:
+                disk_nums = file_manager.list_chapters(str(novel_data["novel_id"])) or []
+                written_nums = {
+                    int(n) for n in disk_nums if start_ch <= int(n) <= end_ch
+                }
+            except Exception as exc:
+                log.warning("settle_volume 读取磁盘章节列表失败: %s", exc)
+        if not written_nums:
+            for ch in outline.get("chapters", []) or []:
+                if not isinstance(ch, dict):
+                    continue
+                cn = int(ch.get("chapter_number", 0) or 0)
+                if start_ch <= cn <= end_ch and (
+                    ch.get("actual_summary") or ch.get("status") == "completed"
+                ):
+                    written_nums.add(cn)
+        chapter_count = len(written_nums)
 
         fulfilled: list[dict] = []
         unfulfilled: list[dict] = []
