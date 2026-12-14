@@ -264,22 +264,119 @@ _PROFESSION_PATTERN = _re.compile(
     r"^(?:收银员|保安|老板|司机|医生|护士|警察|服务员|店员|摊主|老头|中年|年轻)"
 )
 
+# 高置信度纯姓氏集合（严格剔除高频构词字如 边/黎/任/雷/凌/宗/符/金/江/计/许/张/施/毕/索/松/甘/陆/周/卫/齐/顾/莫 等，
+# 避免把“天边青山”“黎明远处”“惊雷震天”“凌青云之志”误判为姓氏漂移）
+_UNAMBIGUOUS_SURNAMES: frozenset[str] = frozenset(
+    "赵孙李吴郑王冯陈褚蒋沈韩杨朱秦尤吕孔曹魏陶姜戚谢邹喻"
+    "柏窦苏潘葛奚范彭韦昌苗凤俞袁柳鲍史唐费廉岑薛贺倪汤滕殷罗"
+    "郝邬傅卞伍卜孟黄穆萧尹姚邵湛汪祁禹狄臧戴宋茅庞熊"
+    "屈项祝董梁杜阮闵季麻贾娄郭梅林刁钟徐邱骆蔡田樊胡霍"
+    "虞柯卢裘缪邓郁杭洪崔龚嵇邢裴荀甄芮储靳汲糜巫焦"
+    "郗栾厉符刘詹束蓟宿蒲邰鄂咸赖卓蔺屠蒙乔胥莘翟谭贡姬冉宰郦雍"
+    "桑桂扈冀晏柴瞿阎慕茹宦廖庾耿寇聂晁勾敖訾阚饶鞠蒯荆竺逯桓"
+)
+
+# 常见 2 字称谓/职衔后缀：避免把“叶长老”“沈公子”“钱掌柜”当成“姓 + 名”
+_HONORIFIC_SUFFIXES: frozenset[str] = frozenset({
+    "长老", "公子", "先生", "掌柜", "师兄", "师姐", "师弟", "师妹", "师父", "师傅",
+    "姑娘", "小姐", "夫人", "大人", "将军", "真君", "真人", "老祖", "掌门", "宗主",
+    "管事", "执事", "长官", "博士", "老板", "经理", "医生", "教授", "局长", "队长",
+    "书记", "主任", "道长", "大师", "前辈", "晚辈", "大侠", "仙子", "仙君", "圣女",
+    "神子", "太子", "王爷", "殿下", "陛下", "少爷", "少主", "门主", "堂主", "阁主",
+    "盟主", "护法", "统领", "侍卫", "账房", "掌事", "楼主", "庄主", "帮主",
+})
+
+
+def fix_surname_drift(
+    text: str,
+    canonical_names: list[str] | set[str],
+    all_known_names: set[str] | None = None,
+) -> str:
+    """安全修复 LLM 偶发的“同名异姓”3 字人名漂移（例如人设为「谢无咎」，正文错写为「姜无咎」）。
+
+    多重防误伤护栏：
+    1. 仅用正式角色本名 ``canonical_names``（不含别名）建索引，跳过以称谓/职衔结尾的名字（如“叶长老”“沈公子”）；
+    2. 仅对该 2 字名在已知角色中唯一时启用（存在同名配角时不自动替换）；
+    3. 必须满足左边界 ``(?<![\\u4e00-\\u9fff])``（前字须为句首/标点/引号/空白），防止截断“天边青山”“惊雷震天”等词；
+    4. 首字须在低歧义纯姓氏表 ``_UNAMBIGUOUS_SURNAMES`` 内，且组合后不在 ``all_known_names`` 中；
+    5. 高置信触发：仅当本名 ``canonical`` 在本章也出现过，或同一漂移名在左边界处出现 ≥2 次时才自动替换；
+       孤立单次命中仅记录 warning，绝不静默误改正常正文。
+    """
+    if not text or not canonical_names:
+        return text
+
+    known_all = set(all_known_names or set()) | set(canonical_names)
+
+    # 统计全部已知 3 字人名（含外部并入的已知人名）对应的 2 字名，防同名异姓真实配角被误合并
+    given_to_all: dict[str, set[str]] = {}
+    for name in known_all:
+        if len(name) == 3 and all("\u4e00" <= ch <= "\u9fff" for ch in name):
+            given = name[1:]
+            if given in _HONORIFIC_SUFFIXES:
+                continue
+            given_to_all.setdefault(given, set()).add(name)
+
+    canonical_set = set(canonical_names)
+    for given, fulls in given_to_all.items():
+        if len(fulls) != 1:
+            continue  # 存在多位同名角色（如兄弟/宗族）时不自动替换
+        canonical = next(iter(fulls))
+        if canonical not in canonical_set:
+            continue  # 仅对正式本名启用，不对 alias 启用
+        canonical_surname = canonical[0]
+        # 严格左边界：前一个字符不能是汉字
+        pattern = _re.compile(rf"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]){_re.escape(given)}")
+        drift_counts: dict[str, int] = {}
+        for m in pattern.finditer(text):
+            surname = m.group(1)
+            candidate = surname + given
+            if surname == canonical_surname or candidate in known_all:
+                continue
+            if surname in _UNAMBIGUOUS_SURNAMES:
+                drift_counts[candidate] = drift_counts.get(candidate, 0) + 1
+
+        canonical_present = canonical in text
+        for drifted, cnt in sorted(drift_counts.items()):
+            if canonical_present or cnt >= 2:
+                # 仅替换满足左边界的出现点
+                replace_pat = _re.compile(rf"(?<![\u4e00-\u9fff]){_re.escape(drifted)}")
+                text = replace_pat.sub(canonical, text)
+                log.warning(
+                    "角色名校验：检测到同名异姓漂移「%s」(x%d, 本名同章=%s) → 已自动校正为「%s」",
+                    drifted,
+                    cnt,
+                    canonical_present,
+                    canonical,
+                )
+            else:
+                log.warning(
+                    "角色名校验：疑似同名异姓漂移「%s」(单次且本名「%s」未在本章出现)，仅告警不自动替换",
+                    drifted,
+                    canonical,
+                )
+    return text
+
 
 def check_character_names(
-    text: str, characters: "list[CharacterProfile]"
+    text: str,
+    characters: "list[CharacterProfile]",
+    extra_known_names: list[str] | set[str] | None = None,
 ) -> str:
     """检测并修复场景文本中的角色名称问题。
 
-    三层校验：
+    四层校验：
     1. 检测占位符（角色A、女学生B、老人C 等），替换为已知角色名
-    2. 扫描对话引语中的未知人名，记录警告
-    3. 检测中文人名模式，发现白名单外的新名字时警告
+    2. 同名异姓漂移安全校正（仅针对正式 3 字本名、严格左边界 + 高置信条件）
+    3. 扫描对话引语中的未知人名，记录警告
+    4. 检测中文人名模式，发现白名单外的新名字时警告
     """
     if not text or not characters:
         return text
 
-    known_names: set[str] = set()
+    canonical_names: list[str] = []
+    known_names: set[str] = set(extra_known_names or ())
     for c in characters:
+        canonical_names.append(c.name)
         known_names.add(c.name)
         if c.alias:
             known_names.update(c.alias)
@@ -308,6 +405,9 @@ def check_character_names(
             if len(candidates) == 1:
                 text = text.replace(ph, candidates[0])
                 log.info("角色名校验：占位符「%s」→「%s」", ph, candidates[0])
+
+    # --- 层1.5: 同名异姓漂移安全校正（仅用正式本名，alias/extra 进白名单保护） ---
+    text = fix_surname_drift(text, canonical_names, all_known_names=known_names)
 
     # --- 层2: 未知人名检测 ---
     matches = _DIALOGUE_NAME_PATTERN.findall(text)
@@ -343,6 +443,7 @@ __all__ = [
     "sanitize_chapter_text",
     "trim_to_hard_cap",
     "dedup_paragraphs",
+    "fix_surname_drift",
     "check_character_names",
     "SYSTEM_UI_PATTERNS",
     "SYSTEM_UI_ALLOWLIST",

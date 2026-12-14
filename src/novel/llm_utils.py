@@ -50,6 +50,11 @@ def get_stage_llm_config(state: dict, stage_key: str) -> dict:
     for key in _STAGE_KEYS:
         llm_cfg.pop(key, None)
 
+    # reasoning_effort=None 表示“未配置、沿用后端默认”（如 MiniMax-M4 默认 low），
+    # 剔除 None 键避免覆盖后端自动默认；显式 "" 或 "medium" 等非 None 值原样透传。
+    if llm_cfg.get("reasoning_effort") is None:
+        llm_cfg.pop("reasoning_effort", None)
+
     if model:
         llm_cfg["model"] = model
 

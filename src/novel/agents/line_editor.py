@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover
 
 from src.llm.llm_client import LLMClient, LLMResponse
 from src.novel.templates.style_presets import get_style
-from src.novel.tools.writer_postprocess import sanitize_chapter_text
+from src.novel.tools.writer_postprocess import fix_surname_drift, sanitize_chapter_text
 from src.novel.utils import count_words
 
 log = logging.getLogger("novel.line_editor")
@@ -36,7 +36,10 @@ _LINE_EDITOR_SYSTEM = """\
 
 【绝对红线 — 严禁违反】
 1. **零剧情篡改**：不得增删任何核心事件、不得改变角色生死/伤势/去向/决定、不得更改任何角色姓名、时间点、地名、数字或章末悬念。
-2. **直出正文**：只输出精修后的完整章节正文，禁止输出任何说明、修改总结、标题前缀、Markdown 代码块或元信息。
+2. **去水不减肉（严禁削干削平）**：
+   - 精修只砍“口水废话、播报腔与重复套话”，**严禁把饱满的感官描写、环境氛围、人物冷幽默反差、高潮慢镜头与旁观者反应镜头删成干瘪的案情纪要**；
+   - **尊重目标风格的段落呼吸**：除快节奏短段爽文外，严禁把中长叙事段切碎成一行一句的电报体或逐行清单；若初稿出现过多过碎电报体或纯问答流水账，应将同镜头内的动作、环境与对话自然融合为流畅中长段，仅在关键转折或高潮落锤处留短段。
+3. **直出正文**：只输出精修后的完整章节正文，禁止输出任何说明、修改总结、标题前缀、Markdown 代码块或元信息。
 
 【精修核心动作】
 1. **去口语化与书面提纯**：
@@ -119,11 +122,24 @@ class LineEditor:
         voice_anchor = _build_voice_anchor(style_name, style_bible)
 
         feedback_block = ""
+        is_immersion_rework = False
         if targeted_feedback:
             items = "\n".join(f"- {fb}" for fb in targeted_feedback[:6])
+            is_immersion_rework = any(
+                k in items
+                for k in ("narrative_immersion", "干瘪", "平淡", "电报体", "感官", "反应镜头", "画面")
+            )
+            enrichment_note = (
+                "\n（本次包含画面沉浸感/叙事干瘪定向回流：在不改变任何既定剧情事实、"
+                "人物去向、数字与章末悬念的前提下，允许为过干的段落补足具象感官细节、"
+                "环境氛围、角色微动作与旁观者反应镜头，并将过碎的电报体合并成有呼吸感的中长段。）\n"
+                if is_immersion_rework
+                else ""
+            )
             feedback_block = (
                 "\n【主编定向修改意见（必须逐条修正）】\n"
                 f"{items}\n"
+                f"{enrichment_note}"
             )
 
         names_block = ""
@@ -150,7 +166,7 @@ class LineEditor:
                     {"role": "system", "content": _LINE_EDITOR_SYSTEM},
                     {"role": "user", "content": user_prompt},
                 ],
-                temperature=0.45,
+                temperature=0.55,
                 json_mode=False,
                 max_tokens=max_tokens,
             )
@@ -171,13 +187,14 @@ class LineEditor:
         if not edited:
             return chapter_text, False, "empty_after_sanitize"
 
-        # 长度安全围栏：[65%, 135%]，避免模型偷偷缩水成摘要或胡乱扩写
+        # 长度安全围栏：常规精修 [65%, 135%]；画面沉浸感补血肉定向回流放宽上限至 150%
+        upper_ratio = 1.50 if is_immersion_rework else 1.35
         edited_words = count_words(edited)
         ratio = edited_words / max(orig_words, 1)
-        if ratio < 0.65 or ratio > 1.35:
+        if ratio < 0.65 or ratio > upper_ratio:
             log.warning(
-                "第%d章 LineEditor 长度比例异常 (%.2f: %d→%d字)，保留初稿",
-                chapter_number, ratio, orig_words, edited_words,
+                "第%d章 LineEditor 长度比例异常 (%.2f: %d→%d字, 上限%.2f)，保留初稿",
+                chapter_number, ratio, orig_words, edited_words, upper_ratio,
             )
             return chapter_text, False, f"length_ratio_out_of_bounds:{ratio:.2f}"
 
@@ -223,11 +240,33 @@ def line_editor_node(state: dict, config: Optional[RunnableConfig] = None) -> di
                 "completed_nodes": ["line_editor"],
             }
 
-    char_names = [
-        c.get("name", "")
-        for c in (state.get("characters") or [])
-        if isinstance(c, dict) and c.get("name")
-    ]
+    char_names: list[str] = []
+    all_known_names: set[str] = set()
+    for c in (state.get("characters") or []):
+        if isinstance(c, dict) and c.get("name"):
+            char_names.append(str(c["name"]))
+            all_known_names.add(str(c["name"]))
+            for al in (c.get("alias") or []):
+                if al:
+                    all_known_names.add(str(al))
+    # 并入节拍表/账本已登记的次要角色名，防止误将合法同名配角改写为主角名
+    beat_sheet = state.get("current_beat_sheet")
+    if isinstance(beat_sheet, dict):
+        for n in (beat_sheet.get("active_characters") or []):
+            if n:
+                all_known_names.add(str(n))
+    ledger = (
+        getattr(runtime, "ledger", None) if runtime is not None else None
+    ) or state.get("ledger_store")
+    if ledger is not None and hasattr(ledger, "snapshot_for_chapter"):
+        try:
+            snap = ledger.snapshot_for_chapter(chapter_number)
+            for a in (snap.get("active_characters") or []):
+                if isinstance(a, dict) and a.get("name"):
+                    all_known_names.add(str(a["name"]))
+        except Exception:
+            pass
+
     editor = LineEditor(llm)
     edited_text, applied, reason = editor.edit_chapter(
         chapter_text,
@@ -237,6 +276,10 @@ def line_editor_node(state: dict, config: Optional[RunnableConfig] = None) -> di
         targeted_feedback=targeted_feedback or None,
         character_names=char_names,
     )
+    if applied and edited_text and char_names:
+        edited_text = fix_surname_drift(
+            edited_text, char_names, all_known_names=all_known_names
+        )
 
     line_edit_count = int(state.get("line_edit_count") or 0)
     if targeted_feedback:

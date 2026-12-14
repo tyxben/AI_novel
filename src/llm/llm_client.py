@@ -38,6 +38,7 @@ _OPENAI_COMPAT_PROVIDERS: dict[str, dict] = {
         "api_key_env": "MINIMAX_API_KEY",
         "model": "MiniMax-M2.5",
         "reasoning_token_overhead": 6000,
+        "max_tokens_ceiling": 32768,
     },
     "zhipu": {
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
@@ -187,7 +188,19 @@ def create_llm_client(config: dict | None = None) -> LLMClient:
                 fallback_config = {
                     k: v
                     for k, v in config.items()
-                    if k not in ("provider", "model", "api_key", "api_key_env", "base_url", "allow_fallback")
+                    if k not in (
+                        "provider",
+                        "model",
+                        "api_key",
+                        "api_key_env",
+                        "base_url",
+                        "allow_fallback",
+                        "reasoning_effort",
+                        "max_tokens_ceiling",
+                        "reasoning_token_overhead",
+                        "fixed_temperature",
+                        "default_headers",
+                    )
                 }
                 fallback_config.update(extra)
                 return _create_for_provider(fallback_provider, fallback_config)

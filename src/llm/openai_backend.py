@@ -26,11 +26,16 @@ def _strip_think_tags(text: str) -> str:
     return cleaned.strip()
 
 
+_VALID_REASONING_EFFORTS: frozenset[str] = frozenset({
+    "minimal", "low", "medium", "high", "xhigh", "max",
+})
+
+
 class OpenAIBackend(LLMClient):
     """基于 OpenAI SDK 的后端，支持 OpenAI 及所有 OpenAI 兼容服务。"""
 
     def __init__(self, config: dict) -> None:
-        self._model = config.get("model", "gpt-4o-mini")
+        self._model = config.get("model") or "gpt-4o-mini"
         self._base_url = config.get("base_url")
         self._api_key_env = config.get("api_key_env", "OPENAI_API_KEY")
         self._default_headers = config.get("default_headers")
@@ -39,6 +44,25 @@ class OpenAIBackend(LLMClient):
         # 若调用方只给 2500~4500 往往被思考过程吃光导致正文空响应或 JSON 截断。
         self._reasoning_token_overhead = int(config.get("reasoning_token_overhead") or 0)
         self._max_tokens_ceiling = int(config.get("max_tokens_ceiling") or 16384)
+        # MiniMax-M4 等自适应推理模型省略 reasoning_effort 时默认走最高档 max，
+        # 极易耗尽 max_tokens 导致正文为空；未显式指定时自动使用 "low" 兼顾质量与稳定性。
+        # 用户显式传 reasoning_effort="" 或 False 时可关闭自动默认。
+        model_lower = (self._model or "").lower()
+        if "reasoning_effort" in config:
+            raw_effort = config.get("reasoning_effort")
+            if raw_effort in (False, "", None):
+                self._reasoning_effort = None
+            else:
+                norm_effort = str(raw_effort).strip().lower()
+                if norm_effort in _VALID_REASONING_EFFORTS:
+                    self._reasoning_effort = norm_effort
+                else:
+                    log.warning("未知 reasoning_effort=%r，忽略该参数", raw_effort)
+                    self._reasoning_effort = None
+        elif "minimax-m4" in model_lower:
+            self._reasoning_effort = "low"
+        else:
+            self._reasoning_effort = None
         self._api_key = config.get("api_key") or get_api_key(self._api_key_env)
         if not self._api_key:
             raise RuntimeError(
@@ -82,15 +106,23 @@ class OpenAIBackend(LLMClient):
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        if self._reasoning_effort:
+            # 通过 extra_body 透传，兼容所有 openai>=1.0 SDK 版本与兼容端点
+            extra_body = dict(kwargs.get("extra_body") or {})
+            extra_body["reasoning_effort"] = self._reasoning_effort
+            kwargs["extra_body"] = extra_body
         if max_tokens is not None:
             eff_max_tokens = max_tokens
             if self._reasoning_token_overhead > 0:
-                eff_max_tokens = min(
-                    self._max_tokens_ceiling,
-                    max_tokens + self._reasoning_token_overhead,
+                eff_max_tokens = max(
+                    max_tokens,
+                    min(
+                        self._max_tokens_ceiling,
+                        max_tokens + self._reasoning_token_overhead,
+                    ),
                 )
             # Newer OpenAI models (gpt-5+, o3+) require max_completion_tokens
-            model = self._model.lower()
+            model = (self._model or "").lower()
             if any(model.startswith(p) for p in ("gpt-5", "o3", "o4")):
                 kwargs["max_completion_tokens"] = eff_max_tokens
             else:

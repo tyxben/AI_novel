@@ -36,6 +36,10 @@ class SceneSummary(BaseModel):
     obstacle: str | None = None
     turn: str | None = None
     exit_state: str | None = None
+    value_shift: str | None = None
+    subtext: str | None = None
+    sensory_anchor: str | None = None
+    reaction_focus: str | None = None
     target_words: int | None = None
     mood: str | None = None
     tension_level: float | None = None

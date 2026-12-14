@@ -590,7 +590,7 @@ class ScriptedFakeLLM:
         dimensions = [
             "pacing", "characterization", "world_consistency", "dialogue",
             "trope_overuse", "transition", "logic", "consistency",
-            "cross_chapter_repetition", "prose_register",
+            "cross_chapter_repetition", "prose_register", "narrative_immersion",
         ]
         return {
             "checklist": [

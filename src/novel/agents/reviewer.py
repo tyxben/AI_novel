@@ -67,7 +67,7 @@ _SYSTEM_PROMPT_TEMPLATE = """你是一位资深小说编辑，正在给一本中
 每条只判 "pass"（是 / 无问题）或 "fail"（否 / 存在问题），
 不要泛泛打分，不要写套话。
 
-检查清单（必须逐项判定，共 10 条）：
+检查清单（必须逐项判定，共 11 条）：
 1. [pacing] 本章主冲突是否有实质推进，而非原地踏步或注水拖沓？
 2. [characterization] 主要角色的言行是否符合其已建立的动机与性格，无性格漂移或配角脸谱化？
 3. [world_consistency] 本章是否未与已建立的世界观/设定矛盾，新引入的元素均有铺垫？
@@ -84,6 +84,7 @@ _SYSTEM_PROMPT_TEMPLATE = """你是一位资深小说编辑，正在给一本中
 9. [cross_chapter_repetition] 本章的桥段/场景/解决手段是否与近几章（见用户消息里的
    近章摘要列表）明显雷同？未提供摘要列表时本条按 pass 处理。
 10. [prose_register] 本章叙述是否保持标准书面文学质感（无过多口语化、口水话、现代网络段子腔、或直白情绪播报）？若口语化/说明文倾向严重，判 fail 且 severity=high。
+11. [narrative_immersion] 本章是否具备画面沉浸感、符合本书风格的段落呼吸与戏剧张力（无违背风格的干瘪电报体碎段、无纯问答流水账、场景有具体感官/物感锚点、高潮转折处有蓄势与情绪/旁观者反应镜头）？若全章干瘪平淡像案情纪要或事件清单，判 fail（严重时 severity=high）。
 
 严格输出 JSON：
 {{
@@ -99,7 +100,7 @@ _SYSTEM_PROMPT_TEMPLATE = """你是一位资深小说编辑，正在给一本中
 }}
 
 要求：
-- checklist 必须覆盖全部 10 项，id 与上面清单一一对应，不得遗漏、不得新增
+- checklist 必须覆盖全部 11 项，id 与上面清单一一对应，不得遗漏、不得新增
 - pass=false 时必须给 evidence（原文引用或一句说明，≤50字）；pass=true 时 evidence 留空
 - severity 仅在 pass=false 时有意义：low|medium|high，拿不准用 medium
 - specific_revisions：有 fail 项时至少 1 条，针对最严重的问题；全部 pass 时可给空数组
@@ -122,6 +123,7 @@ _CHECKLIST_ITEMS: tuple[tuple[int, str, str], ...] = (
     (8, "consistency", "本章是否与前文事实、角色状态、伏笔承诺保持一致"),
     (9, "cross_chapter_repetition", "本章桥段/场景/解决手段是否与近几章明显雷同"),
     (10, "prose_register", "本章叙述是否保持标准书面文学质感（无过多口语化、口水话或直白情绪播报）"),
+    (11, "narrative_immersion", "本章是否具备画面沉浸感、段落呼吸与戏剧张力（非电报体碎段、非纯问答流水账、高潮有蓄势与反应镜头）"),
 )
 
 _CHECKLIST_QUESTION_BY_ID: dict[int, tuple[str, str]] = {

@@ -121,6 +121,12 @@ _SYSTEM_PROMPT = """\
 2. 对比近 5-8 章的「地点/冲突/解决手段」历史表，主动做差异化设计（novelty_requirement：三项至少变换两项，杜绝桥段与解决方式套路化）
 3. 把本章设计为 2-4 个以“因此/但是（Therefore/But）”因果咬合的节拍（scenes），绝不是孤立拼凑的流水账：
    - 每个节拍必须给足 location（明确地点）、time_anchor（明确时间）、pov_character（视角人物）、want（此刻意图）、obstacle（阻碍/变故）、turn（局势转折）、exit_state（留给下一节拍的状态）
+   - **戏剧张力与电影感四件套**（每个节拍必填，防止正文写干写平）：
+     · value_shift：本节拍的价值/情绪极性翻转（如“占优→骤然被动”或“看似僵局→借细节反客为主”）
+     · subtext：台面下的真实算盘（人物表面在谈什么，暗地里真正在试探/施压/隐瞒什么，杜绝纯问答式对白）
+     · sensory_anchor：1-2 个具象感官/物感锚点（光线、声响、气味、器物肌理或环境细节，绝不在真空舞台里推进）
+     · reaction_focus：情绪消化槽（Sequel：主角顶着压力的瞬时权衡或反差心态）或旁观者反应镜头（Reaction Shot：对手微失态、周围人的神态变化）
+   - 至少在 1 个关键转折后留出简短的 Sequel 情绪消化/权衡呼吸，不要全程匀速问答轰炸
 4. 从本章因果自然生出一个具体的章尾钩子（end_hook，不是生硬“突然出现神秘人”）
 
 返回严格 JSON（不要加额外文字）：
@@ -140,6 +146,10 @@ _SYSTEM_PROMPT = """\
       "want": "视角人物本节拍想达成什么",
       "obstacle": "遇到什么意外、阻力或对手反应",
       "turn": "因此/但是引发的局势翻转",
+      "value_shift": "情绪/局势极性翻转（如：被动受制→反客为主）",
+      "subtext": "台面下各方真实意图与试探（如：表面寒暄协商，实则暗探对方底牌）",
+      "sensory_anchor": "本节拍具象物感与环境细节（如：冷雨敲窗、指尖微凉、远处渐近的脚步声）",
+      "reaction_focus": "主角顶压权衡、对手微失态或周围人的神态反应镜头",
       "exit_state": "节拍结束时的局面与人物状态",
       "summary": "一句话概括本节拍核心推进",
       "mood": "蓄力|小爽|大爽|过渡|虐心|反转|日常",
@@ -148,7 +158,7 @@ _SYSTEM_PROMPT = """\
       "narrative_focus": "对话|动作|描写|心理"
     }
   ],
-  "tone_notes": "本章整体书面语感、节奏起伏与情绪克制提示",
+  "tone_notes": "本章整体书面语感、景别/节奏起伏（哪处放慢特写、哪处加快交锋）与情绪反差提示",
   "end_hook": "具体的一句章尾悬念或新代价",
   "end_hook_type": "悬疑|危机|反转|情感|发现"
 }
@@ -338,6 +348,10 @@ class ChapterPlanner:
                     obstacle=s.get("obstacle"),
                     turn=s.get("turn"),
                     exit_state=s.get("exit_state"),
+                    value_shift=s.get("value_shift"),
+                    subtext=s.get("subtext"),
+                    sensory_anchor=s.get("sensory_anchor"),
+                    reaction_focus=s.get("reaction_focus"),
                     target_words=s.get("target_words"),
                     mood=s.get("mood"),
                     tension_level=s.get("tension_level"),
@@ -527,7 +541,7 @@ class ChapterPlanner:
 
         try:
             response: LLMResponse = self.llm.chat(
-                messages, temperature=0.6, json_mode=True, max_tokens=3000
+                messages, temperature=0.6, json_mode=True, max_tokens=4500
             )
         except Exception as exc:
             log.warning("ChapterPlanner LLM call failed: %s", exc)
@@ -677,7 +691,20 @@ class ChapterPlanner:
         return {
             "scene_number": idx + 1,
             "title": scene.title or f"场景{idx + 1}",
+            "location": scene.location or "",
+            "time": scene.time_anchor or "",
+            "time_anchor": scene.time_anchor or "",
+            "pov_character": scene.pov_character or "",
+            "want": scene.want or "",
+            "obstacle": scene.obstacle or "",
+            "turn": scene.turn or "",
+            "exit_state": scene.exit_state or "",
+            "value_shift": scene.value_shift or "",
+            "subtext": scene.subtext or "",
+            "sensory_anchor": scene.sensory_anchor or "",
+            "reaction_focus": scene.reaction_focus or "",
             "summary": scene.summary,
+            "goal": scene.summary,
             "characters_involved": list(scene.characters or []),
             "mood": scene.mood or "蓄力",
             "tension_level": scene.tension_level
@@ -731,6 +758,10 @@ class ChapterPlanner:
                 "obstacle": str(s.get("obstacle") or "").strip(),
                 "turn": str(s.get("turn") or "").strip(),
                 "exit_state": str(s.get("exit_state") or "").strip(),
+                "value_shift": str(s.get("value_shift") or "").strip(),
+                "subtext": str(s.get("subtext") or "").strip(),
+                "sensory_anchor": str(s.get("sensory_anchor") or "").strip(),
+                "reaction_focus": str(s.get("reaction_focus") or "").strip(),
                 "summary": s.get("summary", ""),
                 "goal": s.get("goal") or s.get("summary", ""),
                 "characters_involved": list(s.get("characters_involved") or []),
@@ -942,6 +973,10 @@ def _build_beat_sheet_from_brief(
                 obstacle=str(sp.get("obstacle") or ""),
                 turn=str(sp.get("turn") or ""),
                 exit_state=str(sp.get("exit_state") or ""),
+                value_shift=str(sp.get("value_shift") or ""),
+                subtext=str(sp.get("subtext") or ""),
+                sensory_anchor=str(sp.get("sensory_anchor") or ""),
+                reaction_focus=str(sp.get("reaction_focus") or ""),
                 summary=str(sp.get("summary") or sp.get("goal") or ""),
                 target_words=max(200, int(sp.get("target_words") or 800)),
                 mood=str(sp.get("mood") or "蓄力"),
