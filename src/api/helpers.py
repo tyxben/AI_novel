@@ -58,6 +58,13 @@ def configure_task_queue(db, executor):
     _task_executor = executor
 
 
+def get_task_db():
+    """Return configured TaskDB instance or raise 503."""
+    if _task_db is None:
+        raise HTTPException(503, "Task queue not initialized")
+    return _task_db
+
+
 def extract_api_keys(request) -> dict:
     """Extract API keys from request headers (X-Api-Keys JSON header).
 
@@ -75,7 +82,7 @@ def extract_api_keys(request) -> dict:
             # Only allow known key names
             allowed = {
                 "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY",
-                "SILICONFLOW_API_KEY", "MOONSHOT_API_KEY", "ZHIPU_API_KEY",
+                "SILICONFLOW_API_KEY", "MOONSHOT_API_KEY", "KIMI_CODING_API_KEY", "ZHIPU_API_KEY",
                 "DASHSCOPE_API_KEY",
                 "KLING_API_KEY", "JIMENG_API_KEY", "SEEDANCE_API_KEY",
                 "MINIMAX_API_KEY", "TOGETHER_API_KEY",

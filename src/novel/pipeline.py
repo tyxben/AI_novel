@@ -182,6 +182,33 @@ class NovelPipeline:
     # create_novel
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _extract_clean_title(outline: Any, genre: str, theme: str) -> str:
+        """从大纲或主题中提取干净短书名，避免把 200 字 theme 直接塞进 title。"""
+        import re as _re
+
+        if isinstance(outline, dict):
+            raw_title = str(outline.get("title") or outline.get("novel_title") or "").strip()
+            if raw_title and len(raw_title) <= 30:
+                return raw_title
+
+        theme_str = (theme or "").strip()
+        if theme_str:
+            # 优先提取《书名》
+            m = _re.search(r"《([^》]{1,28})》", theme_str)
+            if m:
+                return m.group(1).strip()
+            # 短 theme 保留原有 "{genre} - {theme}" 格式，兼容既有测试
+            if len(theme_str) <= 24:
+                return f"{genre} - {theme_str}" if genre else theme_str
+            # 长 theme 取首句/冒号前主干并截断至 24 字
+            head = _re.split(r"[：:，,。！？!\n]", theme_str, maxsplit=1)[0].strip()
+            if head:
+                return head[:24]
+            return theme_str[:24]
+
+        return f"{genre}小说" if genre else "未命名小说"
+
     def create_novel(
         self,
         genre: str,
@@ -457,10 +484,13 @@ class NovelPipeline:
         if moods:
             tags.extend(list(moods)[:3])
 
+        # 提取干净短书名：优先大纲 title → theme 中《...》书名 → 短 theme 沿用旧格式 → 首句截断
+        clean_title = self._extract_clean_title(outline, genre, theme)
+
         # Save novel metadata
         novel_data = {
             "novel_id": novel_id,
-            "title": f"{genre} - {theme}",
+            "title": clean_title,
             "genre": genre,
             "theme": theme,
             "target_words": target_words,
@@ -1124,6 +1154,19 @@ class NovelPipeline:
         # Pass writer mode flags into state
         state["budget_mode"] = budget_mode
 
+        # P1-1: 允许已有项目在续跑时继承最新 NovelConfig / config.yaml 中显式设置的快慢模型分层参数
+        if isinstance(state.get("config"), dict) and hasattr(self.config, "llm"):
+            llm_state = dict(state["config"].get("llm") or {})
+            llm_cfg_dump = self.config.llm.model_dump()
+            explicit_fields = getattr(self.config.llm, "model_fields_set", set())
+            for k in ("fast_model", "line_editing", "commit_extraction", "brief_validation", "reasoning_effort"):
+                if k in explicit_fields or llm_cfg_dump.get(k) is not None:
+                    llm_state[k] = llm_cfg_dump.get(k)
+            for k in ("outline_generation", "character_design", "scene_writing", "quality_review", "consistency_check", "style_rewrite"):
+                if k in explicit_fields and llm_cfg_dump.get(k):
+                    llm_state[k] = llm_cfg_dump[k]
+            state["config"] = {**state["config"], "llm": llm_state}
+
         # Initialize chapters_text from existing chapters in state + disk
         # Must happen BEFORE style bible migration which needs chapter text.
         self._init_chapters_text(state, fm, novel_id)
@@ -1216,14 +1259,20 @@ class NovelPipeline:
             from src.novel.tools.brief_validator import BriefValidator
             from src.llm.llm_client import create_llm_client
 
-            llm_config = get_stage_llm_config(state, "quality_review")
-            llm = create_llm_client(llm_config)
+            brief_llm_cfg = get_stage_llm_config(state, "brief_validation")
+            brief_llm = create_llm_client(brief_llm_cfg)
+            commit_llm_cfg = get_stage_llm_config(state, "commit_extraction")
+            commit_llm = (
+                brief_llm
+                if commit_llm_cfg == brief_llm_cfg
+                else create_llm_client(commit_llm_cfg)
+            )
 
             # Use memory's structured_db if available
             obligation_tracker = self._init_obligation_tracker()
 
-            debt_extractor = DebtExtractor(llm)
-            brief_validator = BriefValidator(llm)
+            debt_extractor = DebtExtractor(commit_llm)
+            brief_validator = BriefValidator(brief_llm)
             log.info("Narrative control services initialized")
         except Exception as e:
             log.warning("Narrative control initialization failed (non-critical): %s", e)

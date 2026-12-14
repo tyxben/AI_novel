@@ -104,9 +104,21 @@ class MilestoneTracker:
                 keywords = milestone.verification_criteria
                 if isinstance(keywords, str):
                     keywords = [keywords]
-                is_completed = all(
-                    self._contains_keyword(chapter_text, kw) for kw in keywords
-                )
+                if not keywords:
+                    is_completed = True
+                else:
+                    # 合并正文与章后摘要检索，含否定词防护与同句距离约束，避免假阳性
+                    haystack = f"{chapter_text}\n{chapter_summary}" if chapter_summary else chapter_text
+                    matched_count = sum(
+                        1 for kw in keywords if self._matches_keyword_smart(haystack, kw)
+                    )
+                    if len(keywords) >= 4:
+                        import math
+
+                        # 4+ 关键词允许 ≥75% 命中（如 4 中 3），兼顾措辞微差
+                        is_completed = matched_count >= math.ceil(len(keywords) * 0.75)
+                    else:
+                        is_completed = matched_count == len(keywords)
 
             elif milestone.verification_type == "llm_review":
                 if llm_client is None:
@@ -263,6 +275,46 @@ class MilestoneTracker:
         clean_text = re.sub(r"[^\w\s]", "", text)
         clean_keyword = re.sub(r"[^\w\s]", "", keyword)
         return clean_keyword in clean_text
+
+    _NEGATION_RE = re.compile(
+        r"(?:尚未|没有|未能|未曾|并非|不会|不能|无力|无法|失败|没|未)"
+    )
+
+    @classmethod
+    def _matches_keyword_smart(cls, text: str, keyword: str) -> bool:
+        """精确子串优先（排除紧邻否定词）；对 4+ 字中文复合词允许同句近距双字词根命中。"""
+        if not keyword or not text:
+            return False
+        clean_kw = re.sub(r"[^\w]", "", keyword)
+        if not clean_kw:
+            return True
+
+        sentences = [s.strip() for s in re.split(r"[。！？!?\n；;]+", text) if s.strip()]
+        if not sentences:
+            sentences = [text]
+
+        # 1. 精确子串匹配（需避开紧邻前文 ≤6 字的否定词，如“尚未突破金丹”“未能击败魔尊”）
+        for sent in sentences:
+            clean_sent = re.sub(r"[^\w\s]", "", sent)
+            pos = clean_sent.find(clean_kw)
+            while pos != -1:
+                prefix = clean_sent[max(0, pos - 6):pos]
+                if not cls._NEGATION_RE.search(prefix):
+                    return True
+                pos = clean_sent.find(clean_kw, pos + 1)
+
+        # 2. 对 4+ 字中文复合词，允许首尾双字词根在「同一非否定句」且相距 ≤12 字内共同命中
+        if len(clean_kw) >= 4 and all("\u4e00" <= ch <= "\u9fff" for ch in clean_kw):
+            head, tail = clean_kw[:2], clean_kw[-2:]
+            for sent in sentences:
+                clean_sent = re.sub(r"[^\w\s]", "", sent)
+                if cls._NEGATION_RE.search(clean_sent):
+                    continue
+                h_idx = clean_sent.find(head)
+                t_idx = clean_sent.find(tail, h_idx + len(head)) if h_idx != -1 else -1
+                if h_idx != -1 and t_idx != -1 and (t_idx - h_idx) <= 6:
+                    return True
+        return False
 
     def _get_volume_by_chapter(self, chapter_num: int) -> dict | None:
         """Return the volume dict that contains *chapter_num*."""

@@ -42,6 +42,7 @@ import {
   useUpdateChapterMetadata,
 } from "@/lib/hooks";
 import { PageHeader } from "@/components/layout/page-header";
+import { WritersRoomDrawer } from "@/components/feature/writers-room-drawer";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
 import type { TaskDetail } from "@/lib/types";
@@ -102,6 +103,7 @@ export default function NovelDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
+  const [writersRoomOpen, setWritersRoomOpen] = useState(false);
   const { data: novel, isLoading, isError, error } = useNovel(id);
   const [activeTab, setActiveTab] = useState<
     "overview" | "chapters" | "settings" | "feedback" | "edit" | "agent" | "narrative"
@@ -169,7 +171,20 @@ export default function NovelDetailPage({
             {tab.label}
           </button>
         ))}
+        <button
+          type="button"
+          onClick={() => setWritersRoomOpen(true)}
+          className={tabInactive + " ml-auto border border-slate-200 bg-white"}
+        >
+          <Sparkles className="mr-1.5 inline h-4 w-4 text-accent" />
+          编剧室
+        </button>
       </div>
+      <WritersRoomDrawer
+        novelId={id}
+        open={writersRoomOpen}
+        onClose={() => setWritersRoomOpen(false)}
+      />
 
       <div className={`grid gap-5 px-6 py-4 md:px-8 overflow-hidden ${activeTab === "agent" ? "" : "xl:grid-cols-[minmax(0,1.45fr)_360px]"}`}>
         {/* Left column — CSS display toggle keeps components mounted across tab switches */}

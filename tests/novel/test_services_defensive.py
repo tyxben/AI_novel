@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 from typing import Any
@@ -482,6 +483,10 @@ class TestManageDebtChapterNumber:
 # ---------------------------------------------------------------------------
 
 
+_HAS_CHROMADB = importlib.util.find_spec("chromadb") is not None
+
+
+@pytest.mark.skipif(not _HAS_CHROMADB, reason="chromadb 未安装，跳过 NovelMemory 集成测试")
 class TestNovelMemoryCloseWithoutSave:
     """Verify NovelMemory.close() properly cleans up resources."""
 

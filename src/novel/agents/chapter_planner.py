@@ -1118,6 +1118,52 @@ def chapter_planner_node(state: dict, config: Optional[RunnableConfig] = None) -
     continuity_brief = state.get("continuity_brief", "")
     volume_number = state.get("current_volume") or 1
 
+    # 卷中设定自纠错：仅取「当前卷」前章的高优先级 outline_level_issues（最多 3 条去重摘要），
+    # 避免已结算的旧卷问题继续幽灵般回灌，且安全解析 chapter_number 防止脏数据抛 ValueError。
+    prior_outline_issues: list[dict[str, Any]] = []
+    for it in (state.get("outline_level_issues") or []):
+        if not isinstance(it, dict) or not it.get("reason"):
+            continue
+        if str(it.get("severity") or "").lower() != "high":
+            continue
+        try:
+            it_ch = int(it.get("chapter_number") or 0)
+        except (TypeError, ValueError):
+            continue
+        if it_ch <= 0 or it_ch >= chapter_number:
+            continue
+        it_vol = it.get("volume")
+        if it_vol is not None:
+            try:
+                if int(it_vol) != int(volume_number):
+                    continue
+            except (TypeError, ValueError):
+                pass
+        prior_outline_issues.append(it)
+
+    if prior_outline_issues:
+        dedup_reasons: list[str] = []
+        seen_r: set[str] = set()
+        for it in reversed(prior_outline_issues):
+            key = str(it["reason"])[:60]
+            if key not in seen_r:
+                seen_r.add(key)
+                dedup_reasons.append(
+                    f"- 第{it.get('chapter_number')}章[{it.get('type')}]: {str(it['reason'])[:100]}"
+                )
+            if len(dedup_reasons) >= 3:
+                break
+        if dedup_reasons:
+            reminder = (
+                "【本卷前文设定/一致性提醒（规划时注意自然收口，勿扩大矛盾）】\n"
+                + "\n".join(dedup_reasons)
+            )
+            continuity_brief = (
+                f"{continuity_brief}\n\n{reminder}".strip()
+                if continuity_brief
+                else reminder
+            )
+
     novel_data = state.get("novel_data")
     if not novel_data:
         novel_data = {"characters": state.get("characters") or []}

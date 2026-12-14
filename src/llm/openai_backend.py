@@ -59,7 +59,7 @@ class OpenAIBackend(LLMClient):
                 else:
                     log.warning("未知 reasoning_effort=%r，忽略该参数", raw_effort)
                     self._reasoning_effort = None
-        elif "minimax-m4" in model_lower:
+        elif any(tag in model_lower for tag in ("minimax-m4", "minimax-m3")):
             self._reasoning_effort = "low"
         else:
             self._reasoning_effort = None
@@ -86,14 +86,15 @@ class OpenAIBackend(LLMClient):
             self._client = OpenAI(**kwargs)
         return self._client
 
-    def chat(
+    def _build_chat_kwargs(
         self,
         messages: list[dict],
+        *,
         temperature: float = 0.7,
         json_mode: bool = False,
         max_tokens: int | None = None,
-    ) -> LLMResponse:
-        client = self._get_client()
+        stream: bool = False,
+    ) -> dict:
         eff_temp = (
             float(self._fixed_temperature)
             if self._fixed_temperature is not None
@@ -104,6 +105,8 @@ class OpenAIBackend(LLMClient):
             "temperature": eff_temp,
             "messages": messages,
         }
+        if stream:
+            kwargs["stream"] = True
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
         if self._reasoning_effort:
@@ -127,6 +130,23 @@ class OpenAIBackend(LLMClient):
                 kwargs["max_completion_tokens"] = eff_max_tokens
             else:
                 kwargs["max_tokens"] = eff_max_tokens
+        return kwargs
+
+    def chat(
+        self,
+        messages: list[dict],
+        temperature: float = 0.7,
+        json_mode: bool = False,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        client = self._get_client()
+        kwargs = self._build_chat_kwargs(
+            messages,
+            temperature=temperature,
+            json_mode=json_mode,
+            max_tokens=max_tokens,
+            stream=False,
+        )
 
         try:
             response = client.chat.completions.create(**kwargs)
@@ -150,3 +170,90 @@ class OpenAIBackend(LLMClient):
             usage=usage,
             finish_reason=choice.finish_reason,
         )
+
+    def chat_stream(
+        self,
+        messages: list[dict],
+        temperature: float = 0.7,
+        json_mode: bool = False,
+        max_tokens: int | None = None,
+    ):
+        """流式生成文本块（自动剥离完整/孤立 <think>...</think> 思考段，确保异常包装与连接关闭）。"""
+        client = self._get_client()
+        kwargs = self._build_chat_kwargs(
+            messages,
+            temperature=temperature,
+            json_mode=json_mode,
+            max_tokens=max_tokens,
+            stream=True,
+        )
+
+        try:
+            stream = client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            raise RuntimeError(f"OpenAI 流式 API 调用失败: {exc}") from exc
+
+        in_think = False
+        strip_leading_ws = False
+        buf = ""
+        try:
+            for chunk in stream:
+                if not getattr(chunk, "choices", None):
+                    continue
+                delta = chunk.choices[0].delta
+                piece = getattr(delta, "content", None) or ""
+                if not piece:
+                    continue
+                buf += piece
+                while True:
+                    if in_think:
+                        end_idx = buf.find("</think>")
+                        if end_idx == -1:
+                            buf = buf[-8:] if len(buf) > 8 else buf
+                            break
+                        buf = buf[end_idx + len("</think>"):]
+                        in_think = False
+                        strip_leading_ws = True
+                    else:
+                        # 同时检测孤立 </think>（预填思考模板场景）与完整 <think>
+                        start_idx = buf.find("<think>")
+                        orphan_end = buf.find("</think>")
+                        if orphan_end != -1 and (start_idx == -1 or orphan_end < start_idx):
+                            buf = buf[orphan_end + len("</think>"):]
+                            strip_leading_ws = True
+                            continue
+                        if start_idx == -1:
+                            # 保留尾部最多 8 字符防跨 chunk 截断 "<think>" / "</think>"
+                            if len(buf) > 8:
+                                out_chunk = buf[:-8]
+                                buf = buf[-8:]
+                                if strip_leading_ws:
+                                    out_chunk = out_chunk.lstrip()
+                                    if out_chunk:
+                                        strip_leading_ws = False
+                                if out_chunk:
+                                    yield out_chunk
+                            break
+                        if start_idx > 0:
+                            out_chunk = buf[:start_idx]
+                            if strip_leading_ws:
+                                out_chunk = out_chunk.lstrip()
+                                if out_chunk:
+                                    strip_leading_ws = False
+                            if out_chunk:
+                                yield out_chunk
+                        buf = buf[start_idx + len("<think>"):]
+                        in_think = True
+            if not in_think and buf:
+                out_chunk = buf.lstrip() if strip_leading_ws else buf
+                if out_chunk:
+                    yield out_chunk
+        except Exception as exc:
+            raise RuntimeError(f"OpenAI 流式读取失败: {exc}") from exc
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass

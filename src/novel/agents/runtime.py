@@ -42,15 +42,19 @@ class ChapterRuntime:
         return self.uow.ledger if self.uow is not None else None
 
     def get_llm(self, stage: str, state: dict[str, Any]) -> LLMClient:
-        """按阶段懒创建并缓存 LLMClient，避免单章内重复初始化客户端。"""
-        # line_editing 复用 scene_writing 的模型配置（除非用户在 config 中单独指定）
-        effective_stage = stage
-        cfg = get_stage_llm_config(state, stage)
-        if stage == "line_editing" and not cfg:
-            effective_stage = "scene_writing"
-            cfg = get_stage_llm_config(state, "scene_writing")
+        """按阶段懒创建并缓存 LLMClient，支持快慢模型分层，避免单章内重复初始化客户端。"""
+        import hashlib
 
-        cache_key = f"{effective_stage}:{sorted((cfg or {}).items())}"
+        cfg = get_stage_llm_config(state, stage)
+        # 缓存键对敏感字段（api_key）做哈希脱敏，避免明文密钥出现在内存键或日志中
+        safe_items = []
+        for k, v in sorted((cfg or {}).items()):
+            if "key" in str(k).lower() and v:
+                digest = hashlib.sha256(str(v).encode("utf-8")).hexdigest()[:12]
+                safe_items.append((k, f"sha256:{digest}"))
+            else:
+                safe_items.append((k, repr(v)))
+        cache_key = str(safe_items)
         if cache_key not in self._llm_cache:
             # 通过模块属性动态调用，确保测试 monkeypatch src.llm.llm_client.create_llm_client 生效
             self._llm_cache[cache_key] = _llm_client_mod.create_llm_client(cfg)

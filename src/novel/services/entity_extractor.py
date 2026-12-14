@@ -46,14 +46,27 @@ _ARTIFACT_PATTERNS = [
     ),
 ]
 
-# 匹配名称中可能出现的动词/虚词/介词，说明匹配跨越了词边界
-# 出现在实体名称内部/前部时应截断
+# 匹配名称中可能出现的动词/虚词/介词/纯量词，说明匹配跨越了词边界
+# 严格排除专有名词高频实字（道/无/不/如/破/守/点/盖/浮/落/间/地/散/才/张/于/曾/莫等），
+# 防止把“无极宗”“不周山”“天道宗”“破天剑”“点苍派”截断。
 _BOUNDARY_CHARS = set(
     "了的在到是把被将向从和与有又也都还去来过着"
     "为用做让给叫称使得成跟比按此那这自"
     "持拿握挥举取收放拔抽拉推"  # 手持/手握等动词
     "修炼练习学"  # 修炼/练习/学习
     "出入进回上下开关"  # 方位动词
+    "而但且却即乃则便就仅仍尚已未非勿住得所之似像虽因故"
+    "枚个只条片块座副柄盏根截页册箱份笔轮"
+)
+
+# 仅对“后缀正则匹配”剥离首部残余的纯量词/虚词碎片（不作用在《书名号》匹配上）
+_LEADING_NOISE_CHARS = set(
+    "枚个只条片块座副柄盏根截页册箱份笔轮"
+    "而但且却即乃则便就仅仍尚已未非勿住得所之"
+    "了的在到是把被将向从和与有又也都还去来过着"
+)
+_NUM_QUANT_PREFIX_RE = re.compile(
+    r"^[一二三四五六七八九十百千万两几半多每某各][枚个只条张片块座副柄把盏根截页册箱份笔轮]"
 )
 
 # ---------------------------------------------------------------------------
@@ -73,6 +86,12 @@ _BLACKLIST: set[str] = {
     # 单字扩展（防止两字黑名单遗漏）
     "说道", "心中", "之中", "之上", "之下", "身上", "眼中",
     "手中", "心想", "看着", "笑道", "问道", "听到", "看到",
+    # 泛指普通名词（非专有命名实体，防止知识图谱膨胀脏节点）
+    "办法", "方法", "想法", "说法", "做法", "看法", "无法", "合法", "非法",
+    "手法", "身法", "心法", "阵法", "功法", "法术", "法诀", "法器",
+    "大门", "石门", "木门", "房门", "门口", "山门", "城门", "后门", "前门",
+    "印记", "印痕", "手印", "指印", "脚印", "私印", "官印", "朱印", "封印",
+    "神色", "目光", "眉头", "拳头", "声音", "气息", "身影",
 }
 
 # 纯数字/标点正则
@@ -115,12 +134,14 @@ class RuleBasedExtractor:
             for match in pattern.finditer(text):
                 full = match.group(0)
                 if full.startswith("《"):
-                    # 书名号模式：取括号内的内容 (group 1)
+                    # 书名号模式：取括号内的内容 (group 1)，不做首字噪声剥离
                     name = match.group(1)
+                    valid = bool(name) and self._is_valid(name, check_leading=False)
                 else:
                     # 后缀模式：取完整匹配并清理前缀
                     name = self._clean_name(full)
-                if name and self._is_valid(name):
+                    valid = bool(name) and self._is_valid(name)
+                if valid:
                     entities.append(Entity(
                         canonical_name=name,
                         entity_type=EntityType.SKILL,
@@ -163,7 +184,9 @@ class RuleBasedExtractor:
         需要从右侧的实体后缀反向截取有意义的名词部分。
         策略：找到名称中最后一个边界字符的位置，取其后部分+后缀。
         """
-        # 从后往前扫描，找到最后一个边界字符（动词/助词）的位置
+        # 优先剥离“数词+量词”前缀（如 一枚缺角印 → 缺角印）
+        name = _NUM_QUANT_PREFIX_RE.sub("", name)
+        # 从后往前扫描，找到最后一个边界字符（动词/助词/量词）的位置
         last_boundary = -1
         for i, ch in enumerate(name):
             if ch in _BOUNDARY_CHARS:
@@ -171,14 +194,19 @@ class RuleBasedExtractor:
         # 如果边界字符在前半段（说明前缀包含了非实体内容），截取其后部分
         if last_boundary >= 0 and last_boundary < len(name) - 1:
             name = name[last_boundary + 1:]
+        # 迭代剥离首部残余的量词/虚词/动词碎片（如 枚缺角印 → 缺角印、住法镜 → 法镜）
+        while len(name) > 2 and name[0] in _LEADING_NOISE_CHARS:
+            name = name[1:]
         return name
 
     @staticmethod
-    def _is_valid(name: str) -> bool:
-        """过滤无效实体（常用词、代词、过短/过长）"""
+    def _is_valid(name: str, *, check_leading: bool = True) -> bool:
+        """过滤无效实体（常用词、代词、过短/过长、量词/虚词残片）"""
         if name in _BLACKLIST:
             return False
         if len(name) < 2 or len(name) > 8:
+            return False
+        if check_leading and name[0] in _LEADING_NOISE_CHARS:
             return False
         if _INVALID_RE.fullmatch(name):
             return False

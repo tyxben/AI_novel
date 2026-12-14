@@ -110,4 +110,7 @@ markers = [
     "regression: cross-genre regression tests (slow, real LLM)",
     "signature: Agent signature compatibility checks (fast, no LLM)",
     "no_stub_pa_outline: skip tests/novel conftest's ProjectArchitect/create_llm_client autouse stub",
+    "novel: novel generation subsystem tests",
+    "video: video generation subsystem tests",
+    "api: FastAPI and task queue endpoint tests",
 ]

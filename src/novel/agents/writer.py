@@ -111,6 +111,13 @@ _CINEMATIC_NARRATIVE_CRAFT_SHORT_PARA = (
     "3. **潜台词与角色锋芒**：角色对话带立场交锋、嘲讽或试探，按身份区分口吻；每个场景至少嵌入 2 种具体感官细节，杜绝真空舞台。\n"
 )
 
+def _narrative_craft_for_style(style_name: str) -> str:
+    """按风格预设返回对应的电影级叙事指导（爽文/校园轻小说保短段节奏，其余用中长段呼吸）。"""
+    if style_name in ("webnovel.shuangwen", "light_novel.campus"):
+        return _CINEMATIC_NARRATIVE_CRAFT_SHORT_PARA
+    return _CINEMATIC_NARRATIVE_CRAFT
+
+
 _CRAFT_QUALITY = (
     "【写作质量要求 — 必须遵守】\n"
     "1. **展示而非陈述（Show Don't Tell）**：\n"
@@ -967,11 +974,7 @@ class Writer:
         )
 
         is_short_para_style = style_name in ("webnovel.shuangwen", "light_novel.campus")
-        narrative_craft_block = (
-            _CINEMATIC_NARRATIVE_CRAFT_SHORT_PARA
-            if is_short_para_style
-            else _CINEMATIC_NARRATIVE_CRAFT
-        )
+        narrative_craft_block = _narrative_craft_for_style(style_name)
 
         system_prompt = (
             f"{voice_block}\n\n"
@@ -1067,7 +1070,19 @@ class Writer:
                     loc = sp.get("location") or ""
                     tm = sp.get("time_anchor") or sp.get("time") or ""
                     g = sp.get("summary") or sp.get("goal") or ""
-                    fallback_lines.append(f"  节拍{idx}（{tm} {loc}）：{g}")
+                    line = f"  节拍{idx}（{tm} {loc}）：{g}"
+                    extras = []
+                    if sp.get("value_shift"):
+                        extras.append(f"价值翻转:{sp['value_shift']}")
+                    if sp.get("subtext"):
+                        extras.append(f"潜台词:{sp['subtext']}")
+                    if sp.get("sensory_anchor"):
+                        extras.append(f"感官:{sp['sensory_anchor']}")
+                    if sp.get("reaction_focus"):
+                        extras.append(f"反应:{sp['reaction_focus']}")
+                    if extras:
+                        line += " | " + "；".join(extras)
+                    fallback_lines.append(line)
             user_sections.append("\n".join(fallback_lines))
 
         # 精简后的债务与反馈补充（continuity_brief 已置于 system_prompt，避免重复塞入）
@@ -1153,7 +1168,8 @@ class Writer:
 
         system_prompt = (
             f"{style}\n\n"
-            f"你是一位专业小说写手，需要根据反馈意见重写以下场景。\n\n"
+            f"你是一位专业小说写手，需要根据反馈意见重写以下场景。\n"
+            f"保持符合风格的段落呼吸与感官画面感，避免干瘪问答流水账。\n\n"
             f"{_ANTI_AI_FLAVOR}"
         )
 
@@ -1265,6 +1281,7 @@ class Writer:
                 f"- 本章 {soft_floor}-{hard_cap} 字（含标点），上限 {hard_cap} 字是硬线\n"
                 f"- 分 {para_min}-{para_max} 段，输出前心算总字数，超出必须删减\n\n"
                 f"【角色档案】\n{char_desc}\n\n"
+                f"{_narrative_craft_for_style(style_name)}\n"
                 f"{_CRAFT_QUALITY}\n"
                 f"{_ANTI_AI_FLAVOR}"
             )

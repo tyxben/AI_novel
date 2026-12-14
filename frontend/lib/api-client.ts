@@ -57,6 +57,8 @@ function getStoredApiKeys(): string {
       "OPENAI_API_KEY",
       "SILICONFLOW_API_KEY",
       "DASHSCOPE_API_KEY",
+      "MINIMAX_API_KEY",
+      "KIMI_CODING_API_KEY",
     ];
     for (const envKey of envKeys) {
       const val = settings?.[envKey];
