@@ -754,3 +754,374 @@ def test_reviewer_node_prefers_runtime_brief_validator(monkeypatch):
     assert any(it.get("type") == "brief_fulfillment" for it in issues)
 
 
+def test_surname_drift_fixes_real_drift_and_preserves_counterexamples():
+    """P0-1 & P1-1: 同名异姓校正只修高置信真漂移，绝不误伤别名、称谓或正常汉语词语，且 LineEditor 节点同步复检。"""
+    from unittest.mock import MagicMock
+    from src.novel.agents.line_editor import line_editor_node
+    from src.novel.models.character import CharacterProfile
+    from src.novel.tools.writer_postprocess import check_character_names, fix_surname_drift
+
+    def _mk_char(name: str, alias: list[str] | None = None) -> CharacterProfile:
+        return CharacterProfile(
+            name=name,
+            alias=alias or [],
+            gender="男",
+            age=35,
+            occupation="修士",
+            appearance={
+                "height": "178cm",
+                "build": "清癯",
+                "hair": "束发",
+                "eyes": "冷峻",
+                "clothing_style": "青袍",
+            },
+            personality={
+                "traits": ["冷静", "克制", "多疑"],
+                "core_belief": "契约至上",
+                "motivation": "维护宗门利益",
+                "flaw": "轻敌",
+                "speech_style": "简练",
+                "catchphrases": [],
+            },
+        )
+
+    # 反例 1: 3 字别名含称谓（叶长老/沈公子/钱掌柜）绝不能误改其他角色的称谓
+    alias_chars = [
+        _mk_char("叶知秋", alias=["叶长老"]),
+        _mk_char("沈砚", alias=["沈公子"]),
+        _mk_char("钱多", alias=["钱掌柜"]),
+    ]
+    honorific_text = "陈长老与李长老对视一眼，赵公子冷笑，王掌柜赔笑。"
+    assert check_character_names(honorific_text, alias_chars) == honorific_text
+
+    # 反例 2-6: 高频构词字与无左边界词组绝不能被误改
+    idiom_cases = [
+        (_mk_char("叶青山"), "天边青山如黛，远山含雾。"),
+        (_mk_char("沈明远"), "黎明远处的天际泛起鱼肚白。"),
+        (_mk_char("李逍遥"), "天地任逍遥，何必拘泥俗礼。"),
+        (_mk_char("霍震天"), "一声惊雷震天，雨幕倾盆而下。"),
+        (_mk_char("陆青云"), "凌青云之志，终须脚踏实地。"),
+    ]
+    for char, text in idiom_cases:
+        assert check_character_names(text, [char]) == text, f"不应误改: {text}"
+
+    # 反例 7: 存在两位同名角色时不自动替换；普通词“并无咎”不误伤
+    chars = [_mk_char("谢无咎"), _mk_char("陆明远"), _mk_char("周明远")]
+    assert "并无咎责" in check_character_names("此事并无咎责，谢无咎亦点头。", chars)
+    assert "陈明远" in check_character_names("陈明远与陆明远同行。", chars)
+
+    # 反例 8: 孤立单次出现且本名不在本章出现时，只告警不静默替换
+    isolated = "三垣票号代理人，姜无咎。"
+    assert check_character_names(isolated, chars) == isolated
+
+    # 正例 1: 本名同章出现 + 左边界合法 → 校正漂移名
+    drift_with_canonical = "谢无咎立在碑前。碑文末行却写着：姜无咎。并无咎责之意。"
+    fixed1 = check_character_names(drift_with_canonical, chars)
+    assert "姜无咎" not in fixed1
+    assert fixed1.count("谢无咎") == 2
+    assert "并无咎责" in fixed1
+
+    # 正例 2: 本名未在本章出现，但同一漂移名在左边界处出现 ≥2 次 → 校正
+    drift_repeated = "“姜无咎经手。”众人望去，姜无咎却已拂袖而去。"
+    fixed2 = fix_surname_drift(drift_repeated, ["谢无咎"])
+    assert "姜无咎" not in fixed2
+    assert fixed2.count("谢无咎") == 2
+
+    # P1-1: line_editor_node 精修后也执行同名异姓校验，且保护账本中已登记配角
+    draft_text = "谢无咎站在山门石阶上，风吹动他青色道袍的下摆，周围众人屏息注视着那道泛着冷光的查封法旨。" * 5
+    edited_with_drift = "谢无咎站在山门石阶上，“姜无咎”却忽然冷笑出声，风吹动他青色道袍的下摆，众人屏息注视法旨。" * 5
+    fake_llm = _StaticLLM(edited_with_drift)
+    rt = MagicMock()
+    rt.enable_line_edit = True
+    rt.get_llm.return_value = fake_llm
+    rt.ledger = None
+    out = line_editor_node(
+        {
+            "current_chapter": 1,
+            "current_chapter_text": draft_text,
+            "characters": [{"name": "谢无咎"}],
+            "style_name": "wuxia.modern",
+        },
+        config={"configurable": {"runtime": rt}},
+    )
+    assert "姜无咎" not in out["current_chapter_text"]
+    assert "谢无咎" in out["current_chapter_text"]
+
+
+def test_openai_backend_minimax_m4_reasoning_effort_and_ceiling(monkeypatch):
+    """P1-5 & P2-4/5/6/7: MiniMax-M4 默认 low（via extra_body）、显式覆盖/关闭、前缀模型、model=None、ceiling 与 fallback 清参。"""
+    from unittest.mock import MagicMock
+    from src.llm import llm_client as lc_mod
+    from src.llm.openai_backend import OpenAIBackend
+    from src.novel.config import LLMConfig, NovelConfig
+    from src.novel.llm_utils import get_stage_llm_config
+
+    def _run_chat(backend: OpenAIBackend, max_tokens: int | None = 2000) -> dict:
+        captured: dict = {}
+        fake_client = MagicMock()
+        fake_choice = MagicMock()
+        fake_choice.message.content = "ok"
+        fake_choice.finish_reason = "stop"
+        fake_resp = MagicMock(choices=[fake_choice], model=backend._model, usage=None)
+
+        def _create(**kw):
+            captured.update(kw)
+            return fake_resp
+
+        fake_client.chat.completions.create.side_effect = _create
+        backend._client = fake_client
+        backend.chat([{"role": "user", "content": "hi"}], max_tokens=max_tokens)
+        return captured
+
+    # 1. MiniMax-M4 默认 reasoning_effort="low" 通过 extra_body 传递（兼容旧版 openai SDK）
+    b_m4 = OpenAIBackend({"model": "MiniMax-M4", "api_key": "test", "reasoning_token_overhead": 6000, "max_tokens_ceiling": 32768})
+    kw = _run_chat(b_m4, max_tokens=8192)
+    assert "reasoning_effort" not in kw
+    assert kw["extra_body"]["reasoning_effort"] == "low"
+    assert kw["max_tokens"] == 14192
+
+    # 2. 带前缀模型名同样命中（如 MiniMaxAI/MiniMax-M4）
+    b_pref = OpenAIBackend({"model": "MiniMaxAI/MiniMax-M4", "api_key": "test"})
+    assert _run_chat(b_pref)["extra_body"]["reasoning_effort"] == "low"
+
+    # 3. 显式覆盖与显式空串关闭
+    b_med = OpenAIBackend({"model": "MiniMax-M4", "api_key": "test", "reasoning_effort": " MEDIUM "})
+    assert _run_chat(b_med)["extra_body"]["reasoning_effort"] == "medium"
+
+    b_off = OpenAIBackend({"model": "MiniMax-M4", "api_key": "test", "reasoning_effort": ""})
+    assert "extra_body" not in _run_chat(b_off)
+
+    # 4. 非 M4 模型不传 reasoning_effort；model=None 不抛 AttributeError
+    b_other = OpenAIBackend({"model": "MiniMax-M2.5", "api_key": "test"})
+    assert "extra_body" not in _run_chat(b_other)
+
+    b_none = OpenAIBackend({"model": None, "api_key": "test"})
+    assert b_none._model == "gpt-4o-mini"
+    assert "extra_body" not in _run_chat(b_none)
+
+    # 5. 调用方 max_tokens 大于 ceiling 时不会被反向压低
+    b_ceil = OpenAIBackend({"model": "MiniMax-M4", "api_key": "test", "reasoning_token_overhead": 6000, "max_tokens_ceiling": 10000})
+    assert _run_chat(b_ceil, max_tokens=12000)["max_tokens"] == 12000
+
+    # 6. NovelConfig.llm.reasoning_effort 透传：None 不写入（保留 M4 自动 low），显式值原样透传
+    cfg_default = NovelConfig(llm=LLMConfig(scene_writing="MiniMax-M4")).model_dump()
+    stage_default = get_stage_llm_config({"config": cfg_default}, "scene_writing")
+    assert "reasoning_effort" not in stage_default
+
+    cfg_explicit = NovelConfig(llm=LLMConfig(scene_writing="MiniMax-M4", reasoning_effort="")).model_dump()
+    stage_off = get_stage_llm_config({"config": cfg_explicit}, "scene_writing")
+    assert stage_off["reasoning_effort"] == ""
+
+    # 7. allow_fallback=True 切换 provider 时剥离 minimax 专属参数
+    seen_fallback_cfg: dict = {}
+
+    def _fake_create(provider: str, cfg: dict):
+        if provider == "minimax":
+            raise RuntimeError("missing minimax key")
+        seen_fallback_cfg.update(cfg)
+        return _StaticLLM("ok")
+
+    monkeypatch.setattr(lc_mod, "_create_for_provider", _fake_create)
+    monkeypatch.setattr(lc_mod, "_detect_provider", lambda: ("deepseek", {}))
+    lc_mod.create_llm_client({
+        "provider": "minimax",
+        "model": "MiniMax-M4",
+        "reasoning_effort": "low",
+        "max_tokens_ceiling": 32768,
+        "reasoning_token_overhead": 6000,
+        "allow_fallback": True,
+    })
+    for key in ("reasoning_effort", "max_tokens_ceiling", "reasoning_token_overhead"):
+        assert key not in seen_fallback_cfg
+
+
+def test_chapter_commit_extractor_retry_merges_and_isolates_normalize(monkeypatch):
+    """P1-6: 重试时合并首次账本增量、二次失败回退首次结果、_normalize 异常与 RuntimeError 不触发二次调用。"""
+    import pytest
+    from src.novel.services.chapter_commit_extractor import ChapterCommitExtractor
+
+    class _SeqLLM:
+        def __init__(self, items):
+            self.items = list(items)
+            self.calls = 0
+
+        def chat(self, messages, **kwargs):
+            idx = min(self.calls, len(self.items) - 1)
+            self.calls += 1
+            item = self.items[idx]
+            if isinstance(item, Exception):
+                raise item
+            return LLMResponse(content=item, model="fake")
+
+    # 1. 首次缺时空锚点但有 ledger_changes，二次补齐 handoff 但丢了 ledger_changes → 合并两者
+    llm1 = _SeqLLM([
+        '{"handoff": {"end_time": "", "end_location": "", "chapter_summary": "首轮"}, '
+        '"beat_signature": {}, "ledger_changes": {"world_updates": [{"type": "new_location", "name": "青萍山"}]}}',
+        '{"handoff": {"end_time": "戌初", "end_location": "晒谷场", "unresolved_moment": "降级函悬空", "chapter_summary": "债权人夜会"}, '
+        '"beat_signature": {"beats": ["公开对账"], "scene_type": "对话"}, "ledger_changes": {}}',
+    ])
+    out1 = ChapterCommitExtractor(llm=llm1).extract(
+        chapter_text="戌初晒谷场对账正文" * 20, chapter_number=3, title="债权人夜会"
+    )
+    assert llm1.calls == 2
+    assert out1["handoff"]["end_location"] == "晒谷场"
+    assert out1["handoff"]["end_time"] == "戌初"
+    assert out1["ledger_changes"]["world_updates"][0]["name"] == "青萍山"
+
+    # 2. 第二次调用返回坏 JSON 时回退到第一次有效结果（不丢首次账本）
+    llm2 = _SeqLLM([
+        '{"handoff": {"end_time": "", "end_location": "", "chapter_summary": "首轮摘要"}, '
+        '"beat_signature": {"beats": ["公开对账"]}, "ledger_changes": {"world_updates": [{"name": "旧档库"}]}}',
+        "NOT VALID JSON {{{",
+    ])
+    out2 = ChapterCommitExtractor(llm=llm2).extract(
+        chapter_text="旧档库正文" * 20, chapter_number=2, title="旧档库"
+    )
+    assert llm2.calls == 2
+    assert out2["handoff"]["chapter_summary"] == "首轮摘要"
+    assert out2["ledger_changes"]["world_updates"][0]["name"] == "旧档库"
+
+    # 3. _normalize 抛异常时不重复调用 LLM（通过 extract 降级到规则提取，只调 1 次 LLM）
+    llm3 = _SeqLLM([
+        '{"handoff": {"end_time": "午初", "end_location": "账房", "chapter_summary": "ok"}, "beat_signature": {}, "ledger_changes": {}}'
+    ])
+    ext3 = ChapterCommitExtractor(llm=llm3)
+    monkeypatch.setattr(ext3, "_normalize", lambda *a, **kw: (_ for _ in ()).throw(ValueError("norm boom")))
+    out3 = ext3.extract(chapter_text="午初账房正文" * 20, chapter_number=1, title="账房")
+    assert llm3.calls == 1
+    assert out3["handoff"]["chapter_number"] == 1
+
+    # 4. 底层 RuntimeError（鉴权/超时/400）不重试，直接降级（只调 1 次 LLM）
+    llm4 = _SeqLLM([RuntimeError("OpenAI API 调用失败: 401")])
+    out4 = ChapterCommitExtractor(llm=llm4).extract(
+        chapter_text="正文" * 20, chapter_number=1, title="测试"
+    )
+    assert llm4.calls == 1
+    assert out4["handoff"]["chapter_number"] == 1
+
+
+def test_reviewer_11_item_checklist_and_narrative_immersion_line_edit():
+    """P1-2 & P1-3: Reviewer 11 项清单解析与缺失兼容、narrative_immersion 路由与 LineEditor 1.5x 上限。"""
+    import json
+    from src.novel.agents.line_editor import LineEditor
+    from src.novel.agents.reviewer import Reviewer, _CHECKLIST_ITEMS
+    from src.novel.models.critique_result import triage_issues
+
+    assert len(_CHECKLIST_ITEMS) == 11
+    assert _CHECKLIST_ITEMS[-1][1] == "narrative_immersion"
+
+    # 1. 第 11 项 fail (high) 正确产出 CritiqueIssue 并命中 line_edit_triggers
+    payload_11 = {
+        "checklist": [
+            {"id": i, "dimension": dim, "pass": dim != "narrative_immersion",
+             "severity": "high" if dim == "narrative_immersion" else "low",
+             "evidence": "全篇电报体碎段、缺感官描写" if dim == "narrative_immersion" else ""}
+            for i, dim, _ in _CHECKLIST_ITEMS
+        ],
+        "strengths": ["逻辑清晰"],
+        "specific_revisions": [],
+        "overall_assessment": "偏平淡",
+    }
+    rev = Reviewer(_StaticLLM(json.dumps(payload_11, ensure_ascii=False)))
+    res = rev.review("正文内容" * 30, chapter_number=1)
+    triaged = triage_issues(res.issues)
+    assert len(triaged["line_edit_triggers"]) == 1
+    assert triaged["line_edit_triggers"][0]["type"] == "narrative_immersion"
+
+    # 2. 旧版只返回 10 项 checklist 时向后兼容不报错、缺失第 11 项默认 pass
+    payload_10 = {
+        "checklist": [
+            {"id": i, "dimension": dim, "pass": True, "evidence": ""}
+            for i, dim, _ in _CHECKLIST_ITEMS[:10]
+        ],
+        "strengths": ["ok"],
+        "specific_revisions": [],
+        "overall_assessment": "ok",
+    }
+    res10 = Reviewer(_StaticLLM(json.dumps(payload_10, ensure_ascii=False))).review("正文内容" * 30, chapter_number=1)
+    assert res10.issues == []
+
+    # 3. LineEditor 收到 narrative_immersion 定向回流时，1.42x 扩写被放行（常规模式 1.35x 会拒绝）
+    base = "山门晨雾未散，查封法旨已悬在石阶上方。" * 20  # 360 字
+    enriched = base + ("檐角积雨顺着石阶滴落，外门弟子抱着药篓后退半步，指节泛白。" * 5)  # ~1.42x
+    ed_normal = LineEditor(_StaticLLM(enriched))
+    _, applied_norm, reason_norm = ed_normal.edit_chapter(base, chapter_number=1)
+    assert applied_norm is False
+    assert "length_ratio_out_of_bounds" in reason_norm
+
+    ed_immersion = LineEditor(_StaticLLM(enriched))
+    out_imm, applied_imm, _ = ed_immersion.edit_chapter(
+        base,
+        chapter_number=1,
+        targeted_feedback=["[narrative_immersion] 全章偏干瘪，缺少感官细节与旁观者反应镜头"],
+    )
+    assert applied_imm is True
+    assert len(out_imm) > len(base)
+
+
+def test_chapter_planner_craft_fields_passthrough_and_update_brief():
+    """P1-4, P1-7 & P2-1: _validate_scenes / _build_beat_sheet_from_brief / update_chapter_brief 全链路透传与 None 兼容。"""
+    from src.novel.agents.chapter_planner import ChapterPlanner, _build_beat_sheet_from_brief
+    from src.novel.models.chapter_brief import ChapterBrief, SceneSummary
+
+    raw_scenes = [
+        {
+            "scene_number": 1,
+            "title": "风雪对峙",
+            "location": "客栈大堂",
+            "time_anchor": "亥时初",
+            "pov_character": "沈砚",
+            "characters_involved": ["沈砚", "谢无咎"],
+            "want": "试探对方真实底牌",
+            "obstacle": "对方亮出官印施压",
+            "turn": "主角反指印文瑕疵",
+            "value_shift": "被动受制→反客为主",
+            "subtext": "表面谈程序，实则逼对方暴露幕后委托方",
+            "sensory_anchor": "冷雨敲窗、指尖微凉、灯芯爆花",
+            "reaction_focus": "掌柜手顿在算盘上，周围茶客骤然安静",
+            "exit_state": "对手被迫暂退",
+            "summary": "大堂试探与反制",
+            "mood": "反转",
+            "target_words": 1000,
+        },
+        {
+            # 缺失/None 戏剧字段应安全降级为空串
+            "scene_number": 2,
+            "title": "旧案复核",
+            "location": "后院书房",
+            "time_anchor": "亥时三刻",
+            "value_shift": None,
+            "subtext": None,
+            "summary": "核对账册",
+        },
+    ]
+    validated = ChapterPlanner._validate_scenes(raw_scenes, total_words=2400)
+    assert validated[0]["value_shift"] == "被动受制→反客为主"
+    assert validated[0]["sensory_anchor"] == "冷雨敲窗、指尖微凉、灯芯爆花"
+    assert validated[1]["value_shift"] == ""
+    assert validated[1]["subtext"] == ""
+
+    brief = ChapterBrief(
+        chapter_number=1,
+        goal="撬开第一道缺口",
+        scenes=[SceneSummary(**{k: v for k, v in s.items() if k in SceneSummary.model_fields}) for s in validated],
+    )
+    sheet = _build_beat_sheet_from_brief(brief, validated, "风雪对峙")
+    rendered = sheet.format_for_writer()
+    assert "情绪/价值翻转：被动受制→反客为主" in rendered
+    assert "潜台词博弈：表面谈程序" in rendered
+    assert "感官/物感锚点：冷雨敲窗" in rendered
+    assert "情绪消化/反应镜头：掌柜手顿在算盘上" in rendered
+
+    # update_chapter_brief / _scene_summary_to_plan_dict 不再丢弃 location/want/戏剧四件套
+    planner = ChapterPlanner(None)
+    proposal = planner.update_chapter_brief(brief, {"goal": "更新后的目标"})
+    sp0 = proposal.scene_plans[0]
+    assert sp0["location"] == "客栈大堂"
+    assert sp0["want"] == "试探对方真实底牌"
+    assert sp0["value_shift"] == "被动受制→反客为主"
+    assert sp0["reaction_focus"] == "掌柜手顿在算盘上，周围茶客骤然安静"
+
+
+
+

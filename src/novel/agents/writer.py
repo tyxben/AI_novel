@@ -88,6 +88,29 @@ _CHARACTER_NAME_LOCK = (
 # 正面写作指导（提升文笔质量、细节和逻辑）
 # ---------------------------------------------------------------------------
 
+_CINEMATIC_NARRATIVE_CRAFT = (
+    "【电影级叙事质感、节奏起伏与画面血肉 — 必须落实】\n"
+    "1. **段落呼吸与景别节奏（严禁把叙事写成干瘪清单）**：\n"
+    "   - 常规场景铺陈、感官氛围与心理博弈使用 60–150 字的中长段，将动作、环境质感与人物反应揉进同一镜头；\n"
+    "   - 严禁把条款、线索或事件写成逐行报账的项目清单，也不要连续 4 段以上一行一句的干瘪电报体（信息应融入人物动作、神态与交锋中）；\n"
+    "   - 仅在骤然反转、关键落锤或窒息留白的瞬间使用单句短段制造视听冲击。\n"
+    "2. **高潮慢镜头与蓄势起伏（Scene → Sequel 交替）**：\n"
+    "   - 不可从头到尾匀速平推；每章至少 1–2 个核心转折点必须经历「蓄势压迫 → 细节特写（呼吸、视线、器物微响）→ 破局反转 → 反应与余韵」；\n"
+    "   - 在重大压力或变故后，给视角人物留出 1–2 段贴身内心权衡与赌注盘算（Sequel），让读者切身感到风险、人物体温与性格锋芒，绝不把人物写成毫无波澜的播报机器。\n"
+    "3. **潜台词交锋（严禁一问一答流水账）**：\n"
+    "   - 角色不会老老实实直白问答；对话要带立场试探、身份压迫、反讽、打断、回避或反客为主，并在台词间穿插契合情境的微动作传递言外之意。\n"
+    "4. **具象物感与旁观者反应镜头（Reaction Shot）**：\n"
+    "   - 每个场景至少落地 2 种具体感官质感（光影温度、气味、材质触感、远近声响），让人物与真实器物/环境互动，杜绝真空舞台；\n"
+    "   - 高潮交锋时，善用周围人物、下属或旁观者的神态变化、姿态异动或瞬间沉默来侧面烘托冲击力，代替空洞的情绪宣告。\n"
+)
+
+_CINEMATIC_NARRATIVE_CRAFT_SHORT_PARA = (
+    "【快节奏叙事质感与画面血肉 — 必须落实】\n"
+    "1. **保持明快段落节奏，但拒绝干瘪事件流水账**：允许使用短促有力的段落推进爽点，但不能把场景写成纯问答机或干巴巴的项目清单，关键动作必须伴随画面细节与物理反馈。\n"
+    "2. **蓄势→反转→余韵**：每章高潮前需给足压迫感，反转落锤后写出对手的失态细节与周围人的即时反应镜头，放大情绪冲击。\n"
+    "3. **潜台词与角色锋芒**：角色对话带立场交锋、嘲讽或试探，按身份区分口吻；每个场景至少嵌入 2 种具体感官细节，杜绝真空舞台。\n"
+)
+
 _CRAFT_QUALITY = (
     "【写作质量要求 — 必须遵守】\n"
     "1. **展示而非陈述（Show Don't Tell）**：\n"
@@ -943,6 +966,13 @@ class Writer:
             else ""
         )
 
+        is_short_para_style = style_name in ("webnovel.shuangwen", "light_novel.campus")
+        narrative_craft_block = (
+            _CINEMATIC_NARRATIVE_CRAFT_SHORT_PARA
+            if is_short_para_style
+            else _CINEMATIC_NARRATIVE_CRAFT
+        )
+
         system_prompt = (
             f"{voice_block}\n\n"
             f"你是一位专业小说写手，正在创作第{chapter_outline.chapter_number}章"
@@ -951,6 +981,7 @@ class Writer:
             f"{beat_avoidance}"
             f"{continuity_sys_block}"
             f"【世界观底板】\n{world_desc}\n\n"
+            f"{narrative_craft_block}\n"
             f"{_ANTI_AI_FLAVOR}\n"
             f"{_ANTI_REPETITION}\n"
             f"{_NARRATIVE_LOGIC}\n"
@@ -1045,11 +1076,16 @@ class Writer:
         if feedback_prompt:
             user_sections.append(f"【作者/审稿特别要求】\n{feedback_prompt[:800]}")
 
+        para_delivery_note = (
+            "保持明快短促的节奏同时写实画面细节与人物反应。"
+            if is_short_para_style
+            else "常规叙事用 60-150 字饱满中长段，高潮处短句落锤，严禁全篇一行一句的电报体或逐行清单。"
+        )
         user_sections.append(
             "【成稿交付要求】\n"
             f"- 直接输出第{chapter_outline.chapter_number}章完整连贯正文，不要输出章节标题、节拍编号、小标题或任何元信息。\n"
             f"- 各节拍之间用自然叙事与时空过渡衔接，不要在节拍中间生硬收尾重启；整章结尾给出一句自然有力的章末钩子。\n"
-            f"- 目标字数 {target_words} 字（保持在 {soft_floor}-{hard_cap} 字之间），段落呼吸自然，语言凝练有画面感。"
+            f"- 目标字数 {target_words} 字（保持在 {soft_floor}-{hard_cap} 字之间），{para_delivery_note}"
         )
 
         messages = [

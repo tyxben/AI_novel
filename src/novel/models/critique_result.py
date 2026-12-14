@@ -44,6 +44,7 @@ IssueType = Literal[
     "brief_fulfillment",        # 章节任务书未兑现（BriefValidator，reviewer_node 并入）
     "cross_chapter_repetition", # 与近 N 章桥段/场景雷同（P0-2 checklist 跨章项）
     "prose_register",           # 过于口语化 / 口水话 / 违背书面语域（Writers' Room 新增）
+    "narrative_immersion",      # 叙事干瘪平淡 / 电报体碎段 / 缺画面感与反应镜头
     "other",
 ]
 
@@ -79,6 +80,7 @@ LEVEL_BY_ISSUE_TYPE: dict[str, IssueLevel] = {
     "consistency": "outline",
     # prose：文笔执行层问题（high 级可在图内回流 LineEditor 局部提纯）
     "prose_register": "prose",
+    "narrative_immersion": "prose",
     "dialogue": "prose",
     "trope_overuse": "prose",
     "style_overuse": "prose",
@@ -88,6 +90,7 @@ LEVEL_BY_ISSUE_TYPE: dict[str, IssueLevel] = {
 
 _LINE_EDIT_ELIGIBLE_TYPES: frozenset[str] = frozenset({
     "prose_register",
+    "narrative_immersion",
     "dialogue",
     "trope_overuse",
     "style_overuse",

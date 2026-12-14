@@ -49,6 +49,10 @@ class LLMConfig(BaseModel):
         "deepseek-chat", description="一致性检查模型"
     )
     style_rewrite: str = Field("deepseek-chat", description="风格改写模型")
+    reasoning_effort: str | None = Field(
+        None,
+        description="推理强度覆盖（如 low/medium/high，空字符串可关闭 MiniMax-M4 默认 low）",
+    )
 
 
 class GenerationConfig(BaseModel):

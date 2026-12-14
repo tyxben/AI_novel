@@ -127,6 +127,10 @@ class StoryBeat(BaseModel):
     obstacle: str = Field(default="", description="遭遇的阻碍、变故或对手反应")
     turn: str = Field(default="", description="因果转折（因此/但是导致的局势变化）")
     exit_state: str = Field(default="", description="节拍结束时留给下一节拍的状态")
+    value_shift: str = Field(default="", description="价值/情绪极性翻转（如：占优→被动 / 窒息死局→冷峻反制）")
+    subtext: str = Field(default="", description="人物潜台词与暗算（台面谈什么、台面下真正在争什么）")
+    sensory_anchor: str = Field(default="", description="本节拍的具象感官/物感锚点（气味、光影、材质、声响或物品细节）")
+    reaction_focus: str = Field(default="", description="情绪消化(Sequel)或旁观者反应镜头(Reaction Shot)")
     summary: str = Field(default="", description="一句话节拍概括（兼容旧字段）")
     target_words: int = Field(default=800, ge=200)
     mood: str = Field(default="蓄力")
@@ -155,6 +159,10 @@ class StoryBeat(BaseModel):
             "obstacle": self.obstacle,
             "turn": self.turn,
             "exit_state": self.exit_state,
+            "value_shift": self.value_shift,
+            "subtext": self.subtext,
+            "sensory_anchor": self.sensory_anchor,
+            "reaction_focus": self.reaction_focus,
             "mood": self.mood,
             "target_words": self.target_words,
             "narrative_focus": self.narrative_focus,
@@ -230,6 +238,14 @@ class ChapterBeatSheet(BaseModel):
                     lines.append(f"  · 阻碍/变故：{b.obstacle}")
                 if b.turn:
                     lines.append(f"  · 因果转折：{b.turn}")
+                if b.value_shift:
+                    lines.append(f"  · 情绪/价值翻转：{b.value_shift}")
+                if b.subtext:
+                    lines.append(f"  · 潜台词博弈：{b.subtext}")
+                if b.sensory_anchor:
+                    lines.append(f"  · 感官/物感锚点：{b.sensory_anchor}")
+                if b.reaction_focus:
+                    lines.append(f"  · 情绪消化/反应镜头：{b.reaction_focus}")
                 if b.exit_state:
                     lines.append(f"  · 出口状态：{b.exit_state}")
                 if not (b.want or b.obstacle or b.turn) and b.summary:

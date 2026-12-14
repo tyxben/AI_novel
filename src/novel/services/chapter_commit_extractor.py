@@ -151,20 +151,120 @@ class ChapterCommitExtractor:
             "请输出包含 handoff / beat_signature / ledger_changes 三个顶层键的严格 JSON："
         )
 
-        resp = self.llm.chat(
-            messages=[
-                {"role": "system", "content": _COMMIT_EXTRACT_SYSTEM},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.2,
-            json_mode=True,
-            max_tokens=2000,
-        )
-        if not resp or not resp.content:
-            raise ValueError("empty response from commit extractor")
+        first_raw: dict[str, Any] | None = None
+        final_raw: dict[str, Any] | None = None
+        last_exc: Exception | None = None
+        retry_hint = ""
+        req_max_tokens = 3000
 
-        raw = extract_json_from_llm(resp.content)
-        return self._normalize(raw, chapter_text=chapter_text, chapter_number=chapter_number)
+        for attempt in range(2):
+            prompt = user_prompt + retry_hint
+            # 仅对 LLM 调用（排除网络/鉴权 RuntimeError）与 JSON 解析做局部重试；
+            # _normalize 留在循环外，避免确定性校验异常浪费二次 LLM 调用。
+            try:
+                resp = self.llm.chat(
+                    messages=[
+                        {"role": "system", "content": _COMMIT_EXTRACT_SYSTEM},
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=0.2,
+                    json_mode=True,
+                    max_tokens=req_max_tokens,
+                )
+            except RuntimeError:
+                # 鉴权/400/超时等底层后端错误不重试，直接交由上层降级
+                raise
+            except Exception as exc:
+                last_exc = exc
+                log.warning(
+                    "ChapterCommitExtractor 第%d章第%d次调用异常: %s",
+                    chapter_number,
+                    attempt + 1,
+                    exc,
+                )
+                if attempt == 0:
+                    continue
+                break
+
+            if not resp or not resp.content:
+                last_exc = ValueError("empty response from commit extractor")
+                log.warning(
+                    "ChapterCommitExtractor 第%d章第%d次返回空响应",
+                    chapter_number,
+                    attempt + 1,
+                )
+                if attempt == 0:
+                    req_max_tokens = 4500
+                    continue
+                break
+
+            try:
+                raw = extract_json_from_llm(resp.content)
+                if not isinstance(raw, dict):
+                    raise ValueError("commit extractor returned non-dict JSON")
+            except Exception as exc:
+                last_exc = exc
+                truncated = getattr(resp, "finish_reason", None) == "length"
+                log.warning(
+                    "ChapterCommitExtractor 第%d章第%d次 JSON 解析失败 (truncated=%s): %s",
+                    chapter_number,
+                    attempt + 1,
+                    truncated,
+                    exc,
+                )
+                if attempt == 0:
+                    if truncated:
+                        req_max_tokens = 4500
+                    continue
+                break
+
+            if attempt == 0:
+                first_raw = raw
+                h_raw = raw.get("handoff") if isinstance(raw.get("handoff"), dict) else {}
+                missing_fields = [
+                    f for f in ("end_time", "end_location") if not str(h_raw.get(f) or "").strip()
+                ]
+                if len(missing_fields) == 2:
+                    log.warning(
+                        "ChapterCommitExtractor 第%d章首次提取缺少时空锚点 %s，自动重试一次",
+                        chapter_number,
+                        missing_fields,
+                    )
+                    retry_hint = (
+                        "\n\n【重试提醒】上次输出缺少 handoff.end_time 与 handoff.end_location，"
+                        "请务必根据正文结尾准确填写这两项字段，并保持完整 JSON 结构。"
+                    )
+                    continue
+                final_raw = raw
+                break
+            else:
+                final_raw = self._merge_raw_extracts(first_raw, raw) if first_raw is not None else raw
+                break
+
+        if final_raw is None and first_raw is not None:
+            final_raw = first_raw
+        if final_raw is not None:
+            return self._normalize(final_raw, chapter_text=chapter_text, chapter_number=chapter_number)
+        raise last_exc or ValueError("commit extractor failed")
+
+    @staticmethod
+    def _merge_raw_extracts(
+        first: dict[str, Any], second: dict[str, Any]
+    ) -> dict[str, Any]:
+        """合并首次与重试提取结果：以第二次非空字段补齐 handoff，同时保留第一次已提取的账本增量。"""
+        merged: dict[str, Any] = dict(first)
+        for section in ("handoff", "beat_signature", "ledger_changes"):
+            s1 = first.get(section) if isinstance(first.get(section), dict) else {}
+            s2 = second.get(section) if isinstance(second.get(section), dict) else {}
+            combined = dict(s1)
+            for k, v in s2.items():
+                if v not in (None, "", [], {}):
+                    combined[k] = v
+            merged[section] = combined
+        for k, v in second.items():
+            if k not in ("handoff", "beat_signature", "ledger_changes") and v not in (None, "", [], {}):
+                merged[k] = v
+        return merged
 
     def _normalize(
         self,
