@@ -31,6 +31,7 @@ class ChapterRuntime:
     obligation_tracker: Any | None = None
     brief_validator: Any | None = None
     debt_extractor: Any | None = None
+    decision_gate: Any | None = None
     _llm_cache: dict[str, LLMClient] = field(default_factory=dict, repr=False)
 
     @property

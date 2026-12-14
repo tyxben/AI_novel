@@ -287,6 +287,7 @@ class Reviewer:
         chapter_brief: dict | None = None,
         active_characters: list[str] | None = None,
         recent_summaries: list[dict] | None = None,
+        focus_notes: list[str] | None = None,
     ) -> CritiqueResult:
         """对章节执行审稿。
 
@@ -322,6 +323,7 @@ class Reviewer:
             previous_tail=previous_tail,
             prior_critiques=prior_critiques or [],
             recent_summaries=recent_summaries or [],
+            focus_notes=focus_notes or [],
         )
 
         # ---- 2. StyleProfile overuse 维度（纯规则）----
@@ -398,6 +400,7 @@ class Reviewer:
         previous_tail: str,
         prior_critiques: list[CritiqueResult],
         recent_summaries: list[dict] | None = None,
+        focus_notes: list[str] | None = None,
     ) -> CritiqueResult:
         if self.llm is None:
             return CritiqueResult(
@@ -413,6 +416,7 @@ class Reviewer:
             prev_chapter_tail=previous_tail,
             prior_critiques=prior_critiques,
             recent_summaries=recent_summaries or [],
+            focus_notes=focus_notes or [],
         )
         # watchlist 合并：用户 config + StyleProfile 的 top-N overused
         effective_watchlist: dict[str, int] | list[str]
@@ -677,6 +681,7 @@ class Reviewer:
         prev_chapter_tail: str,
         prior_critiques: list[CritiqueResult],
         recent_summaries: list[dict] | None = None,
+        focus_notes: list[str] | None = None,
     ) -> str:
         parts = [f"## 第{chapter_number}章 {chapter_title}".rstrip()]
         if chapter_goal:
@@ -706,6 +711,11 @@ class Reviewer:
                     "\n【先前批注（已尝试修复，不要重复指出已解决的问题）】\n"
                     + "\n".join(past_issues[:10])
                 )
+        if focus_notes:
+            parts.append(
+                "\n【System One 预审重点核查区（请优先逐句深查以下存疑/风险维度，同时补全全部 11 项判定）】\n"
+                + "\n".join(focus_notes[:8])
+            )
         parts.append(f"\n【待审章节正文】\n{chapter_text}")
         return "\n".join(parts)
 
@@ -936,16 +946,104 @@ def reviewer_node(state: NovelState, config: Optional[RunnableConfig] = None) ->
     )
 
     active_chars: list[str] = []
+    character_cards: list[str] = []
     characters_state = state.get("characters") or []
     if isinstance(characters_state, list):
-        active_chars = [
-            c.get("name", "")
-            for c in characters_state
-            if isinstance(c, dict) and c.get("name")
-        ][:10]
+        for c in characters_state[:10]:
+            if not isinstance(c, dict) or not c.get("name"):
+                continue
+            cname = str(c["name"])
+            active_chars.append(cname)
+            role = str(c.get("role") or "配角")
+            occ = str(c.get("occupation") or "")
+            per = c.get("personality") if isinstance(c.get("personality"), dict) else {}
+            speech = str(per.get("speech_style") or "")
+            motiv = str(per.get("motivation") or "")
+            bits = [b for b in (role, occ, f"口吻:{speech}" if speech else "", f"动机:{motiv[:25]}" if motiv else "") if b]
+            character_cards.append(f"{cname}（{' / '.join(bits)}）")
+
+    # --- System One（Jev 范式）两级联审预筛 ---
+    # 用极小模型一次共享前缀 KV Cache 扫完 11 项 Checklist（带人物档案与章节目标）：
+    # 全部高置信通过 → 跳过慢速 System Two 审稿 LLM（仍保留确定性 Ledger/StyleProfile 规则检查）；
+    # 存在任意灰区/不合格项 → 透明升级交由 System Two 大模型做【重点深查聚焦】精审！
+    prescreen_report: dict[str, Any] | None = None
+    focus_notes: list[str] = []
+    decision_gate = getattr(runtime, "decision_gate", None) if runtime is not None else None
+    effective_reviewer = reviewer
+    if (
+        llm is not None
+        and decision_gate is not None
+        and getattr(decision_gate, "enable_reviewer_prescreen", True)
+    ):
+        try:
+            prescreen = decision_gate.prescreen_checklist(
+                chapter_text,
+                _CHECKLIST_ITEMS,
+                prev_tail=prev_tail,
+                recent_summaries=recent_summaries,
+                character_cards=character_cards,
+                chapter_goal=str(ch_outline.get("goal") or ""),
+            )
+            prescreen_report = prescreen.to_dict()
+            if prescreen.can_fast_approve:
+                log.info(
+                    "第%d章 System One 预审全项高置信通过（%d项, %.0fms），跳过 System Two 审稿 LLM",
+                    chapter_number, len(prescreen.passed_dimensions), prescreen.total_latency_ms,
+                )
+                effective_reviewer = Reviewer(
+                    None,
+                    ledger=ledger,
+                    style_profile=style_profile,
+                    watchlist=watchlist,
+                )
+                decisions.append(
+                    _make_decision(
+                        step="decision_gate_prescreen",
+                        decision="System One 预审全项高置信通过，免调大模型审稿",
+                        reason=(
+                            f"passed={len(prescreen.passed_dimensions)}, "
+                            f"latency_ms={prescreen.total_latency_ms:.0f}"
+                        ),
+                        data=prescreen_report,
+                    )
+                )
+            else:
+                diag_by_dim: dict[str, str] = {}
+                for note in getattr(prescreen, "diagnostic_notes", ()) or ():
+                    if note.startswith("[") and "]" in note:
+                        dkey = note[1 : note.index("]")]
+                        diag_by_dim[dkey] = note
+                for dim in list(prescreen.failed_dimensions) + list(prescreen.uncertain_dimensions):
+                    dec_item = prescreen.items.get(dim)
+                    tag = "高风险" if dim in prescreen.failed_dimensions else "存疑"
+                    prob_s = f"P(pass)={dec_item.prob_yes:.2f}" if dec_item else ""
+                    extra_diag = f" | {diag_by_dim[dim]}" if dim in diag_by_dim else ""
+                    focus_notes.append(f"- [{dim}] {tag}({prob_s}{extra_diag})，请重点逐句核查是否存在穿帮、违和或质量退化")
+                log.info(
+                    "第%d章 System One 预审发现存疑/风险项（uncertain=%s, failed=%s, %.0fms），升级 System Two 重点深查",
+                    chapter_number,
+                    list(prescreen.uncertain_dimensions),
+                    list(prescreen.failed_dimensions),
+                    prescreen.total_latency_ms,
+                )
+                decisions.append(
+                    _make_decision(
+                        step="decision_gate_prescreen",
+                        decision="System One 预审检出存疑项，升级 System Two 大模型重点深查",
+                        reason=(
+                            f"uncertain={list(prescreen.uncertain_dimensions)}, "
+                            f"failed={list(prescreen.failed_dimensions)}, "
+                            f"latency_ms={prescreen.total_latency_ms:.0f}"
+                        ),
+                        data=prescreen_report,
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("第%d章 System One 审稿预筛异常，安全回退 System Two 全量审稿: %s", chapter_number, exc)
+            prescreen_report = None
 
     try:
-        result = reviewer.review(
+        result = effective_reviewer.review(
             chapter_text,
             chapter_number=chapter_number,
             chapter_title=str(ch_outline.get("title") or ""),
@@ -954,7 +1052,13 @@ def reviewer_node(state: NovelState, config: Optional[RunnableConfig] = None) ->
             chapter_brief=ch_outline.get("chapter_brief"),
             active_characters=active_chars,
             recent_summaries=recent_summaries,
+            focus_notes=focus_notes or None,
         )
+        if prescreen_report and prescreen_report.get("can_fast_approve") and not result.overall_assessment:
+            result.overall_assessment = (
+                f"System One 极速预审全项高置信通过（{prescreen_report.get('passed_count', 0)}项，"
+                f"耗时 {prescreen_report.get('total_latency_ms', 0):.0f}ms）"
+            )
     except Exception as exc:  # noqa: BLE001
         log.error("Reviewer.review 异常: %s", exc)
         errors.append({"agent": "Reviewer", "message": str(exc)})
@@ -1057,6 +1161,7 @@ def reviewer_node(state: NovelState, config: Optional[RunnableConfig] = None) ->
         "style_overuse_hits": result.style_overuse_hits,
         "consistency_flags": [f.model_dump() for f in result.consistency_flags],
         "brief_fulfillment": brief_report,
+        "decision_gate_prescreen": prescreen_report,
         # Back-compat keys expected by _build_chapter_record (always empty/trivial now):
         "rule_check": {"passed": True},
         "scores": {},

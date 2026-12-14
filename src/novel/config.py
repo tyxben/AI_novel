@@ -201,6 +201,58 @@ class ImportConfig(BaseModel):
     extract_world_setting: bool = Field(True, description="自动提取世界观")
 
 
+class DecisionGateConfig(BaseModel):
+    """System One 轻量决策模型（Jev 范式）配置"""
+
+    enabled: bool = Field(False, description="是否启用本地/轻量 System One 决策门控")
+    backend: Literal["local_hf", "openai_logprobs"] = Field(
+        "local_hf",
+        description="决策后端：local_hf（进程内 PyTorch/MPS）或 openai_logprobs（Ollama/vLLM）",
+    )
+    model: str = Field(
+        "Qwen/Qwen3-4B",
+        description="开源决策小模型名称或本地目录（效果优先推荐 Qwen/Qwen3-4B，极轻量备选 Qwen/Qwen3-1.7B）",
+    )
+    device: str = Field("auto", description="local_hf 推理设备：auto / mps / cuda / cpu")
+    base_url: str = Field(
+        "http://localhost:11434/v1",
+        description="openai_logprobs 后端地址",
+    )
+    api_key: str = Field("ollama", description="openai_logprobs 后端密钥")
+    pass_threshold: float = Field(
+        0.85, ge=0.5, le=0.99, description="高置信放行阈值（效果优先默认 0.85，极严放行杜绝漏判）"
+    )
+    fail_threshold: float = Field(
+        0.40, ge=0.01, le=0.5, description="高置信拦截阈值（≤ 此值判定不合格）"
+    )
+    allow_fast_skip_review: bool = Field(
+        False,
+        description=(
+            "是否允许 System One 全项高置信时直接免调 System Two 终审。"
+            "效果优先默认 False：System One 始终充当副主编雷达，向大模型注入重点深查区，不跳过终审。"
+        ),
+    )
+    reranker_model: str | None = Field(
+        None,
+        description="可选专职判别小模型（如 Qwen/Qwen3-Reranker-0.6B），用于里程碑/任务书/事实核对",
+    )
+    debiased: bool = Field(
+        True, description="是否启用正反选项对称去偏（Order-Swap Calibration）"
+    )
+    max_context_chars: int = Field(
+        4000, ge=500, le=16000, description="前缀上下文最大字符数"
+    )
+    enable_line_edit_gate: bool = Field(
+        True, description="是否启用 LineEditor 前置门控（初稿达标时跳过精修）"
+    )
+    enable_reviewer_prescreen: bool = Field(
+        True, description="是否启用 Reviewer 11 项 Checklist 两级联审"
+    )
+    enable_milestone_gate: bool = Field(
+        True, description="是否启用 MilestoneTracker 语义完成度核对"
+    )
+
+
 class NovelConfig(BaseModel):
     """小说模块完整配置"""
 
@@ -225,6 +277,7 @@ class NovelConfig(BaseModel):
         default_factory=ForeshadowingConfig
     )
     feedback: FeedbackConfig = Field(default_factory=FeedbackConfig)
+    decision_gate: DecisionGateConfig = Field(default_factory=DecisionGateConfig)
     import_settings: ImportConfig = Field(
         default_factory=ImportConfig, alias="import"
     )

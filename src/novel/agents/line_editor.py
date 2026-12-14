@@ -219,6 +219,58 @@ def line_editor_node(state: dict, config: Optional[RunnableConfig] = None) -> di
             "completed_nodes": ["line_editor"],
         }
 
+    # System One（Jev 范式）前置门控：仅在首轮无定向退稿意见时评估，
+    # 初稿书面质感与画面沉浸均高置信达标则直接跳过慢速精修；
+    # 若检出具体弱项（口语化/干瘪碎段/AI硬禁套话），将定向提示透传给 LineEditor 精准修补。
+    decision_gate = getattr(runtime, "decision_gate", None) if runtime is not None else None
+    gate_hints: list[str] = []
+    if (
+        not targeted_feedback
+        and decision_gate is not None
+        and getattr(decision_gate, "enable_line_edit_gate", True)
+    ):
+        try:
+            quality_cfg = (state.get("config", {}) or {}).get("quality", {}) or {}
+            hard_ban = quality_cfg.get("ai_flavor_hard_ban")
+            gate_res = decision_gate.should_run_line_editor(
+                chapter_text,
+                style_anchor=str(state.get("style_name") or ""),
+                hard_ban_phrases=hard_ban,
+            )
+            if not gate_res.should_edit:
+                log.info("第%d章 %s (%.0fms)", chapter_number, gate_res.reason, gate_res.total_latency_ms)
+                return {
+                    "line_edit_feedback": [],
+                    "decisions": [{
+                        "agent": "LineEditor",
+                        "step": "decision_gate_line_edit",
+                        "decision": f"第{chapter_number}章 System One 门控放行，跳过首轮精修",
+                        "reason": gate_res.reason,
+                        "data": gate_res.to_dict(),
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }],
+                    "completed_nodes": ["line_editor"],
+                }
+            log.info("第%d章 %s (%.0fms)", chapter_number, gate_res.reason, gate_res.total_latency_ms)
+            _AXIS_HINT_MAP = {
+                "prose_register": "[prose_register] 重点消除口语化、现代网络段子腔与直白情绪播报，提纯克制书面质感",
+                "narrative_immersion": "[narrative_immersion] 重点补足感官画面、动作质感与段落呼吸，避免电报体碎段或纯问答流水账",
+                "trope_overuse": f"[trope_overuse] {gate_res.reason}，请以具体物感/动作替换陈词滥调",
+            }
+            spans = getattr(gate_res, "flagged_spans", ()) or ()
+            if spans:
+                for sp in spans[:4]:
+                    base_hint = _AXIS_HINT_MAP.get(sp.axis, f"[{sp.axis}] 请重点精修")
+                    gate_hints.append(
+                        f"{base_hint}（精准定位：第{sp.start_para}-{sp.end_para}段，如「{sp.excerpt[:40]}…」；其余达标段落请尽量保持原貌）"
+                    )
+            else:
+                for ax in gate_res.weak_axes:
+                    if ax in _AXIS_HINT_MAP:
+                        gate_hints.append(_AXIS_HINT_MAP[ax])
+        except Exception as exc:
+            log.warning("第%d章 System One LineEditor 门控异常，安全回退至正常精修: %s", chapter_number, exc)
+
     # 获取 LLM（优先复用 runtime 注入，否则走标准工厂）
     llm = None
     if runtime is not None and hasattr(runtime, "get_llm"):
@@ -268,12 +320,13 @@ def line_editor_node(state: dict, config: Optional[RunnableConfig] = None) -> di
             pass
 
     editor = LineEditor(llm)
+    effective_feedback = targeted_feedback or gate_hints or None
     edited_text, applied, reason = editor.edit_chapter(
         chapter_text,
         chapter_number=chapter_number,
         style_name=state.get("style_name", ""),
         style_bible=state.get("style_bible"),
-        targeted_feedback=targeted_feedback or None,
+        targeted_feedback=effective_feedback,
         character_names=char_names,
     )
     if applied and edited_text and char_names:

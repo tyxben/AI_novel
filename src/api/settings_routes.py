@@ -40,6 +40,17 @@ class TestKeyRequest(BaseModel):
     api_key: str
 
 
+class DecisionGateTestRequest(BaseModel):
+    """Test System One DecisionGate configuration."""
+    backend: str = "local_hf"
+    model: str = "Qwen/Qwen3-4B"
+    base_url: str = "http://localhost:11434/v1"
+    api_key: str = "ollama"
+    pass_threshold: float = 0.85
+    fail_threshold: float = 0.40
+    allow_fast_skip_review: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -122,12 +133,18 @@ def _deep_merge(dst: dict, src: dict) -> dict:
     return dst
 
 
+_LOCAL_ONLY_SECTIONS = frozenset({"decision_gate"})
+
+
 def _split_updates(values: dict) -> tuple[dict, dict]:
-    """把更新拆成 (非敏感, 敏感) 两个同构嵌套 dict。"""
+    """把更新拆成 (非敏感, 敏感/本机专属) 两个同构嵌套 dict。"""
     base: dict = {}
     local: dict = {}
     for k, v in values.items():
-        if isinstance(v, dict):
+        if k in _LOCAL_ONLY_SECTIONS:
+            # 本机硬件/本地模型开关写入 gitignored 的 config.local.yaml，不污染 git 跟踪的 config.yaml
+            local[k] = v
+        elif isinstance(v, dict):
             sub_base, sub_local = _split_updates(v)
             if sub_base:
                 base[k] = sub_base
@@ -320,3 +337,35 @@ def test_key(req: TestKeyRequest):
 
     except Exception as exc:
         return {"status": "error", "message": f"Connection failed: {exc}"}
+
+
+@router.get("/decision-gate/probe")
+def probe_decision_gate():
+    """探测本机硬件、已缓存小模型与 Ollama/LM Studio 服务，返回一键启用建议及当前配置。"""
+    from src.novel.services.decision_gate import probe_decision_gate_environment
+
+    env_info = probe_decision_gate_environment()
+    cfg = _load_config()
+    dg_cfg = _sanitize_config((cfg.get("novel") or {}).get("decision_gate") or {})
+    return {
+        "status": "ok",
+        "current_config": dg_cfg,
+        **env_info,
+    }
+
+
+@router.post("/decision-gate/test")
+def test_decision_gate(req: DecisionGateTestRequest):
+    """对 System One 决策小模型执行 3 题极速内置自检（口水话 / 否定陷阱 / 审稿路由）。"""
+    from src.novel.services.decision_gate import run_decision_gate_self_test
+
+    try:
+        return run_decision_gate_self_test(req.model_dump())
+    except Exception as exc:
+        return {
+            "status": "error",
+            "message": f"自检失败: {exc}",
+            "passed": 0,
+            "total": 3,
+            "checks": [],
+        }

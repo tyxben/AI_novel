@@ -1686,8 +1686,54 @@ def writer_node(state: dict, config: Optional[RunnableConfig] = None) -> dict:
     for c_data in state.get("characters", []):
         try:
             characters.append(CharacterProfile(**c_data) if isinstance(c_data, dict) else c_data)
-        except Exception:
-            pass
+        except Exception as exc:
+            # 严禁静默丢弃角色！否则会导致 Writer 漏掉人物且 fix_surname_drift 误改角色姓氏
+            if isinstance(c_data, dict) and c_data.get("name"):
+                cname = str(c_data["name"]).strip()
+                log.warning(
+                    "角色「%s」CharacterProfile 严格校验失败(%s)，已以兜底档案保留以防漏人/姓氏误改",
+                    cname, exc,
+                )
+                try:
+                    from src.novel.models.character import Appearance, Personality
+
+                    raw_gender = c_data.get("gender")
+                    gender = raw_gender if raw_gender in ("男", "女", "其他") else "其他"
+                    raw_age = c_data.get("age")
+                    age = int(raw_age) if isinstance(raw_age, (int, float)) and raw_age >= 0 else 25
+                    raw_app = c_data.get("appearance") if isinstance(c_data.get("appearance"), dict) else {}
+                    raw_per = c_data.get("personality") if isinstance(c_data.get("personality"), dict) else {}
+                    raw_traits = list(raw_per.get("traits") or [])
+                    while len(raw_traits) < 3:
+                        raw_traits.append("沉稳")
+                    fallback_profile = CharacterProfile(
+                        character_id=str(c_data.get("character_id") or cname),
+                        name=cname,
+                        alias=[str(a) for a in (c_data.get("alias") or []) if a],
+                        gender=gender,
+                        age=min(age, 1_000_000),
+                        occupation=str(c_data.get("occupation") or "角色"),
+                        role=str(c_data.get("role") or "配角"),
+                        appearance=Appearance(
+                            height=str(raw_app.get("height") or "中等"),
+                            build=str(raw_app.get("build") or "匀称"),
+                            hair=str(raw_app.get("hair") or "黑发"),
+                            eyes=str(raw_app.get("eyes") or "黑眸"),
+                            clothing_style=str(raw_app.get("clothing_style") or "常服"),
+                            distinctive_features=list(raw_app.get("distinctive_features") or []),
+                        ),
+                        personality=Personality(
+                            traits=raw_traits[:7],
+                            core_belief=str(raw_per.get("core_belief") or "立足自身"),
+                            motivation=str(raw_per.get("motivation") or "推进自身目标"),
+                            flaw=str(raw_per.get("flaw") or "固执"),
+                            speech_style=str(raw_per.get("speech_style") or "克制"),
+                            catchphrases=list(raw_per.get("catchphrases") or []),
+                        ),
+                    )
+                    characters.append(fallback_profile)
+                except Exception as inner_exc:
+                    log.warning("角色「%s」兜底构造仍失败: %s", cname, inner_exc)
 
     world_data = state.get("world_setting")
     world_setting = None

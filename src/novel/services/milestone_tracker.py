@@ -68,6 +68,7 @@ class MilestoneTracker:
         chapter_text: str,
         chapter_summary: str | None = None,
         llm_client: Any | None = None,
+        decision_gate: Any | None = None,
     ) -> list[str]:
         """检查本章是否完成了某个待办里程碑。
 
@@ -99,8 +100,38 @@ class MilestoneTracker:
                 continue
 
             is_completed = False
+            decided_by_gate = False
 
-            if milestone.verification_type == "auto_keyword":
+            # System One（Jev 范式）语义核对优先：抗否定句陷阱与同义改写；
+            # 仅高置信通过/失败时直接定论，灰区安全回退至原有关键词/LLM 通道。
+            if (
+                decision_gate is not None
+                and getattr(decision_gate, "enable_milestone_gate", True)
+                and milestone.description
+            ):
+                try:
+                    gate_dec = decision_gate.verify_milestone(
+                        chapter_text,
+                        milestone.description,
+                        chapter_summary=chapter_summary,
+                    )
+                    if gate_dec.zone == "confident_pass":
+                        is_completed = True
+                        decided_by_gate = True
+                    elif gate_dec.zone == "confident_fail":
+                        is_completed = False
+                        decided_by_gate = True
+                    log.debug(
+                        "Milestone %s System One gate: zone=%s P(yes)=%.3f (%.0fms)",
+                        milestone.milestone_id, gate_dec.zone, gate_dec.prob_yes, gate_dec.latency_ms,
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "Milestone %s System One gate failed, falling back: %s",
+                        milestone.milestone_id, exc,
+                    )
+
+            if not decided_by_gate and milestone.verification_type == "auto_keyword":
                 keywords = milestone.verification_criteria
                 if isinstance(keywords, str):
                     keywords = [keywords]
@@ -120,7 +151,7 @@ class MilestoneTracker:
                     else:
                         is_completed = matched_count == len(keywords)
 
-            elif milestone.verification_type == "llm_review":
+            elif not decided_by_gate and milestone.verification_type == "llm_review":
                 if llm_client is None:
                     log.warning(
                         "Milestone %s needs LLM but no client provided",

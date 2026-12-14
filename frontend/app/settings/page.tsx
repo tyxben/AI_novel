@@ -14,6 +14,8 @@ import {
   Film,
   Brain,
   Users,
+  Sparkles,
+  ShieldCheck,
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
@@ -40,6 +42,61 @@ type KeyConfig = {
 type TestResult = {
   status: "idle" | "testing" | "success" | "error";
   message?: string;
+};
+
+type DecisionGateProbe = {
+  hardware?: {
+    platform?: string;
+    ram_gb?: number | null;
+    torch_installed?: boolean;
+    transformers_installed?: boolean;
+    mps_available?: boolean;
+    cuda_available?: boolean;
+  };
+  local_models?: Array<{
+    name: string;
+    model_id: string;
+    path: string;
+    size_gb: number;
+    complete: boolean;
+  }>;
+  ollama?: {
+    running: boolean;
+    base_url: string;
+    models: string[];
+  };
+  lmstudio?: {
+    running: boolean;
+    base_url: string;
+    models: string[];
+  };
+  recommendation?: {
+    backend: string;
+    model: string;
+    reason: string;
+  };
+  current_config?: {
+    enabled?: boolean;
+    backend?: string;
+    model?: string;
+    base_url?: string;
+    pass_threshold?: number;
+    allow_fast_skip_review?: boolean;
+  };
+};
+
+type DecisionGateTestResult = {
+  status: "idle" | "testing" | "ok" | "warning" | "error";
+  message?: string;
+  passed?: number;
+  total?: number;
+  avg_latency_ms?: number;
+  checks?: Array<{
+    name: string;
+    passed: boolean;
+    detail: string;
+    latency_ms: number;
+  }>;
 };
 
 /* ------------------------------------------------------------------ */
@@ -219,6 +276,17 @@ export default function SettingsPage() {
   const [imageBackend, setImageBackend] = useState("siliconflow");
   const [videoBackend, setVideoBackend] = useState("none");
   const [workers, setWorkers] = useState(1);
+
+  // System One DecisionGate (Jev micro-slice radar)
+  const [dgEnabled, setDgEnabled] = useState(false);
+  const [dgBackend, setDgBackend] = useState<"local_hf" | "openai_logprobs">("local_hf");
+  const [dgModel, setDgModel] = useState("Qwen/Qwen3-4B");
+  const [dgBaseUrl, setDgBaseUrl] = useState("http://localhost:11434/v1");
+  const [dgPolicy, setDgPolicy] = useState<"quality_first" | "fast_skip">("quality_first");
+  const [dgProbe, setDgProbe] = useState<DecisionGateProbe | null>(null);
+  const [dgProbing, setDgProbing] = useState(false);
+  const [dgSaveStatus, setDgSaveStatus] = useState<{ status: "idle" | "saving" | "ok" | "error"; message?: string }>({ status: "idle" });
+  const [dgTestResult, setDgTestResult] = useState<DecisionGateTestResult>({ status: "idle" });
 
   // Health check
   const [healthStatus, setHealthStatus] = useState<
@@ -427,9 +495,101 @@ export default function SettingsPage() {
     }
   };
 
+  const probeDecisionGate = useCallback(async () => {
+    setDgProbing(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/settings/decision-gate/probe`, {
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) return;
+      const data: DecisionGateProbe = await res.json();
+      setDgProbe(data);
+      const cur = data.current_config;
+      if (cur && typeof cur.enabled === "boolean") {
+        setDgEnabled(cur.enabled);
+        if (cur.backend === "openai_logprobs" || cur.backend === "local_hf") {
+          setDgBackend(cur.backend);
+        }
+        if (cur.model) setDgModel(cur.model);
+        if (cur.base_url) setDgBaseUrl(cur.base_url);
+        setDgPolicy(cur.allow_fast_skip_review ? "fast_skip" : "quality_first");
+      } else if (data.recommendation) {
+        if (
+          data.recommendation.backend === "openai_logprobs" ||
+          data.recommendation.backend === "local_hf"
+        ) {
+          setDgBackend(data.recommendation.backend);
+        }
+        if (data.recommendation.model) setDgModel(data.recommendation.model);
+      }
+    } catch {
+      // 后端离线时保持默认表单
+    } finally {
+      setDgProbing(false);
+    }
+  }, []);
+
+  const handleSaveDecisionGate = async () => {
+    setDgSaveStatus({ status: "saving" });
+    try {
+      const dgPayload = {
+        enabled: dgEnabled,
+        backend: dgBackend,
+        model: dgModel.trim() || "Qwen/Qwen3-4B",
+        base_url: dgBaseUrl.trim() || "http://localhost:11434/v1",
+        pass_threshold: dgPolicy === "quality_first" ? 0.85 : 0.78,
+        fail_threshold: 0.4,
+        allow_fast_skip_review: dgPolicy === "fast_skip",
+      };
+      const res = await fetch(`${API_BASE}/api/settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ novel: { decision_gate: dgPayload } }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setDgSaveStatus({
+        status: "ok",
+        message: dgEnabled ? "已启用并保存到 config.local.yaml" : "已关闭并保存",
+      });
+    } catch (e) {
+      setDgSaveStatus({
+        status: "error",
+        message: e instanceof Error ? `保存失败: ${e.message}` : "保存失败",
+      });
+    }
+  };
+
+  const handleTestDecisionGate = async () => {
+    setDgTestResult({ status: "testing" });
+    try {
+      const res = await fetch(`${API_BASE}/api/settings/decision-gate/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          backend: dgBackend,
+          model: dgModel.trim() || "Qwen/Qwen3-4B",
+          base_url: dgBaseUrl.trim() || "http://localhost:11434/v1",
+          pass_threshold: dgPolicy === "quality_first" ? 0.85 : 0.78,
+          allow_fast_skip_review: dgPolicy === "fast_skip",
+        }),
+        signal: AbortSignal.timeout(45000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setDgTestResult(data);
+    } catch (e) {
+      setDgTestResult({
+        status: "error",
+        message: e instanceof Error ? `自检失败: ${e.message}` : "自检失败",
+      });
+    }
+  };
+
   useEffect(() => {
     checkHealth();
-  }, []);
+    probeDecisionGate();
+  }, [probeDecisionGate]);
 
   return (
     <>
@@ -453,6 +613,258 @@ export default function SettingsPage() {
                 onTest={() => handleTestKey(keyConfig.name)}
               />
             ))}
+          </div>
+        </Panel>
+
+        {/* System One DecisionGate (Jev Micro-Slice Radar) */}
+        <Panel
+          title="System One 副主编小模型（真·Jev 微切片雷达）"
+          description="用本地或轻量开源小模型（如 Qwen3-4B）在百毫秒内完成开写前防撞梗、精准段落定位、人设 OOC 初筛与否定陷阱里程碑核对；未启用或离线时自动无感降级。"
+        >
+          <div className="space-y-4">
+            {/* Hardware & Environment Probe Banner */}
+            <div className="rounded-[18px] border border-slate-100 bg-slate-50/70 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-medium text-ink">
+                  <Sparkles className="h-4 w-4 text-accent" />
+                  <span>本机环境自动探测</span>
+                  {dgProbe?.hardware?.ram_gb && (
+                    <span className="rounded-full bg-white px-2 py-0.5 text-[11px] text-slate-600 ring-1 ring-slate-200">
+                      内存 {dgProbe.hardware.ram_gb} GB
+                    </span>
+                  )}
+                  {dgProbe?.hardware?.mps_available && (
+                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-700">
+                      Apple MPS 就绪
+                    </span>
+                  )}
+                  {dgProbe?.hardware?.cuda_available && (
+                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-700">
+                      CUDA GPU 就绪
+                    </span>
+                  )}
+                  {dgProbe?.ollama?.running && (
+                    <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] text-indigo-700">
+                      Ollama 在线
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={probeDecisionGate}
+                  disabled={dgProbing}
+                  className="inline-flex items-center gap-1 rounded-[10px] border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 transition hover:bg-shell disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${dgProbing ? "animate-spin" : ""}`} />
+                  重新探测
+                </button>
+              </div>
+
+              {dgProbe?.recommendation?.reason && (
+                <p className="mt-2 text-xs text-slate-600">
+                  推荐方案：{dgProbe.recommendation.reason}
+                </p>
+              )}
+
+              {/* Quick one-click detected models */}
+              {dgProbe && ((dgProbe.local_models?.length ?? 0) > 0 || (dgProbe.ollama?.models?.length ?? 0) > 0) && (
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  {(dgProbe.local_models ?? [])
+                    .filter((m) => m.complete)
+                    .map((m) => (
+                      <button
+                        key={m.path}
+                        type="button"
+                        onClick={() => {
+                          setDgBackend("local_hf");
+                          setDgModel(m.model_id);
+                          setDgEnabled(true);
+                        }}
+                        className="rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200 transition hover:bg-accent/5 hover:text-accent hover:ring-accent/40"
+                      >
+                        本地已就绪：{m.name} ({m.size_gb}GB) · 一键选用
+                      </button>
+                    ))}
+                  {(dgProbe.ollama?.models ?? []).slice(0, 4).map((om) => (
+                    <button
+                      key={om}
+                      type="button"
+                      onClick={() => {
+                        setDgBackend("openai_logprobs");
+                        setDgBaseUrl(dgProbe.ollama?.base_url || "http://localhost:11434/v1");
+                        setDgModel(om);
+                        setDgEnabled(true);
+                      }}
+                      className="rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-100"
+                    >
+                      Ollama：{om} · 一键选用
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {dgProbe && !dgProbe.ollama?.running && (dgProbe.local_models?.filter((m) => m.complete).length ?? 0) === 0 && (
+                <p className="mt-2 text-[11px] text-slate-500">
+                  零门槛快速上手：安装 Ollama 后在终端执行{" "}
+                  <code className="rounded bg-white px-1.5 py-0.5 text-ink ring-1 ring-slate-200">
+                    ollama pull qwen3:4b
+                  </code>{" "}
+                  即可自动 4-bit 轻量运行（~2.5GB，免装 PyTorch）。
+                </p>
+              )}
+            </div>
+
+            {/* Enable & Mode Toggle */}
+            <div className="grid gap-4 md:grid-cols-2">
+              <label className="flex cursor-pointer items-center justify-between rounded-[14px] border border-slate-200 px-3.5 py-2.5">
+                <div>
+                  <p className="text-sm font-medium text-ink">启用副主编小模型</p>
+                  <p className="text-xs text-slate-400">写入 config.local.yaml，不污染仓库配置</p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={dgEnabled}
+                  onChange={(e) => setDgEnabled(e.target.checked)}
+                  className="h-4 w-4 accent-accent"
+                />
+              </label>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  协同策略
+                </label>
+                <select
+                  value={dgPolicy}
+                  onChange={(e) =>
+                    setDgPolicy(e.target.value as "quality_first" | "fast_skip")
+                  }
+                  className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                >
+                  <option value="quality_first">
+                    效果优先（推荐：不跳过大模型终审，专做雷达定位与重点聚焦）
+                  </option>
+                  <option value="fast_skip">
+                    省时省钱（全项高置信通过时自动免调大模型审稿与精修）
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            {/* Backend & Model Inputs */}
+            <div className="grid gap-3 md:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  推理后端
+                </label>
+                <select
+                  value={dgBackend}
+                  onChange={(e) =>
+                    setDgBackend(e.target.value as "local_hf" | "openai_logprobs")
+                  }
+                  className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                >
+                  <option value="local_hf">本机 PyTorch/MPS（local_hf）</option>
+                  <option value="openai_logprobs">Ollama / LM Studio / 云端 API</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  小模型名称或本地路径
+                </label>
+                <input
+                  type="text"
+                  value={dgModel}
+                  onChange={(e) => setDgModel(e.target.value)}
+                  placeholder="Qwen/Qwen3-4B 或 qwen3:4b"
+                  className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                />
+              </div>
+              {dgBackend === "openai_logprobs" && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">
+                    兼容服务地址 (Base URL)
+                  </label>
+                  <input
+                    type="text"
+                    value={dgBaseUrl}
+                    onChange={(e) => setDgBaseUrl(e.target.value)}
+                    placeholder="http://localhost:11434/v1"
+                    className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Action Buttons */}
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleSaveDecisionGate}
+                disabled={dgSaveStatus.status === "saving"}
+                className="inline-flex items-center gap-1.5 rounded-[12px] bg-accent px-3.5 py-2 text-xs font-medium text-white transition hover:bg-accent/90 disabled:opacity-50"
+              >
+                {dgSaveStatus.status === "saving" && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
+                保存并生效
+              </button>
+              <button
+                type="button"
+                onClick={handleTestDecisionGate}
+                disabled={dgTestResult.status === "testing"}
+                className="inline-flex items-center gap-1.5 rounded-[12px] border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-shell disabled:opacity-50"
+              >
+                {dgTestResult.status === "testing" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                )}
+                一键自检（3 题实测）
+              </button>
+              {dgSaveStatus.message && (
+                <span
+                  className={`text-xs ${
+                    dgSaveStatus.status === "ok" ? "text-emerald-600" : "text-rose-600"
+                  }`}
+                >
+                  {dgSaveStatus.message}
+                </span>
+              )}
+            </div>
+
+            {/* Self-Test Results */}
+            {dgTestResult.status !== "idle" && dgTestResult.status !== "testing" && (
+              <div
+                className={`rounded-[14px] border p-3 text-xs ${
+                  dgTestResult.status === "ok"
+                    ? "border-emerald-200 bg-emerald-50/50 text-emerald-800"
+                    : dgTestResult.status === "warning"
+                    ? "border-amber-200 bg-amber-50/50 text-amber-800"
+                    : "border-rose-200 bg-rose-50/50 text-rose-700"
+                }`}
+              >
+                {dgTestResult.message ? (
+                  <p>{dgTestResult.message}</p>
+                ) : (
+                  <div className="space-y-1.5">
+                    <p className="font-medium">
+                      自检通过 {dgTestResult.passed}/{dgTestResult.total}（平均耗时{" "}
+                      {dgTestResult.avg_latency_ms} ms）
+                    </p>
+                    {(dgTestResult.checks ?? []).map((ck, idx) => (
+                      <div key={idx} className="flex items-center justify-between gap-2">
+                        <span>
+                          {ck.passed ? "✓" : "✗"} {ck.name}：{ck.detail}
+                        </span>
+                        <span className="shrink-0 text-[11px] opacity-75">
+                          {ck.latency_ms} ms
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </Panel>
 
