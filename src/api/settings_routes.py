@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-import re
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -16,7 +16,7 @@ log = logging.getLogger("api.settings")
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
-_CONFIG_PATH = Path("config.yaml")
+_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yaml"
 
 
 # ---------------------------------------------------------------------------
@@ -116,11 +116,25 @@ def _read_yaml(path: Path) -> dict:
 
 
 def _write_yaml_atomic(path: Path, data: dict) -> None:
-    """原子写入 YAML（先写临时文件再 os.replace，避免半截文件）。"""
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        yaml.dump(data, f, allow_unicode=True, default_flow_style=False)
-    os.replace(tmp, path)
+    """原子写入 YAML（唯一临时文件 + os.replace，避免并发覆盖与半截文件）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            yaml.dump(data, f, allow_unicode=True, default_flow_style=False)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _deep_merge(dst: dict, src: dict) -> dict:
@@ -208,13 +222,7 @@ def update_settings(req: SettingsUpdateRequest):
 
     if base_updates:
         config = _read_yaml(_CONFIG_PATH)
-        for section, values in base_updates.items():
-            if isinstance(values, dict):
-                if section not in config:
-                    config[section] = {}
-                config[section].update(values)
-            else:
-                config[section] = values
+        _deep_merge(config, base_updates)
         _save_config(config)
 
     if local_updates:

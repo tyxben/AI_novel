@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
+import wave
 from pathlib import Path
 from typing import Any, Optional
 
@@ -16,8 +19,10 @@ from src.tts.audio_drama import (
     AVAILABLE_ZH_VOICES,
     AudioDramaScript,
     VoiceCastEntry,
+    _probe_duration,
     parse_chapter_to_script,
     render_audio_drama,
+    resolve_safe_bgm_path,
 )
 
 log = logging.getLogger("api.audio_drama")
@@ -132,10 +137,23 @@ def _audio_url(novel_id: str, chapter_num: int) -> str:
 def _save_script(novel_id: str, chapter_num: int, script: AudioDramaScript) -> Path:
     path = _script_path(novel_id, chapter_num)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(script.to_dict(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(json.dumps(script.to_dict(), ensure_ascii=False, indent=2))
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
     return path
 
 
@@ -152,18 +170,41 @@ def _load_saved_script(novel_id: str, chapter_num: int) -> dict[str, Any] | None
 
 
 def _try_load_decision_gate() -> Any | None:
-    """若本机配置启用了 decision_gate，尝试加载；否则静默返回 None。"""
+    """若本机配置启用了 decision_gate，通过权威配置加载器构建；否则静默返回 None。"""
     try:
-        from src.config_manager import load_config
-        from src.novel.services.decision_gate import create_decision_gate
+        from src.novel.services.decision_gate import load_configured_decision_gate
 
-        cfg = load_config()
-        novel_cfg = cfg.get("novel") if isinstance(cfg, dict) else None
-        if isinstance(novel_cfg, dict) and isinstance(novel_cfg.get("decision_gate"), dict):
-            if novel_cfg["decision_gate"].get("enabled", False):
-                return create_decision_gate(novel_cfg)
+        return load_configured_decision_gate()
     except Exception as exc:
         log.debug("未启用或无法加载 DecisionGate（广播剧将走规则模式）: %s", exc)
+    return None
+
+
+def _bgm_allowed_roots(novel_id: str) -> list[Path]:
+    novel_dir = _novel_dir(novel_id)
+    workspace = Path(get_workspace())
+    return [
+        novel_dir / "bgm",
+        novel_dir / "audio_drama",
+        workspace / "assets" / "bgm",
+    ]
+
+
+def _probe_audio_duration_safe(audio_file: Path) -> float | None:
+    """轻量探测音频时长（优先 ffprobe，WAV 时回退 stdlib wave）。"""
+    dur = _probe_duration(audio_file)
+    if dur > 0:
+        return round(dur, 2)
+    try:
+        with audio_file.open("rb") as f:
+            head = f.read(4)
+        if head == b"RIFF":
+            with wave.open(str(audio_file), "rb") as wf:
+                rate = wf.getframerate()
+                if rate > 0:
+                    return round(wf.getnframes() / float(rate), 2)
+    except Exception:
+        pass
     return None
 
 
@@ -215,7 +256,9 @@ def get_audio_drama_status(novel_id: str, chapter_num: int):
 
     script_dict = _load_saved_script(novel_id, chapter_num)
     audio_file = _audio_path(novel_id, chapter_num)
-    has_audio = audio_file.exists() and audio_file.stat().st_size > 0
+    size_bytes = audio_file.stat().st_size if audio_file.exists() else 0
+    has_audio = size_bytes > 0
+    duration_sec = _probe_audio_duration_safe(audio_file) if has_audio else None
 
     return {
         "novel_id": novel_id,
@@ -224,6 +267,8 @@ def get_audio_drama_status(novel_id: str, chapter_num: int):
         "has_audio": has_audio,
         "script": script_dict,
         "audio_url": _audio_url(novel_id, chapter_num) if has_audio else None,
+        "duration_sec": duration_sec,
+        "size_bytes": size_bytes if has_audio else None,
         "available_voices": AVAILABLE_ZH_VOICES,
     }
 
@@ -302,14 +347,21 @@ def render_chapter_audio_drama(
     if not script.lines:
         raise HTTPException(400, "台本中没有任何有效台词，无法合成音频")
 
+    try:
+        safe_bgm = resolve_safe_bgm_path(req.bgm_path, _bgm_allowed_roots(novel_id))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
     out_mp3 = _audio_path(novel_id, chapter_num)
     try:
         render_info = render_audio_drama(
             script,
             out_mp3,
-            bgm_path=req.bgm_path,
+            bgm_path=str(safe_bgm) if safe_bgm is not None else None,
             bgm_volume=req.bgm_volume,
         )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
         log.error("广播剧合成失败 (%s ch%d): %s", novel_id, chapter_num, exc)
         raise HTTPException(500, f"Audio drama render failed: {exc}") from exc
@@ -325,14 +377,23 @@ def render_chapter_audio_drama(
 
 @router.get("/{novel_id}/chapters/{chapter_num}/audio-drama/audio")
 def get_audio_drama_file(novel_id: str, chapter_num: int):
-    """下载/流式播放已合成的单章广播剧 MP3。"""
+    """下载/流式播放已合成的单章广播剧音频（按文件头自动识别 WAV / MP3 MIME）。"""
     _validate_chapter_num(chapter_num)
     audio_file = _audio_path(novel_id, chapter_num)
     if not audio_file.exists():
         raise HTTPException(404, f"Audio drama not rendered for chapter {chapter_num}")
 
+    with audio_file.open("rb") as f:
+        head = f.read(4)
+    if head == b"RIFF":
+        media_type = "audio/wav"
+        filename = f"chapter_{chapter_num:03d}_drama.wav"
+    else:
+        media_type = "audio/mpeg"
+        filename = f"chapter_{chapter_num:03d}_drama.mp3"
+
     return FileResponse(
         path=str(audio_file),
-        media_type="audio/mpeg",
-        filename=f"chapter_{chapter_num:03d}_drama.mp3",
+        media_type=media_type,
+        filename=filename,
     )

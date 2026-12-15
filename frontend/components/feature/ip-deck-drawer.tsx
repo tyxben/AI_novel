@@ -29,13 +29,31 @@ export interface IpDeckDrawerProps {
   onClose: () => void;
 }
 
+export interface IpDeckTextIssue {
+  rule?: string;
+  severity?: string;
+  message?: string;
+  reason?: string;
+  issue?: string;
+  description?: string;
+}
+
+export interface IpDeckSlideVisualQc {
+  score?: number;
+  passed?: boolean;
+  feedback?: string;
+  suggestions?: string[];
+}
+
 export interface IpDeckSlideReport {
   slide_number: number;
   title?: string;
   score?: number;
   passed?: boolean;
-  issues?: string[];
+  issues?: Array<string | IpDeckTextIssue>;
+  text_issues?: Array<string | IpDeckTextIssue>;
   suggestions?: string[];
+  visual?: IpDeckSlideVisualQc | null;
 }
 
 export interface IpDeckQcReport {
@@ -154,6 +172,43 @@ function formatScore(score: number): string {
   return Number.isInteger(score) ? String(score) : score.toFixed(1);
 }
 
+function collectTextMessages(val: unknown): string[] {
+  if (!val) return [];
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  if (Array.isArray(val)) {
+    const out: string[] = [];
+    for (const item of val) {
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (trimmed) out.push(trimmed);
+      } else if (item && typeof item === "object") {
+        const obj = item as Record<string, unknown>;
+        const text = String(
+          obj.message ?? obj.reason ?? obj.issue ?? obj.description ?? ""
+        ).trim();
+        if (text) out.push(text);
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+function extractSlideHints(slideQc?: IpDeckSlideReport): string[] {
+  if (!slideQc) return [];
+  const rawList = [
+    ...collectTextMessages(slideQc.issues),
+    ...collectTextMessages(slideQc.text_issues),
+    ...collectTextMessages(slideQc.visual?.feedback),
+    ...collectTextMessages(slideQc.suggestions),
+    ...collectTextMessages(slideQc.visual?.suggestions),
+  ];
+  return Array.from(new Set(rawList));
+}
+
 export function IpDeckDrawer({
   novelId,
   novelTitle,
@@ -167,18 +222,35 @@ export function IpDeckDrawer({
   const [error, setError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const onCloseRef = useRef(onClose);
 
   useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  // ESC key + background body scroll lock (decoupled from onClose identity & in-flight generation)
+  useEffect(() => {
     if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => {
-      abortRef.current?.abort();
+      document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open, onClose]);
+  }, [open]);
+
+  // Reset state on novel change and abort on unmount
+  useEffect(() => {
+    setResult(null);
+    setError(null);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [novelId]);
 
   const slideReportMap = useMemo(() => {
     const map = new Map<number, IpDeckSlideReport>();
@@ -216,14 +288,17 @@ export function IpDeckDrawer({
         throw new Error(await extractErrorDetail(res));
       }
       const json = (await res.json()) as IpDeckResponse;
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && abortRef.current === controller) {
         setResult(json);
       }
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
-      setError(e instanceof Error ? e.message : "生成 IP 路演提案 PPT 失败");
+      if (abortRef.current === controller) {
+        setError(e instanceof Error ? e.message : "生成 IP 路演提案 PPT 失败");
+      }
     } finally {
-      if (!controller.signal.aborted) {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
         setGenerating(false);
       }
     }
@@ -232,7 +307,7 @@ export function IpDeckDrawer({
   if (!open) return null;
 
   const qc = result?.qc_report;
-  const qcPassed = qc ? qc.passed || qc.overall_score >= 7.5 : false;
+  const qcPassed = qc ? Boolean(qc.passed) : false;
   const slides = result?.slides ?? [];
 
   return (
@@ -505,8 +580,12 @@ export function IpDeckDrawer({
                       const pageNum = slide.slide_number ?? idx + 1;
                       const bullets = slide.bullets ?? slide.bullet_points ?? [];
                       const slideQc = slideReportMap.get(pageNum);
-                      const slideIssues = slideQc?.issues ?? [];
+                      const slideIssues = extractSlideHints(slideQc);
                       const hasIssues = slideIssues.length > 0;
+                      const slidePassed =
+                        typeof slideQc?.passed === "boolean"
+                          ? slideQc.passed
+                          : !hasIssues && (slideQc?.score ?? 0) >= 7.5;
 
                       return (
                         <article
@@ -537,7 +616,7 @@ export function IpDeckDrawer({
                             {slideQc && typeof slideQc.score === "number" && (
                               <span
                                 className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${
-                                  !hasIssues && slideQc.score >= 7.5
+                                  slidePassed
                                     ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
                                     : "bg-amber-50 text-amber-800 ring-amber-200"
                                 }`}

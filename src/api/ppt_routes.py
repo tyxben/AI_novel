@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -148,24 +151,49 @@ def _find_slide_images(project_dir: Path) -> list[Path]:
 
 
 def _get_optional_decision_gate() -> Any | None:
-    """Best-effort loader for local LiquidAI/d1-2B decision gate (non-fatal if absent)."""
+    """使用权威配置加载器按需构建 DecisionGate（严格尊重 enabled=false）。"""
     try:
-        from src.novel.services.decision_gate import (
-            create_decision_gate,
-            probe_decision_gate_environment,
-        )
+        from src.novel.services.decision_gate import load_configured_decision_gate
 
-        env = probe_decision_gate_environment()
-        hw = env.get("hardware") or {}
-        local_models = env.get("local_models") or []
-        has_local_d1 = any(
-            m.get("name") == "d1-2B" and m.get("complete") for m in local_models
-        )
-        if not (has_local_d1 and hw.get("torch_installed") and hw.get("transformers_installed")):
-            return None
-        return create_decision_gate({"decision_gate": {"enabled": True, "backend": "local_d1"}})
+        return load_configured_decision_gate()
     except Exception:
         return None
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _status_to_progress(status: str) -> float:
+    if status == "completed":
+        return 1.0
+    if status == "outline_ready":
+        return 0.5
+    return 0.0
+
+
+def _iso_mtime(path: Path) -> str:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
+    except Exception:
+        return datetime.now(timezone.utc).isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +260,7 @@ def list_ppt():
             "id": d.name,
             "name": d.name,
             "status": "unknown",
+            "updatedAt": _iso_mtime(d),
         }
 
         # Load checkpoint for metadata
@@ -241,6 +270,9 @@ def list_ppt():
                 ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
                 data = ckpt.get("data", ckpt)
                 stages = data.get("stages", {})
+
+                if ckpt.get("timestamp"):
+                    info["updatedAt"] = str(ckpt["timestamp"])
 
                 # Determine status from stages
                 if stages.get("design"):
@@ -276,6 +308,8 @@ def list_ppt():
                         info["novel_id"] = slides_meta["novel_id"]
                     if slides_meta.get("theme"):
                         info["theme"] = slides_meta["theme"]
+                    if slides_meta.get("created_at") and not ckpt_file.exists():
+                        info["updatedAt"] = str(slides_meta["created_at"])
             except Exception:
                 pass
 
@@ -290,6 +324,7 @@ def list_ppt():
             info["output_html"] = str(f)
             break
 
+        info["progress"] = _status_to_progress(str(info["status"]))
         projects.append(info)
 
     return projects
@@ -307,7 +342,11 @@ def get_ppt(project_id: str):
         "id": project_id,
         "name": project_id,
         "status": "unknown",
+        "source_type": "standard",
+        "total_pages": 0,
         "outline": None,
+        "slides": [],
+        "pptx_url": None,
         "quality_report": None,
         "files": [],
     }
@@ -331,6 +370,11 @@ def get_ppt(project_id: str):
 
             info["outline"] = stages.get("outline", {}).get("data")
             info["quality_report"] = data.get("quality_report")
+            if data.get("source_type") or data.get("source"):
+                info["source_type"] = str(data.get("source_type") or data.get("source"))
+
+            if isinstance(info["outline"], list):
+                info["total_pages"] = len(info["outline"])
 
             if stages.get("design"):
                 info["status"] = "completed"
@@ -349,6 +393,13 @@ def get_ppt(project_id: str):
                     info["name"] = slides_meta["title"]
                 if isinstance(slides_meta.get("slides"), list):
                     info["slides"] = slides_meta["slides"]
+                    info["total_pages"] = len(slides_meta["slides"])
+                elif slides_meta.get("slide_count"):
+                    info["total_pages"] = int(slides_meta["slide_count"])
+                if slides_meta.get("source_type"):
+                    info["source_type"] = str(slides_meta["source_type"])
+                elif slides_meta.get("novel_id") and info["source_type"] == "standard":
+                    info["source_type"] = "novel_ip_deck"
                 if slides_meta.get("qc_report") and not info["quality_report"]:
                     info["quality_report"] = slides_meta["qc_report"]
                 if slides_meta.get("novel_id"):
@@ -414,17 +465,14 @@ def layout_qc_ppt(project_id: str, req: Optional[PPTLayoutQCRequest] = None):
         decision_gate=decision_gate,
     )
 
-    # Best-effort persist latest qc_report back into slides.json
+    # Best-effort atomically persist latest qc_report back into slides.json
     slides_file = project_dir / "slides.json"
     if slides_file.is_file():
         try:
             raw = json.loads(slides_file.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 raw["qc_report"] = qc_report
-                slides_file.write_text(
-                    json.dumps(raw, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
+                _atomic_write_json(slides_file, raw)
         except Exception:
             pass
 

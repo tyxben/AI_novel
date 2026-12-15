@@ -485,3 +485,164 @@ def test_settings_api_decision_gate_probe_test_and_local_yaml_isolation(tmp_path
     )
     assert test_res.status_code == 200
     assert test_res.json()["passed"] == 4
+
+
+# ---------------------------------------------------------------------------
+# 6. Security (RCE / SSRF), Concurrency Locks, Config Loader & Deep Merge
+# ---------------------------------------------------------------------------
+
+
+def test_validate_local_d1_model_id_blocks_untrusted_repos_and_traversal(tmp_path, monkeypatch):
+    from src.novel.services.decision_gate import (
+        LocalD1DecisionBackend,
+        run_decision_gate_self_test,
+        validate_local_d1_model_id,
+    )
+
+    assert validate_local_d1_model_id("LiquidAI/d1-2B") == "LiquidAI/d1-2B"
+
+    # 受控缓存子目录允许
+    fake_home = tmp_path / "home"
+    trusted_dir = fake_home / ".cache" / "decision_models" / "d1-2B"
+    trusted_dir.mkdir(parents=True)
+    monkeypatch.setattr("pathlib.Path.home", lambda: fake_home)
+    assert validate_local_d1_model_id(str(trusted_dir)) == str(trusted_dir.resolve())
+
+    # 恶意仓库名、任意路径、穿越路径均拒绝
+    for bad in (
+        "attacker/evil-rce-model",
+        "LiquidAI/d1-../../evil",
+        "/etc/passwd",
+        str(tmp_path / "untrusted_model"),
+        str(fake_home / ".cache" / "decision_models" / ".." / "evil"),
+        "",
+    ):
+        with pytest.raises(ValueError, match="不受信任"):
+            validate_local_d1_model_id(bad)
+
+    with pytest.raises(ValueError, match="不受信任"):
+        LocalD1DecisionBackend(model_name="attacker/evil-rce-model")
+
+    st_err = run_decision_gate_self_test({"backend": "local_d1", "model": "attacker/evil-rce-model"})
+    assert st_err["status"] == "error"
+    assert "不受信任" in st_err["message"]
+
+
+def test_validate_system_one_url_blocks_metadata_ssrf_and_http_media_raises():
+    from src.novel.services.decision_gate import (
+        SystemOneHTTPBackend,
+        run_decision_gate_self_test,
+        validate_system_one_url,
+    )
+
+    assert validate_system_one_url("http://localhost:11434/v1/systemone") == "http://localhost:11434/v1/systemone"
+
+    for bad_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.170.2/v2/credentials",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "file:///etc/passwd",
+        "ftp://localhost:21/v1",
+    ):
+        with pytest.raises(ValueError):
+            validate_system_one_url(bad_url)
+        with pytest.raises(ValueError):
+            SystemOneHTTPBackend(base_url=bad_url)
+
+    st_err = run_decision_gate_self_test({
+        "backend": "system_one_http",
+        "base_url": "http://169.254.169.254/latest/meta-data",
+    })
+    assert st_err["status"] == "error"
+
+    # 传 media 必须抛 NotImplementedError，绝不静默丢弃图片盲评
+    backend = SystemOneHTTPBackend(base_url="http://localhost:11434/v1/systemone")
+    with pytest.raises(NotImplementedError, match="暂不支持远端多模态图像质检"):
+        backend.evaluate("state", {"q": {"type": "noul", "instructions": "ok?"}}, media=[object()])
+    backend.close()
+
+
+def test_local_d1_backend_has_infer_lock_and_shared_per_model_lock(monkeypatch):
+    import threading
+    from src.novel.services.decision_gate import LocalD1DecisionBackend
+
+    shared_lock = threading.Lock()
+    lock_held_during_infer = []
+
+    class FakeModel:
+        def system_one(self, state, questions, media=None):
+            lock_held_during_infer.append(shared_lock.locked())
+            return {"answers": {k: {"noul": 0.9} for k in questions}}
+
+    monkeypatch.setattr(
+        "src.novel.services.decision_gate._load_d1_model",
+        lambda model_id, device="auto": (FakeModel(), "cpu", shared_lock),
+    )
+
+    backend = LocalD1DecisionBackend(model_name="LiquidAI/d1-2B", device="cpu")
+    assert hasattr(backend, "_infer_lock")
+    answers, _ms = backend.evaluate("测试上下文", {"q": {"type": "noul", "instructions": "好吗？"}})
+    assert answers["q"]["noul"] == 0.9
+    assert backend._infer_lock is shared_lock
+    assert lock_held_during_infer == [True]
+
+
+def test_load_configured_decision_gate_respects_enabled_flag(monkeypatch):
+    from src.novel.services.decision_gate import load_configured_decision_gate
+
+    monkeypatch.setattr(
+        "src.config_manager.load_config",
+        lambda _p=None: {"novel": {"decision_gate": {"enabled": False, "backend": "local_d1"}}},
+    )
+    assert load_configured_decision_gate() is None
+
+    monkeypatch.setattr(
+        "src.config_manager.load_config",
+        lambda _p=None: {
+            "novel": {
+                "decision_gate": {
+                    "enabled": True,
+                    "backend": "local_d1",
+                    "model": "LiquidAI/d1-2B",
+                }
+            }
+        },
+    )
+    gate = load_configured_decision_gate()
+    assert gate is not None
+
+
+def test_put_settings_deep_merges_nested_dicts_preserving_siblings(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import yaml
+
+    import src.api.settings_routes as sr
+    from src.api.app import app
+
+    cfg_yaml = tmp_path / "config.yaml"
+    cfg_yaml.write_text(
+        yaml.dump(
+            {
+                "novel": {
+                    "llm": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.7},
+                    "default_genre": "玄幻",
+                }
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sr, "_CONFIG_PATH", cfg_yaml)
+
+    client = TestClient(app)
+    res = client.put(
+        "/api/settings",
+        json={"novel": {"llm": {"model": "deepseek-reasoner"}}},
+    )
+    assert res.status_code == 200
+
+    saved = yaml.safe_load(cfg_yaml.read_text(encoding="utf-8"))
+    assert saved["novel"]["llm"]["model"] == "deepseek-reasoner"
+    assert saved["novel"]["llm"]["provider"] == "deepseek"
+    assert saved["novel"]["llm"]["temperature"] == pytest.approx(0.7)
+    assert saved["novel"]["default_genre"] == "玄幻"

@@ -46,6 +46,7 @@ export interface VoiceOption {
 
 export interface CastMember {
   speaker: string;
+  character?: string;
   voice: string;
   role_hint?: string;
   gender?: string;
@@ -55,6 +56,7 @@ export interface CastMember {
 export interface DialogueLine {
   line_id?: string | number;
   index?: number;
+  kind?: "narration" | "dialogue" | string;
   speaker: string;
   type?: "narration" | "dialogue" | string;
   is_narration?: boolean;
@@ -144,6 +146,18 @@ const EMOTION_KEYS: EmotionKey[] = [
   "excited",
 ];
 
+// 与后端 src/tts/audio_drama.py 的 EMOTION_PROSODY 保持一致
+const EMOTION_PROSODY_MAP: Record<EmotionKey, { rate: string; pitch: string }> = {
+  calm: { rate: "+0%", pitch: "+0Hz" },
+  angry: { rate: "+12%", pitch: "+4Hz" },
+  sarcastic: { rate: "-4%", pitch: "+2Hz" },
+  fearful: { rate: "+8%", pitch: "+5Hz" },
+  sad: { rate: "-12%", pitch: "-4Hz" },
+  excited: { rate: "+14%", pitch: "+5Hz" },
+};
+
+const RENDER_AUDIO_TIMEOUT_MS = 300_000;
+
 function getStoredApiKeysHeader(): Record<string, string> {
   if (typeof window === "undefined") return {};
   try {
@@ -200,12 +214,10 @@ function normalizeVoices(
         : item.description
         ? String(item.description)
         : undefined;
-      const parts = [name || id];
-      if (gender && !parts[0].includes(gender)) parts.push(gender);
-      if (style && !parts[0].includes(style)) parts.push(style);
+      const fallback = DEFAULT_EDGE_TTS_VOICES.find((v) => v.id === id);
       parsed.push({
         id,
-        label: parts.join(" · "),
+        label: name || fallback?.label || id,
         gender,
         style,
       });
@@ -233,6 +245,7 @@ function normalizeCast(
       result.push({
         ...item,
         speaker,
+        character: speaker,
         voice: String(item.voice ?? item.voice_id ?? defaultVoice),
         role_hint: String(
           item.role_hint ?? item.role ?? item.description ?? item.persona ?? ""
@@ -246,10 +259,11 @@ function normalizeCast(
       if (!name || seen.has(name)) continue;
       seen.add(name);
       if (typeof val === "string") {
-        result.push({ speaker: name, voice: val, role_hint: "" });
+        result.push({ speaker: name, character: name, voice: val, role_hint: "" });
       } else if (val && typeof val === "object") {
         result.push({
           speaker: name,
+          character: name,
           voice: String(val.voice ?? defaultVoice),
           role_hint: String(val.role_hint ?? val.description ?? ""),
         });
@@ -263,6 +277,7 @@ function normalizeCast(
       seen.add(sp);
       result.push({
         speaker: sp,
+        character: sp,
         voice: line.voice || defaultVoice,
         role_hint: sp === "旁白" ? "全章叙事旁白" : "出场角色",
       });
@@ -288,6 +303,8 @@ function normalizeEmotion(val: unknown): EmotionKey {
 }
 
 function isNarrationLine(line: DialogueLine): boolean {
+  if (line.kind === "narration") return true;
+  if (line.kind === "dialogue") return false;
   if (typeof line.is_narration === "boolean") return line.is_narration;
   if (line.type === "narration" || line.type === "旁白") return true;
   if (line.type === "dialogue" || line.type === "对白") return false;
@@ -345,16 +362,49 @@ export function AudioDramaDrawer({
   const [notice, setNotice] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const analyzeAbortRef = useRef<AbortController | null>(null);
+  const renderAbortRef = useRef<AbortController | null>(null);
+  const onCloseRef = useRef(onClose);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const basePath = useMemo(
     () =>
       `${API_BASE}/api/novels/${encodeURIComponent(novelId)}/chapters/${chapterNum}/audio-drama`,
     [novelId, chapterNum]
   );
+  const activeBasePathRef = useRef(basePath);
+  activeBasePathRef.current = basePath;
+
+  const abortAllPending = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    analyzeAbortRef.current?.abort();
+    analyzeAbortRef.current = null;
+    renderAbortRef.current?.abort();
+    renderAbortRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortAllPending();
+    };
+  }, [abortAllPending]);
 
   const applyResponseData = useCallback((json: AudioDramaResponse) => {
-    const voiceList = normalizeVoices(json.available_voices);
-    setVoices(voiceList);
+    const hasIncomingVoices =
+      Array.isArray(json.available_voices) && json.available_voices.length > 0;
+    const voiceList = hasIncomingVoices
+      ? normalizeVoices(json.available_voices)
+      : DEFAULT_EDGE_TTS_VOICES;
+    if (hasIncomingVoices) {
+      setVoices(voiceList);
+    }
     const defaultVoice = voiceList[0]?.id ?? "zh-CN-YunxiNeural";
 
     if (json.script && Array.isArray(json.script.lines)) {
@@ -416,64 +466,108 @@ export function AudioDramaDrawer({
       null;
     if (typeof dur === "number") {
       setDurationSec(dur);
+    } else {
+      setDurationSec((prev) => (json.audio_url === null ? null : prev ?? null));
     }
   }, []);
 
   const loadAudioDrama = useCallback(async () => {
+    const reqBasePath = basePath;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(basePath, {
+      const res = await fetch(reqBasePath, {
         signal: controller.signal,
         headers: {
           ...getStoredApiKeysHeader(),
         },
         cache: "no-store",
       });
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return;
+      }
       if (res.status === 404) {
-        if (!controller.signal.aborted) {
-          setScript(null);
-          setCastList([]);
-          setAudioUrl(null);
-          setDurationSec(null);
-        }
+        setScript(null);
+        setCastList([]);
+        setAudioUrl(null);
+        setDurationSec(null);
         return;
       }
       if (!res.ok) {
         throw new Error(await extractErrorDetail(res));
       }
       const json = (await res.json()) as AudioDramaResponse;
-      if (!controller.signal.aborted) {
+      if (
+        !controller.signal.aborted &&
+        mountedRef.current &&
+        activeBasePathRef.current === reqBasePath
+      ) {
         applyResponseData(json);
       }
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
-      if (!controller.signal.aborted) {
+      if (
+        !controller.signal.aborted &&
+        mountedRef.current &&
+        activeBasePathRef.current === reqBasePath
+      ) {
         setError(e instanceof Error ? e.message : "加载广播剧台本失败");
       }
     } finally {
-      if (!controller.signal.aborted) {
+      if (
+        !controller.signal.aborted &&
+        mountedRef.current &&
+        activeBasePathRef.current === reqBasePath
+      ) {
         setLoading(false);
       }
     }
   }, [basePath, applyResponseData]);
 
+  // ESC key + background body scroll lock (decoupled from data loading & onClose identity)
   useEffect(() => {
     if (!open) return;
-    setNotice(null);
-    loadAudioDrama();
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => {
-      abortRef.current?.abort();
+      document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open, loadAudioDrama, onClose]);
+  }, [open]);
+
+  // Chapter switch / open data loading (only depends on open & basePath)
+  useEffect(() => {
+    abortAllPending();
+    setScript(null);
+    setCastList([]);
+    setAudioUrl(null);
+    setDurationSec(null);
+    setError(null);
+    setNotice(null);
+    setAnalyzing(false);
+    setRendering(false);
+
+    if (!open) {
+      setLoading(false);
+      return;
+    }
+
+    loadAudioDrama();
+    return () => {
+      abortAllPending();
+    };
+  }, [open, basePath, loadAudioDrama, abortAllPending]);
 
   const customCastMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -487,22 +581,32 @@ export function AudioDramaDrawer({
 
   const buildPayloadScript = useCallback((): AudioDramaScript | null => {
     if (!script) return null;
+    const normalizedCastPayload: CastMember[] = castList.map((member) => ({
+      ...member,
+      character: member.speaker,
+    }));
     return {
       ...script,
       cast:
         castFormat === "record"
-          ? Object.fromEntries(castList.map((c) => [c.speaker, c.voice]))
-          : castList,
+          ? Object.fromEntries(normalizedCastPayload.map((c) => [c.speaker, c.voice]))
+          : normalizedCastPayload,
     };
   }, [script, castList, castFormat]);
 
   const handleAnalyzeScript = async () => {
+    const reqBasePath = basePath;
+    analyzeAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyzeAbortRef.current = controller;
+
     setAnalyzing(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await fetch(`${basePath}/script`, {
+      const res = await fetch(`${reqBasePath}/script`, {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
           ...getStoredApiKeysHeader(),
@@ -516,13 +620,28 @@ export function AudioDramaDrawer({
         throw new Error(await extractErrorDetail(res));
       }
       const json = (await res.json()) as AudioDramaResponse;
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return;
+      }
       applyResponseData(json);
       const count = json.script?.lines?.length ?? 0;
       setNotice(`台本分析完成，已切分 ${count} 句台词并分配角色音色。`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "分析台本失败，请稍后重试");
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setError(e instanceof Error ? e.message : "分析台本失败，请稍后重试");
+      }
     } finally {
-      setAnalyzing(false);
+      if (analyzeAbortRef.current === controller) {
+        analyzeAbortRef.current = null;
+      }
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setAnalyzing(false);
+      }
     }
   };
 
@@ -532,12 +651,23 @@ export function AudioDramaDrawer({
       setError("请先点击「分析台本与分配音色」生成分角色台本。");
       return;
     }
+    const reqBasePath = basePath;
+    renderAbortRef.current?.abort();
+    const controller = new AbortController();
+    renderAbortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, RENDER_AUDIO_TIMEOUT_MS);
+
     setRendering(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await fetch(`${basePath}/render`, {
+      const res = await fetch(`${reqBasePath}/render`, {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
           ...getStoredApiKeysHeader(),
@@ -551,13 +681,39 @@ export function AudioDramaDrawer({
         throw new Error(await extractErrorDetail(res));
       }
       const json = (await res.json()) as AudioDramaResponse;
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return;
+      }
       applyResponseData(json);
       setCacheBust(Date.now());
       setNotice("多角色广播剧 MP3 合成成功，可直接试听或下载。");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "合成多角色 MP3 失败");
+      if (e instanceof DOMException && e.name === "AbortError") {
+        if (
+          timedOut &&
+          mountedRef.current &&
+          activeBasePathRef.current === reqBasePath
+        ) {
+          setError("多角色广播剧合成等待超时（300s），请稍后刷新查看或重试。");
+        }
+      } else if (
+        mountedRef.current &&
+        activeBasePathRef.current === reqBasePath
+      ) {
+        setError(e instanceof Error ? e.message : "合成多角色 MP3 失败");
+      }
     } finally {
-      setRendering(false);
+      window.clearTimeout(timeoutId);
+      if (renderAbortRef.current === controller) {
+        renderAbortRef.current = null;
+      }
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setRendering(false);
+      }
     }
   };
 
@@ -595,6 +751,7 @@ export function AudioDramaDrawer({
               ...line,
               speaker: newSpeaker,
               voice: targetVoice,
+              kind: narration ? "narration" : "dialogue",
               type: narration ? "narration" : "dialogue",
               is_narration: narration,
             }
@@ -605,10 +762,13 @@ export function AudioDramaDrawer({
   };
 
   const handleLineEmotionChange = (lineIdx: number, emotion: EmotionKey) => {
+    const prosody = EMOTION_PROSODY_MAP[emotion] ?? EMOTION_PROSODY_MAP.calm;
     setScript((prev) => {
       if (!prev) return prev;
       const nextLines = prev.lines.map((line, i) =>
-        i === lineIdx ? { ...line, emotion } : line
+        i === lineIdx
+          ? { ...line, emotion, rate: prosody.rate, pitch: prosody.pitch }
+          : line
       );
       return { ...prev, lines: nextLines };
     });

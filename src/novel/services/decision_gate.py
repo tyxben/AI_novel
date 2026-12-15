@@ -19,11 +19,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, Sequence
@@ -564,20 +566,105 @@ def _classify_zone(prob_yes: float, pass_threshold: float, fail_threshold: float
     return "uncertain"
 
 
+_TRUSTED_LOCAL_D1_REPO_RE = re.compile(r"^LiquidAI/d1-[A-Za-z0-9._-]+$")
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset({
+    "169.254.169.254",
+    "169.254.170.2",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "100.100.100.200",
+    "fd00:ec2::254",
+})
+
+
+def _trusted_local_model_roots() -> tuple[Path, Path]:
+    return (
+        (Path.home() / ".cache" / "decision_models").resolve(),
+        (Path.home() / ".cache" / "modelscope").resolve(),
+    )
+
+
+def validate_local_d1_model_id(model_id: str) -> str:
+    """校验本地决策模型仓库名或本地路径，阻断任意远端 trust_remote_code RCE 与路径穿越。"""
+    cleaned = str(model_id or "").strip()
+    if not cleaned:
+        raise ValueError("不受信任的本地决策模型路径或仓库名")
+
+    # 1. 官方受信任仓库名白名单（如 LiquidAI/d1-2B），严禁包含 ..
+    if ".." not in cleaned and _TRUSTED_LOCAL_D1_REPO_RE.fullmatch(cleaned):
+        return cleaned
+
+    # 2. 受控缓存根目录内的真实子目录（防符号链接/.. 穿越）
+    try:
+        resolved = Path(cleaned).expanduser().resolve()
+    except Exception as exc:
+        raise ValueError("不受信任的本地决策模型路径或仓库名") from exc
+
+    for root in _trusted_local_model_roots():
+        if resolved != root and resolved.is_relative_to(root):
+            return str(resolved)
+
+    raise ValueError("不受信任的本地决策模型路径或仓库名")
+
+
+def validate_system_one_url(url: str) -> str:
+    """校验 SystemOneHTTPBackend 远端地址，仅允许 http/https 并阻断云元数据与 link-local SSRF。"""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        raise ValueError("SystemOne URL 不能为空")
+
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"不受支持的 SystemOne URL 协议: {scheme or '<empty>'}（仅允许 http/https）")
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise ValueError("SystemOne URL 缺少合法主机名")
+
+    if (
+        hostname in _BLOCKED_METADATA_HOSTS
+        or hostname.endswith(".metadata.google.internal")
+        or hostname.endswith(".metadata.goog")
+    ):
+        raise ValueError(f"禁止访问云元数据地址: {hostname}")
+
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+            raise ValueError(f"禁止访问受限网络地址: {hostname}")
+
+    return cleaned
+
+
 def _resolve_local_model_path(model_id: str) -> str:
     """自动解析本地原生决策模型目录（优先 ~/.cache/decision_models/<short>）。"""
-    p = Path(model_id).expanduser()
+    validated = validate_local_d1_model_id(model_id)
+    p = Path(validated).expanduser()
     if p.exists():
-        return str(p)
-    short = model_id.split("/")[-1]
-    candidates = [
-        Path.home() / ".cache" / "decision_models" / short,
-        Path.home() / ".cache" / "modelscope" / short,
-    ]
-    for cand in candidates:
-        if cand.is_dir() and (cand / "config.json").exists() and list(cand.glob("*.safetensors")):
+        resolved = p.resolve()
+        for root in _trusted_local_model_roots():
+            if resolved != root and resolved.is_relative_to(root):
+                return str(resolved)
+        raise ValueError("不受信任的本地决策模型路径或仓库名")
+
+    short = validated.split("/")[-1]
+    for root in _trusted_local_model_roots():
+        cand = (root / short).resolve()
+        if (
+            cand != root
+            and cand.is_relative_to(root)
+            and cand.is_dir()
+            and (cand / "config.json").exists()
+            and list(cand.glob("*.safetensors"))
+        ):
             return str(cand)
-    return model_id
+    return validated
 
 
 def _patch_transformers_kernel_compat() -> None:
@@ -638,11 +725,14 @@ class SystemOneBackend(Protocol):
 # ---------------------------------------------------------------------------
 
 _D1_MODEL_CACHE: dict[tuple[str, str, str], Any] = {}
+_D1_INFER_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
 _D1_MODEL_LOCK = threading.Lock()
 
 
-def _load_d1_model(model_id: str, device: str | None = None) -> tuple[Any, str]:
-    """线程安全懒加载并缓存本地 LiquidAI d1 原生决策模型。"""
+def _load_d1_model(
+    model_id: str, device: str | None = None
+) -> tuple[Any, str, threading.Lock]:
+    """线程安全懒加载并缓存本地 LiquidAI d1 原生决策模型及对应并发推理锁。"""
     import torch
     from transformers import AutoModel
 
@@ -669,8 +759,9 @@ def _load_d1_model(model_id: str, device: str | None = None) -> tuple[Any, str]:
 
     cache_key = (resolved, target_device, str(dtype))
     with _D1_MODEL_LOCK:
+        infer_lock = _D1_INFER_LOCKS.setdefault(cache_key, threading.Lock())
         if cache_key in _D1_MODEL_CACHE:
-            return _D1_MODEL_CACHE[cache_key], target_device
+            return _D1_MODEL_CACHE[cache_key], target_device, infer_lock
 
         t0 = time.perf_counter()
         log.info(
@@ -685,7 +776,7 @@ def _load_d1_model(model_id: str, device: str | None = None) -> tuple[Any, str]:
         model.eval()
         _D1_MODEL_CACHE[cache_key] = model
         log.info("原生 System One 模型加载完成，耗时 %.2fs", time.perf_counter() - t0)
-        return model, target_device
+        return model, target_device, infer_lock
 
 
 class LocalD1DecisionBackend:
@@ -697,17 +788,22 @@ class LocalD1DecisionBackend:
         device: str = "auto",
         max_context_chars: int = 8000,
     ) -> None:
-        self.model_name = model_name
+        self.model_name = validate_local_d1_model_id(model_name)
         self.device = device
         self.max_context_chars = max_context_chars
         self._model: Any = None
         self._resolved_device: str = "cpu"
+        self._init_lock = threading.Lock()
+        self._infer_lock: threading.Lock = threading.Lock()
 
     def _ensure_loaded(self) -> None:
-        if self._model is None:
-            self._model, self._resolved_device = _load_d1_model(
-                self.model_name, device=self.device
-            )
+        if self._model is not None:
+            return
+        with self._init_lock:
+            if self._model is None:
+                self._model, self._resolved_device, self._infer_lock = _load_d1_model(
+                    self.model_name, device=self.device
+                )
 
     def evaluate(
         self,
@@ -725,13 +821,14 @@ class LocalD1DecisionBackend:
             else state
         )
         t0 = time.perf_counter()
-        with torch.no_grad():
-            if media is not None:
-                out = self._model.system_one(clean_state, questions, media=list(media))
-            else:
-                out = self._model.system_one(clean_state, questions)
-        if self._resolved_device == "mps":
-            torch.mps.synchronize()
+        with self._infer_lock:
+            with torch.no_grad():
+                if media is not None:
+                    out = self._model.system_one(clean_state, questions, media=list(media))
+                else:
+                    out = self._model.system_one(clean_state, questions)
+            if self._resolved_device == "mps":
+                torch.mps.synchronize()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         answers = out.get("answers", out) if isinstance(out, dict) else {}
         return answers, elapsed_ms
@@ -754,10 +851,39 @@ class SystemOneHTTPBackend:
         max_context_chars: int = 8000,
     ) -> None:
         self.model_name = model_name
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_system_one_url(base_url).rstrip("/")
         self.api_key = api_key
-        self.timeout = timeout
+        self.timeout = float(timeout)
         self.max_context_chars = max_context_chars
+        self._client_lock = threading.Lock()
+        self._client: Any = None
+
+    def _get_client(self) -> Any:
+        import httpx
+
+        if self._client is not None:
+            return self._client
+        with self._client_lock:
+            if self._client is None:
+                self._client = httpx.Client(
+                    timeout=httpx.Timeout(self.timeout, connect=min(5.0, self.timeout))
+                )
+        return self._client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._client is not None:
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+                self._client = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def evaluate(
         self,
@@ -766,7 +892,10 @@ class SystemOneHTTPBackend:
         *,
         media: Sequence[Any] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], float]:
-        import httpx
+        if media:
+            raise NotImplementedError(
+                "SystemOneHTTPBackend 暂不支持远端多模态图像质检，请使用 local_d1 后端"
+            )
 
         clean_state = (
             _compact_context(state, max_chars=self.max_context_chars)
@@ -782,12 +911,12 @@ class SystemOneHTTPBackend:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
+        client = self._get_client()
         t0 = time.perf_counter()
-        resp = httpx.post(
+        resp = client.post(
             self.base_url,
             json=payload,
             headers=headers,
-            timeout=self.timeout,
         )
         resp.raise_for_status()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -1442,10 +1571,33 @@ class NovelDecisionGate:
         stance_ans = answers.get("stance", {})
         stance = str(stance_ans.get("choice") or "neutral")
         stance_conf = float(stance_ans.get("confidence", 0.0))
-        inj_ans = answers.get("injury", {})
-        raw_inj = int(round(float(inj_ans.get("score", 0))))
+        inj_ans = answers.get("injury", {}) or {}
         legend = inj_ans.get("legend") or {}
-        injury_level = raw_inj - 1 if (legend and "0" not in legend and "1" in legend) else raw_inj
+        raw_probs = inj_ans.get("probabilities") or {}
+        if "score" in inj_ans and inj_ans["score"] is not None:
+            raw_score_val = float(inj_ans["score"])
+            is_one_based = (
+                bool(legend) and "0" not in legend and "1" in legend
+            ) or (
+                not legend
+                and "0" not in raw_probs
+                and ("1" in raw_probs or "3" in raw_probs or raw_score_val >= 3.0)
+            )
+            raw_inj = int(round(raw_score_val))
+            injury_level = raw_inj - 1 if is_one_based else raw_inj
+        elif isinstance(raw_probs, dict) and raw_probs:
+            is_zero_based = ("0" in legend) or ("0" in raw_probs)
+            weights = [
+                (i, max(0.0, float(raw_probs.get(str(i if is_zero_based else i + 1), 0.0))))
+                for i in range(3)
+            ]
+            total_p = sum(p for _, p in weights)
+            if total_p > 0:
+                injury_level = int(round(sum(i * (p / total_p) for i, p in weights)))
+            else:
+                injury_level = 0
+        else:
+            injury_level = 0
         injury_level = max(0, min(2, injury_level))
         loc_ans = answers.get("location", {})
         location = loc_ans.get("text") if float(loc_ans.get("found", 0.0)) >= 0.5 else None
@@ -1565,6 +1717,33 @@ def create_decision_gate(config: dict[str, Any] | None) -> NovelDecisionGate | N
         return None
 
 
+def load_configured_decision_gate(
+    config_path: Path | None = None,
+) -> NovelDecisionGate | None:
+    """唯一权威配置加载器：从深合并的 config.yaml + config.local.yaml 按需构建 DecisionGate。
+
+    严格校验 ``novel.decision_gate.enabled == True`` 才构建，否则返回 ``None``。
+    """
+    try:
+        from src.config_manager import load_config
+
+        cfg = load_config(config_path)
+    except Exception as exc:
+        log.debug("加载全局配置失败（DecisionGate 将保持关闭）: %s", exc)
+        return None
+
+    if not isinstance(cfg, dict):
+        return None
+    novel_cfg = cfg.get("novel")
+    if not isinstance(novel_cfg, dict):
+        return None
+    dg_cfg = novel_cfg.get("decision_gate")
+    if not isinstance(dg_cfg, dict) or dg_cfg.get("enabled") is not True:
+        return None
+
+    return create_decision_gate({"decision_gate": dg_cfg})
+
+
 # ---------------------------------------------------------------------------
 # Environment Probe & Built-In Self-Test
 # ---------------------------------------------------------------------------
@@ -1591,7 +1770,7 @@ def _scan_local_model_dir(root: Path, *, default_org: str = "") -> list[dict[str
                 present = {p.name for p in shards}
                 complete = bool(needed) and needed.issubset(present)
             except Exception:
-                complete = True
+                complete = False
         total_bytes = sum(p.stat().st_size for p in shards)
         model_id = (
             f"LiquidAI/{entry.name}"
@@ -1650,8 +1829,16 @@ def probe_decision_gate_environment() -> dict[str, Any]:
     except Exception:
         pass
 
-    # 优先扫描 ~/.cache/decision_models/
-    local_models = _scan_local_model_dir(Path.home() / ".cache" / "decision_models")
+    # 优先扫描 ~/.cache/decision_models/，并合并 ~/.cache/modelscope/（按名称/路径去重）
+    local_models: list[dict[str, Any]] = []
+    seen_model_keys: set[str] = set()
+    for scan_root in _trusted_local_model_roots():
+        for entry in _scan_local_model_dir(scan_root):
+            dedup_key = entry["name"]
+            if dedup_key in seen_model_keys:
+                continue
+            seen_model_keys.add(dedup_key)
+            local_models.append(entry)
 
     # 探活本机 Ollama（支持 clef-flash 原生 /v1/systemone）
     ollama_models: list[str] = []
@@ -1713,6 +1900,25 @@ def run_decision_gate_self_test(dg_cfg: dict[str, Any]) -> dict[str, Any]:
     """一键自检：跑 4 条原生决策内置用例（口水话拦截 / 否定句里程碑 / 审稿路由 Choice / 一状态多问角色体检）。"""
     cfg = dict(dg_cfg or {})
     cfg["enabled"] = True
+
+    raw_backend = str(cfg.get("backend") or "local_d1").lower()
+    is_http = raw_backend in {"system_one_http", "openai_logprobs", "http", "ollama"}
+    try:
+        if is_http:
+            validate_system_one_url(
+                str(cfg.get("base_url") or "http://localhost:11434/v1/systemone")
+            )
+        else:
+            validate_local_d1_model_id(str(cfg.get("model") or _DEFAULT_MODEL))
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "message": str(exc),
+            "passed": 0,
+            "total": 4,
+            "checks": [],
+        }
+
     gate = create_decision_gate({"decision_gate": cfg})
     if gate is None:
         return {
@@ -1808,6 +2014,9 @@ __all__ = [
     "extract_prose_probe_chunks",
     "extract_seam_slice",
     "extract_structural_digest_slice",
+    "load_configured_decision_gate",
     "probe_decision_gate_environment",
     "run_decision_gate_self_test",
+    "validate_local_d1_model_id",
+    "validate_system_one_url",
 ]

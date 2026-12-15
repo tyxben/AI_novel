@@ -582,3 +582,178 @@ class TestStateWritebackDecisionGateWiring:
         ]
         assert len(dg_decisions) == 1
         assert dg_decisions[0]["data"]["newly_marked_dead"] == []
+
+    def test_death_marks_character_profile_status_as_deceased_enum_and_preserves_snapshot(self):
+        from src.novel.models.character import CharacterProfile
+
+        class FakeGate:
+            def inspect_character_state(self, _snippet: str, name: str, **_kw):
+                return CharacterStateCheck(
+                    character_name=name,
+                    is_dead=(name == "赵虎"),
+                    prob_dead=0.95 if name == "赵虎" else 0.05,
+                    stance="enemy",
+                    stance_confidence=0.9,
+                    injury_level=2 if name == "赵虎" else 0,
+                    location="断崖",
+                    latency_ms=40.0,
+                )
+
+        profile = CharacterProfile(
+            name="赵虎",
+            gender="男",
+            age=40,
+            occupation="镖头",
+            role="反派",
+            status="active",
+            appearance={
+                "height": "182cm",
+                "build": "魁梧",
+                "hair": "短黑发",
+                "eyes": "浓眉虎目",
+                "clothing_style": "玄铁劲装",
+            },
+            personality={
+                "traits": ["暴躁", "狠辣", "多疑"],
+                "core_belief": "强者为尊",
+                "motivation": "夺取秘籍",
+                "flaw": "刚愎自用",
+                "speech_style": "江湖粗豪",
+            },
+        )
+        orig_dict = profile.model_dump()
+        characters = [orig_dict]
+
+        runtime = ChapterRuntime(decision_gate=FakeGate())
+        runtime.get_llm = MagicMock(return_value=None)  # type: ignore[method-assign]
+
+        state: dict[str, Any] = {
+            "current_chapter": 9,
+            "current_chapter_text": "赵虎胸口中剑，倒在断崖边彻底咽气身亡。",
+            "characters": characters,
+            "world_setting": {},
+        }
+        out = state_writeback_node(state, config={"configurable": {"runtime": runtime}})
+
+        # 原输入快照未被原地修改
+        assert orig_dict["status"] == "active"
+
+        # 返回列表中的角色严格使用合法枚举 "deceased"，且通过 CharacterProfile.model_validate
+        updated_zhao = out["characters"][0]
+        assert updated_zhao["status"] == "deceased"
+        assert updated_zhao["death_chapter"] == 9
+        assert "d1-2B" in updated_zhao["death_note"]
+        validated = CharacterProfile.model_validate(updated_zhao)
+        assert validated.status == "deceased"
+
+
+class TestAudioDramaSecurityAndFallbacks:
+    def test_bgm_path_traversal_rejected_in_engine_and_route(self, tmp_path: Path):
+        script = AudioDramaScript(
+            novel_id="n_sec",
+            chapter_number=1,
+            title="安全测试",
+            lines=[DramaLine(index=0, kind="narration", speaker="旁白", text="测试文本。")],
+        )
+        out_mp3 = tmp_path / "novels" / "n_sec" / "audio_drama" / "chapter_001.mp3"
+        with pytest.raises(ValueError, match="BGM"):
+            render_audio_drama(
+                script,
+                out_mp3,
+                tts_fn=lambda _line, seg: _write_sine_wav(seg, duration_sec=0.1),
+                bgm_path="/etc/passwd",
+            )
+
+        # HTTP 路由返回 400
+        old_ws = api_helpers.get_workspace()
+        api_helpers.set_workspace(str(tmp_path))
+        try:
+            novel_dir = tmp_path / "novels" / "n_sec"
+            (novel_dir / "chapters").mkdir(parents=True, exist_ok=True)
+            (novel_dir / "novel.json").write_text(
+                json.dumps({"novel_id": "n_sec", "title": "测试"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (novel_dir / "chapters" / "chapter_001.txt").write_text("雨夜微凉。", encoding="utf-8")
+
+            app = FastAPI()
+            app.include_router(audio_drama_router)
+            client = TestClient(app)
+
+            r = client.post(
+                "/api/novels/n_sec/chapters/1/audio-drama/render",
+                json={"bgm_path": "/etc/passwd"},
+            )
+            assert r.status_code == 400
+            assert "BGM" in r.json()["detail"]
+        finally:
+            api_helpers.set_workspace(old_ws)
+
+    def test_macos_say_fallback_uses_double_dash_separator_and_afconvert(self, tmp_path: Path):
+        from src.tts.audio_drama import _macos_say_fallback
+
+        called_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            called_cmds.append(list(cmd))
+            if cmd[0] == "say":
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_bytes(b"FORMfakeaiff")
+                return SimpleNamespace(returncode=0, stderr="", stdout="")
+            if "afconvert" in cmd[0]:
+                Path(cmd[-1]).write_bytes(b"RIFFfakewav")
+                return SimpleNamespace(returncode=0, stderr="", stdout="")
+            return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+        line = DramaLine(index=0, kind="dialogue", speaker="沈砚", text="-v Evil --flag 文本")
+        seg = tmp_path / "seg.mp3"
+        with (
+            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("subprocess.run", side_effect=fake_run),
+        ):
+            ok = _macos_say_fallback(line, seg)
+
+        assert ok is True
+        assert called_cmds
+        say_cmd = called_cmds[0]
+        assert say_cmd[0] == "say"
+        assert "--" in say_cmd
+        dash_idx = say_cmd.index("--")
+        assert say_cmd[dash_idx + 1] == line.text
+
+    def test_drama_line_from_dict_sanitizes_invalid_prosody_and_wav_mime(self, tmp_path: Path):
+        line = DramaLine.from_dict(
+            {"text": "怒喝台词", "emotion": "angry", "rate": "bad_rate", "pitch": "invalid"}
+        )
+        assert line.rate == EMOTION_PROSODY["angry"]["rate"]
+        assert line.pitch == EMOTION_PROSODY["angry"]["pitch"]
+
+        # WAV 文件头返回 audio/wav，且 GET /audio-drama 带 duration_sec & size_bytes
+        old_ws = api_helpers.get_workspace()
+        api_helpers.set_workspace(str(tmp_path))
+        try:
+            novel_dir = tmp_path / "novels" / "n_wav"
+            (novel_dir / "audio_drama").mkdir(parents=True, exist_ok=True)
+            (novel_dir / "novel.json").write_text(
+                json.dumps({"novel_id": "n_wav", "title": "测试"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            wav_file = novel_dir / "audio_drama" / "chapter_001.mp3"
+            _write_sine_wav(wav_file, duration_sec=0.5)
+
+            app = FastAPI()
+            app.include_router(audio_drama_router)
+            client = TestClient(app)
+
+            r_audio = client.get("/api/novels/n_wav/chapters/1/audio-drama/audio")
+            assert r_audio.status_code == 200
+            assert r_audio.headers["content-type"].startswith("audio/wav")
+
+            r_status = client.get("/api/novels/n_wav/chapters/1/audio-drama")
+            assert r_status.status_code == 200
+            st_data = r_status.json()
+            assert st_data["has_audio"] is True
+            assert st_data["size_bytes"] == wav_file.stat().st_size
+            assert st_data["duration_sec"] >= 0.4
+        finally:
+            api_helpers.set_workspace(old_ws)

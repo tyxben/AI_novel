@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -237,16 +238,57 @@ def storyboard_script_path(novel_dir: Path, chapter_num: int) -> Path:
     return _storyboards_dir(novel_dir) / f"chapter_{chapter_num:03d}_script.txt"
 
 
+def resolve_safe_shot_image_path(
+    image_path: str | None,
+    novel_dir: Path,
+) -> Path | None:
+    """安全解析分镜图路径：相对路径按 ``novel_dir/storyboards`` 解析，强制限制在受控目录内。"""
+    if image_path is None:
+        return None
+    raw = str(image_path).strip()
+    if not raw:
+        return None
+
+    sb_root = _storyboards_dir(novel_dir).resolve()
+    cand = Path(raw).expanduser()
+    try:
+        resolved = cand.resolve() if cand.is_absolute() else (sb_root / cand).resolve()
+    except Exception as exc:
+        raise ValueError(f"非法的分镜图片路径: {image_path!r}") from exc
+
+    if not resolved.is_relative_to(sb_root) or resolved == sb_root:
+        raise ValueError(f"分镜图片路径越权，必须位于 storyboards 目录内: {image_path!r}")
+    return resolved
+
+
+def _atomic_write_utf8(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(content)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def save_storyboard(novel_dir: Path, storyboard: ChapterStoryboard) -> Path:
     """原子持久化分镜表到 ``{novel_dir}/storyboards/chapter_{num:03d}.json``。"""
     path = storyboard_json_path(novel_dir, storyboard.chapter_number)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".json.tmp")
-    tmp_path.write_text(
+    _atomic_write_utf8(
+        path,
         json.dumps(storyboard.model_dump(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
     )
-    os.replace(tmp_path, path)
     return path
 
 
@@ -262,12 +304,9 @@ def load_storyboard(novel_dir: Path, chapter_num: int) -> ChapterStoryboard | No
 def export_storyboard_script(novel_dir: Path, storyboard: ChapterStoryboard) -> Path:
     """将确认后的分镜表旁白拼接导出为推文视频脚本 ``chapter_{num:03d}_script.txt``。"""
     path = storyboard_script_path(novel_dir, storyboard.chapter_number)
-    path.parent.mkdir(parents=True, exist_ok=True)
     lines = [shot.narration.strip() for shot in storyboard.shots if shot.narration.strip()]
     script_text = "\n\n".join(lines) + ("\n" if lines else "")
-    tmp_path = path.with_suffix(".txt.tmp")
-    tmp_path.write_text(script_text, encoding="utf-8")
-    os.replace(tmp_path, path)
+    _atomic_write_utf8(path, script_text)
     return path
 
 
@@ -822,6 +861,7 @@ __all__ = [
     "generate_chapter_storyboard",
     "load_storyboard",
     "regenerate_shot_image",
+    "resolve_safe_shot_image_path",
     "save_storyboard",
     "storyboard_json_path",
     "storyboard_script_path",

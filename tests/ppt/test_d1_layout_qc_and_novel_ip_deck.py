@@ -379,10 +379,31 @@ def test_run_ppt_layout_qc_and_quality_checker_delegation(tmp_path: Path):
     ]
     report = run_ppt_layout_qc(slides, slide_images=[img1], decision_gate=fake_gate)
     assert report["used_d1_vision"] is True
+    assert report["used_decision_gate"] is True
     assert report["passed"] is True
     assert report["overall_score"] >= 8.0
     assert len(report["visual_qc"]) == 1
     assert len(report["slide_reports"]) == 1
+    assert isinstance(report["slide_reports"][0]["issues"], list)
+    assert isinstance(report["slide_reports"][0]["suggestions"], list)
+
+    # 验证异常页聚合扁平 issues / suggestions
+    bad_report = run_ppt_layout_qc(
+        [
+            {
+                "slide_number": 1,
+                "title": "这是一条明显超过二十四个汉字限制的超长演示文稿主标题用于触发扁平建议聚合",
+                "bullets": ["全面赋能打造闭环核心抓手协同增效"],
+            }
+        ],
+        decision_gate=None,
+    )
+    assert bad_report["used_decision_gate"] is False
+    sr0 = bad_report["slide_reports"][0]
+    assert len(sr0["issues"]) >= 2
+    assert all(isinstance(x, str) for x in sr0["issues"])
+    assert len(sr0["suggestions"]) >= 2
+    assert all(isinstance(x, str) for x in sr0["suggestions"])
 
     # QualityChecker backward compatibility + new helper method
     colors = ColorScheme(
@@ -514,6 +535,8 @@ def test_ppt_routes_full_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         matched = [p for p in items if p["id"] == project_id]
         assert len(matched) == 1
         assert matched[0]["status"] == "completed"
+        assert matched[0]["progress"] == 1.0
+        assert matched[0]["updatedAt"]
         assert matched[0]["total_pages"] == 10
         assert matched[0]["output_pptx"].endswith("output.pptx")
 
@@ -523,7 +546,11 @@ def test_ppt_routes_full_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         detail = r_detail.json()
         assert detail["id"] == project_id
         assert detail["status"] == "completed"
+        assert detail["total_pages"] == 10
+        assert detail["source_type"] == "novel_ip_deck"
         assert len(detail["outline"]) == 10
+        assert "bullet_points" in detail["outline"][0]
+        assert "purpose" in detail["outline"][0]
         assert len(detail["slides"]) == 10
         assert detail["pptx_url"] == f"/api/ppt/{project_id}/download"
 
@@ -536,6 +563,7 @@ def test_ppt_routes_full_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert qc_data["passed"] is True
         assert qc_data["total_slides"] == 10
         assert qc_data["used_d1_vision"] is False
+        assert qc_data["used_decision_gate"] is False
 
         # 5b. POST /api/ppt/{id}/layout-qc with rendered screenshot + fake d1-2B gate
         _make_slide_image(tmp_path / "ppt" / project_id / "screenshots" / "slide_01.png")
