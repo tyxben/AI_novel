@@ -14,7 +14,7 @@ dependencies = [
     "click>=8.0",
     "pyyaml>=6.0",
     "rich>=13.0",
-    "edge-tts>=6.1",
+    "edge-tts>=7.4.0",
     "Pillow>=10.0",
     "aiofiles>=23.0",
     # src/novel/storage/knowledge_graph.py 顶层硬依赖（NovelMemory 导入链）

@@ -757,19 +757,67 @@ async def _edge_tts_synthesize_line(line: DramaLine, seg_path: Path) -> None:
     await communicate.save(str(seg_path))
 
 
-def _default_tts_synthesize(line: DramaLine, seg_path: Path) -> None:
-    """使用 edge-tts 合成单句 MP3（兼容同步与运行中的异步事件循环）。"""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
+_MACOS_SAY_VOICE_MAP: dict[str, str] = {
+    "zh-CN-YunxiNeural": "Reed (中文（中国大陆）)",
+    "zh-CN-YunjianNeural": "Eddy (中文（中国大陆）)",
+    "zh-CN-YunyangNeural": "Grandpa (中文（中国大陆）)",
+    "zh-CN-YunxiaNeural": "Reed (中文（中国大陆）)",
+    "zh-CN-XiaoxiaoNeural": "Tingting",
+    "zh-CN-XiaoyiNeural": "Flo (中文（中国大陆）)",
+    "zh-CN-liaoning-XiaobeiNeural": "Grandma (中文（中国大陆）)",
+    "zh-CN-shaanxi-XiaoniNeural": "Meijia",
+}
 
-    if loop and loop.is_running():
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(asyncio.run, _edge_tts_synthesize_line(line, seg_path))
-            future.result()
-    else:
-        asyncio.run(_edge_tts_synthesize_line(line, seg_path))
+
+def _macos_say_fallback(line: DramaLine, seg_path: Path) -> bool:
+    """当 edge-tts 断网或 403 时，在 macOS 上自动降级至系统自带多音色离线语音。"""
+    import shutil
+
+    if shutil.which("say") is None:
+        return False
+    voice = _MACOS_SAY_VOICE_MAP.get(line.voice or DEFAULT_NARRATOR_VOICE, "Tingting")
+    aiff_path = seg_path.with_suffix(".aiff")
+    proc = subprocess.run(
+        ["say", "-v", voice, "-o", str(aiff_path), line.text],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0 or not aiff_path.exists() or aiff_path.stat().st_size == 0:
+        # 某些精简系统未安装扩展音色，回退默认中文语音
+        proc2 = subprocess.run(
+            ["say", "-o", str(aiff_path), line.text],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if proc2.returncode != 0 or not aiff_path.exists():
+            return False
+    aiff_path.replace(seg_path)
+    return True
+
+
+def _default_tts_synthesize(line: DramaLine, seg_path: Path) -> None:
+    """使用 edge-tts 合成单句 MP3（兼容同步与运行中的异步事件循环；网络异常时在 macOS 自动降级离线 say）。"""
+    try:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop and loop.is_running():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(asyncio.run, _edge_tts_synthesize_line(line, seg_path))
+                future.result()
+        else:
+            asyncio.run(_edge_tts_synthesize_line(line, seg_path))
+    except Exception as exc:
+        if _macos_say_fallback(line, seg_path):
+            log.warning("edge-tts 合成失败（%s），已自动降级为 macOS 离线语音", exc)
+            return
+        raise
 
 
 def _run_ffmpeg(args: list[str]) -> None:
