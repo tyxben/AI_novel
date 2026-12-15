@@ -958,6 +958,212 @@ def _extract_and_record_debts(
     return added
 
 
+_DEAD_STATUS_KEYWORDS: tuple[str, ...] = ("死亡", "已故", "身亡", "阵亡", "殒命", "丧命", "dead")
+
+
+def _is_character_marked_dead(char: Any) -> bool:
+    """检查角色档案中是否已标记为死亡。"""
+    if isinstance(char, dict):
+        if char.get("is_dead") is True or char.get("alive") is False:
+            return True
+        status = char.get("status")
+        if isinstance(status, dict):
+            if status.get("is_dead") is True or status.get("alive") is False:
+                return True
+            health_text = str(status.get("health") or "")
+            if any(k in health_text.lower() for k in _DEAD_STATUS_KEYWORDS):
+                return True
+        elif isinstance(status, str):
+            if any(k in status.lower() for k in _DEAD_STATUS_KEYWORDS):
+                return True
+    return False
+
+
+def _mark_character_dead(
+    char: dict[str, Any],
+    chapter_number: int,
+    prob_dead: float,
+    location: str | None = None,
+) -> None:
+    """在不破坏角色已有字段结构的前提下补充死亡状态标记。"""
+    status = char.get("status")
+    if status is None or isinstance(status, dict):
+        status_dict = char.setdefault("status", {})
+        status_dict["is_dead"] = True
+        status_dict["health"] = f"已死亡（第{chapter_number}章，d1-2B核验 P={prob_dead:.2f}）"
+        status_dict["death_chapter"] = chapter_number
+        if location and not status_dict.get("location"):
+            status_dict["location"] = location
+    elif isinstance(status, str):
+        old_val = status.strip()
+        char["status"] = (
+            f"{old_val}（已死亡·第{chapter_number}章）"
+            if old_val
+            else f"已死亡（第{chapter_number}章）"
+        )
+        char["is_dead"] = True
+        char["death_chapter"] = chapter_number
+    else:
+        char["is_dead"] = True
+        char["death_chapter"] = chapter_number
+
+
+def _extract_character_evidence(chapter_text: str, char_name: str, max_chars: int = 550) -> str:
+    """截取角色在本章出场的证据片段。"""
+    try:
+        from src.novel.services.decision_gate import extract_evidence_snippet
+
+        snippet = extract_evidence_snippet(
+            chapter_text,
+            char_name,
+            top_k=3,
+            max_chars=max_chars,
+        )
+        if snippet and char_name in snippet:
+            return snippet
+    except Exception:
+        pass
+
+    paras = [p.strip() for p in re.split(r"\n+", chapter_text or "") if p.strip()]
+    matched = [p for p in paras if char_name in p]
+    if matched:
+        return "\n".join(matched[:3])[:max_chars]
+    return (chapter_text or "")[:max_chars]
+
+
+def _cross_check_characters_with_decision_gate(
+    decision_gate: Any,
+    chapter_text: str,
+    characters: list[Any],
+    current_chapter: int,
+    *,
+    max_characters: int = 3,
+    dead_prob_threshold: float = 0.75,
+) -> tuple[list[dict[str, Any]], list[Decision]]:
+    """使用 System One (d1-2B) 对本章主要出场角色做客观状态交叉核验。"""
+    if (
+        decision_gate is None
+        or not hasattr(decision_gate, "inspect_character_state")
+        or not chapter_text
+        or not characters
+    ):
+        return [], []
+
+    # 确定主角名，供立场判定作参照
+    protagonist_name = "主角"
+    for c in characters:
+        cname = c.get("name", "") if isinstance(c, dict) else getattr(c, "name", "")
+        crole = c.get("role", "") if isinstance(c, dict) else getattr(c, "role", "")
+        if cname and any(k in str(crole).lower() for k in ("主角", "protagonist", "男主", "女主")):
+            protagonist_name = str(cname)
+            break
+    else:
+        first_name = (
+            characters[0].get("name", "")
+            if isinstance(characters[0], dict)
+            else getattr(characters[0], "name", "")
+        )
+        if first_name:
+            protagonist_name = str(first_name)
+
+    # 按正文出现次数排序，最多核验前 max_characters 名出场角色
+    appearances: list[tuple[int, int, str, Any]] = []
+    seen_names: set[str] = set()
+    for idx, char in enumerate(characters):
+        name = str(char.get("name", "") if isinstance(char, dict) else getattr(char, "name", "")).strip()
+        if not name or name in seen_names:
+            continue
+        seen_names.add(name)
+        count = chapter_text.count(name)
+        if count > 0:
+            appearances.append((count, -idx, name, char))
+
+    if not appearances:
+        return [], []
+
+    appearances.sort(key=lambda item: (-item[0], -item[1]))
+    top_chars = appearances[:max_characters]
+
+    checks: list[dict[str, Any]] = []
+    newly_marked_dead: list[str] = []
+    reason_parts: list[str] = []
+
+    for mention_count, _neg_idx, name, char in top_chars:
+        snippet = _extract_character_evidence(chapter_text, name)
+        try:
+            st = decision_gate.inspect_character_state(
+                snippet,
+                name,
+                protagonist_name=protagonist_name,
+            )
+        except Exception as exc:
+            log.warning("StateWriteback: decision_gate 核验角色 %s 失败（非阻塞）: %s", name, exc)
+            continue
+
+        is_dead = bool(getattr(st, "is_dead", False))
+        prob_dead = float(getattr(st, "prob_dead", 0.0))
+        stance = str(getattr(st, "stance", "neutral"))
+        stance_conf = float(getattr(st, "stance_confidence", 0.0))
+        injury_level = int(getattr(st, "injury_level", 0))
+        location = getattr(st, "location", None)
+        latency_ms = float(getattr(st, "latency_ms", 0.0))
+
+        death_marked = False
+        if is_dead and prob_dead >= dead_prob_threshold and not _is_character_marked_dead(char):
+            if isinstance(char, dict):
+                _mark_character_dead(char, current_chapter, prob_dead, location=location)
+            newly_marked_dead.append(name)
+            death_marked = True
+            log.info(
+                "第%d章 System One 检测到角色「%s」死亡（P=%.2f），已同步标记角色状态",
+                current_chapter,
+                name,
+                prob_dead,
+            )
+
+        check_entry = (
+            st.to_dict()
+            if hasattr(st, "to_dict")
+            else {
+                "character_name": name,
+                "is_dead": is_dead,
+                "prob_dead": round(prob_dead, 4),
+                "stance": stance,
+                "stance_confidence": round(stance_conf, 4),
+                "injury_level": injury_level,
+                "location": location,
+                "latency_ms": round(latency_ms, 1),
+            }
+        )
+        check_entry["mentions"] = mention_count
+        check_entry["death_marked"] = death_marked
+        checks.append(check_entry)
+
+        state_label = f"死亡(P={prob_dead:.2f})" if is_dead else f"存活(P_dead={prob_dead:.2f})"
+        reason_parts.append(f"{name}: {state_label}/立场={stance}/伤势={injury_level}")
+
+    if not checks:
+        return [], []
+
+    if newly_marked_dead:
+        decision_text = f"检测到角色死亡并同步标记状态: {', '.join(newly_marked_dead)}"
+    else:
+        decision_text = f"完成 {len(checks)} 名主要出场角色客观状态交叉核验"
+
+    decision_rec = _make_decision(
+        step="decision_gate_character_state",
+        decision=decision_text,
+        reason="; ".join(reason_parts),
+        data={
+            "chapter": current_chapter,
+            "checked_count": len(checks),
+            "newly_marked_dead": newly_marked_dead,
+            "checks": checks,
+        },
+    )
+    return checks, [decision_rec]
+
+
 # ---------------------------------------------------------------------------
 # LangGraph node function
 # ---------------------------------------------------------------------------
@@ -1137,6 +1343,21 @@ def state_writeback_node(state: NovelState, config: Optional[RunnableConfig] = N
                 except Exception as exc:
                     log.warning("StateWriteback: 债务提取失败（非阻塞）: %s", exc)
     summary["debts_added"] = debts_added
+
+    # --- Step 5: System One (d1-2B) 角色客观状态交叉核验（最多前 3 名出场角色） ---
+    decision_gate = (
+        getattr(runtime, "decision_gate", None) if runtime is not None else None
+    ) or state.get("decision_gate")
+    if decision_gate is not None:
+        dg_checks, dg_decisions = _cross_check_characters_with_decision_gate(
+            decision_gate=decision_gate,
+            chapter_text=chapter_text,
+            characters=characters,
+            current_chapter=current_chapter,
+        )
+        if dg_checks:
+            summary["decision_gate_character_checks"] = dg_checks
+            decisions.extend(dg_decisions)
 
     decisions.append(
         _make_decision(

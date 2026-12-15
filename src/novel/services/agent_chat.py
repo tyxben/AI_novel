@@ -1967,6 +1967,94 @@ def _extract_working_memory(messages: list[dict], user_query: str) -> str:
     return "\n".join(memory_parts)
 
 
+_INTENT_ROUTING_HINTS: dict[str, str] = {
+    "rewrite_prose": "用户倾向润色或修改章节文风、口吻或错别字，优先考虑 read_chapter / proofread_chapter / review_chapter / rewrite_chapter，不改动主线大纲。",
+    "edit_outline": "用户倾向调整剧情走向、卷级大纲、伏笔或人物出场节奏，优先考虑 edit_setting / get_story_arcs / propose_volume_outline / propose_chapter_brief / resize_novel。",
+    "query_ledger": "用户倾向查询伏笔、债务、角色设定或历史事实，优先考虑 get_novel_info / get_narrative_debts / get_foreshadowing_graph / get_knowledge_graph / get_health_dashboard / search_chapters。",
+    "export_novel": "用户倾向导出小说文件，可先确认章节完成度再清晰指引导出方式。",
+}
+
+
+def _resolve_agent_chat_decision_gate(workspace: str) -> Any | None:
+    """按需从工作区所属项目配置加载 DecisionGate；未启用或失败时静默返回 None。"""
+    try:
+        import yaml
+
+        base_dir = Path(workspace).resolve().parent
+        cfg: dict[str, Any] = {}
+        for filename in ("config.yaml", "config.local.yaml"):
+            cfg_path = base_dir / filename
+            if not cfg_path.exists():
+                continue
+            loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                for k, v in loaded.items():
+                    if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                        merged = dict(cfg[k])
+                        for sk, sv in v.items():
+                            if isinstance(sv, dict) and isinstance(merged.get(sk), dict):
+                                merged[sk] = {**merged[sk], **sv}
+                            else:
+                                merged[sk] = sv
+                        cfg[k] = merged
+                    else:
+                        cfg[k] = v
+
+        novel_cfg = cfg.get("novel") if isinstance(cfg.get("novel"), dict) else None
+        dg_holder = novel_cfg if (novel_cfg and isinstance(novel_cfg.get("decision_gate"), dict)) else cfg
+        dg_cfg = dg_holder.get("decision_gate") if isinstance(dg_holder, dict) else None
+        if not isinstance(dg_cfg, dict) or not dg_cfg.get("enabled", False):
+            return None
+
+        from src.novel.services.decision_gate import create_decision_gate
+
+        return create_decision_gate(dg_holder)
+    except Exception as exc:
+        log.debug("AgentChat 未启用或加载 DecisionGate 失败（静默跳过）: %s", exc)
+        return None
+
+
+def _detect_user_intent(message: str, decision_gate: Any | None) -> dict[str, Any] | None:
+    """调用 System One (d1-2B) 进行百毫秒用户意图分类，异常时静默跳过。"""
+    if (
+        decision_gate is None
+        or not hasattr(decision_gate, "classify_user_intent")
+        or not (message or "").strip()
+    ):
+        return None
+    try:
+        decision = decision_gate.classify_user_intent(message)
+        if isinstance(decision, dict):
+            best_option = str(decision.get("best_option") or decision.get("intent") or "")
+            confidence = float(decision.get("confidence", 0.0))
+            latency_ms = float(decision.get("latency_ms", 0.0))
+        else:
+            best_option = str(getattr(decision, "best_option", "") or "")
+            confidence = float(getattr(decision, "confidence", 0.0))
+            latency_ms = float(getattr(decision, "latency_ms", 0.0))
+
+        intent_key = best_option.split("：", 1)[0].split(":", 1)[0].strip().lower()
+        if not intent_key:
+            return None
+
+        result = {
+            "intent": intent_key,
+            "confidence": round(confidence, 4),
+            "latency_ms": round(latency_ms, 1),
+            "best_option": best_option,
+        }
+        log.info(
+            "AgentChat System One 意图路由: intent=%s conf=%.2f (%.0fms)",
+            intent_key,
+            confidence,
+            latency_ms,
+        )
+        return result
+    except Exception as exc:
+        log.warning("AgentChat classify_user_intent 失败（已忽略）: %s", exc)
+        return None
+
+
 def run_agent_chat(
     workspace: str,
     novel_id: str,
@@ -1976,6 +2064,7 @@ def run_agent_chat(
     progress_callback: Callable[[float, str], None] | None = None,
     session_id: str = "",
     db: Any = None,
+    decision_gate: Any = None,
 ) -> dict:
     """Run the agent chat loop.
 
@@ -2037,6 +2126,7 @@ def run_agent_chat(
         return _run_agent_chat_inner(
             executor, llm, workspace, novel_id, message,
             context_chapters, history, progress_callback,
+            decision_gate=decision_gate,
         )
     finally:
         executor.close()
@@ -2051,8 +2141,17 @@ def _run_agent_chat_inner(
     context_chapters: list[int] | None,
     history: list[dict] | None,
     progress_callback: Callable[[float, str], None] | None,
+    decision_gate: Any = None,
 ) -> dict:
     """Inner implementation of run_agent_chat (separated for cleanup)."""
+    # System One (d1-2B) 百毫秒意图预路由（未启用或异常时静默跳过）
+    active_gate = (
+        decision_gate
+        if decision_gate is not None
+        else _resolve_agent_chat_decision_gate(workspace)
+    )
+    detected_intent = _detect_user_intent(message, active_gate)
+
     # Get basic novel info for context
     novel_info = executor.execute("get_novel_info", {})
 
@@ -2103,6 +2202,18 @@ def _run_agent_chat_inner(
 示例好回复（工具调用模式）：
 {{"thinking": "用户想了解第15章的问题，需要先读取章节内容", "tool": "read_chapter", "args": {{"chapter_number": 15}}}}
 """
+
+    # Inject System One intent routing hint when confidence >= 0.70
+    if detected_intent and detected_intent.get("confidence", 0.0) >= 0.70:
+        intent_key = detected_intent["intent"]
+        routing_hint = _INTENT_ROUTING_HINTS.get(
+            intent_key,
+            f"请紧扣「{intent_key}」方向，首轮优先调用最直接相关的工具。",
+        )
+        system_prompt += (
+            f"\n\n【System One 路由聚焦（意图={intent_key}，"
+            f"置信度={detected_intent['confidence']:.0%}）】\n{routing_hint}\n"
+        )
 
     # Add working memory if we have conversation history
     if history and len(history) > 2:
@@ -2299,9 +2410,12 @@ def _run_agent_chat_inner(
         else:
             final_reply = "操作未完成，请再试一次或换个方式描述你的需求。"
 
-    return {
+    result_payload: dict[str, Any] = {
         "reply": final_reply,
         "steps": conversation_log,
         "total_steps": len(conversation_log),
         "model": getattr(llm, "model", "unknown"),
     }
+    if detected_intent is not None:
+        result_payload["detected_intent"] = detected_intent
+    return result_payload

@@ -37,6 +37,14 @@
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
 
+### 多角色有声书 / 广播剧工坊 `NEW`
+- **小说章节一键转广播剧（`src/tts/audio_drama.py`）** — 自动将章节切分为旁白与对白句，调用 `LiquidAI/d1-2B` 并发标注每句的**说话人归属 + 6 种情绪语气**（暴怒/嘲讽/恐惧/悲伤/兴奋/平静；离线时平滑降级中文规则）
+- **多音色自动配音 & FFmpeg 混音** — 按角色画像自动分配 8 组微软中文神经音色（`edge-tts`）与情绪语速/音调韵律，支持前端可视化微调台本与配音表，换人自动插静音并支持 BGM 混音导出 MP3
+
+### 小说 → 推文漫剧一键联动 & `d1-2B` 免费视觉质检 `NEW`
+- **角色定妆锚定 + 交互式分镜台（`src/video/novel_to_storyboard.py`）** — 直接从 `novel.json` 抽取本章出场角色的外貌设定生成**跨镜定妆锚点**，结合 `ChapterHandoff` 高能钩子生成可编辑 9:16 分镜表；支持单镜重绘、改词、动静切换并一键提交竖屏 MP4 渲染
+- **本地 `d1-2B` 免费视觉质检 + 动静成本路由（`src/video/d1_vision_qc.py`）** — 利用 `LiquidAI/d1-2B`（`LFM3-VL-2B` 原生视觉能力）单次前向审查分镜图的人物崩坏/图文一致/乱码文字/构图质感，替代昂贵的云端 Vision API；并按镜头动态自动决策免费 `static_ken_burns` 还是 `ai_video`
+
 ### 短视频制作
 - **三种生成模式** — 经典流水线 / Agent 智能质控 / AI 导演（灵感一键出片）
 - **AI 导演模式** — 输入一句灵感，AI 自动生成脚本 → 分镜 → 画面 → 配音 → 成片
@@ -837,7 +845,9 @@ elif backend == "xxx":
 
 ## 更新计划
 
-**已完成（v3.0 — 2026-12）：**
+**已完成（v3.1 / v3.0 — 2026-12）：**
+- [x] **多角色广播剧工坊 + `d1-2B` 小说深度接线** — `src/tts/audio_drama.py` 多角色台本解析/音色分配/情绪韵律/FFmpeg 混音 + 小说工作台「🎧 广播剧」抽屉；`agent_chat` 百毫秒意图路由 + `state_writeback` 角色生死/立场/伤势交叉核验
+- [x] **小说 → 推文漫剧一键联动 + `d1-2B` 免费视觉质检** — `src/video/novel_to_storyboard.py` 跨镜角色定妆锚点与交互式分镜台 + `src/video/d1_vision_qc.py` 原生多模态免费画质审查与动静成本路由 + 小说工作台「🎬 漫剧分镜」抽屉
 - [x] **自然活人语感与反 AI 味精修** — 整治 AI 极简否定排比与五字冷硬金句体，内置 0.1ms `detect_ai_minimalist_tics` 嗅探器并重平衡体裁预设
 - [x] **System One 原生决策引擎（真·Jev 范式 · `LiquidAI/d1-2B`）** — 非自回归单次前向多问并发（零输出 token，60–90ms 短判定 / 1.4s 整章 10 问并发）+ 标准 `/v1/systemone` HTTP 协议 + Apple Silicon MPS `fp16` 加速 + Web UI 硬件探测/4 项一键自检 + 编剧室雷达徽章
 - [x] **Writers' Room 条件图引擎** — 真 LangGraph 条件路由（`LineEditor` 专职文学精修、`ReviewTriage` 自动回炉、零废稿污染）+ `ProjectUnitOfWork` 原子提交 + `ChapterHandoff` 场记板 + `BeatRegistry` 桥段查重
@@ -848,10 +858,9 @@ elif backend == "xxx":
 - [x] **短视频 & AI 导演 & Web UI** — 经典/Agent/AI 导演三模式 + 可灵/即梦/MiniMax/Sora 动态视频 + Next.js/FastAPI 一站式创作平台 + FastMCP Server
 
 **计划中：**
-- [ ] **小说 → 漫剧 / 动态短视频一键联动** — 直接读取小说章节与角色定妆卡，自动出分镜、配音与成片
-- [ ] **多角色有声书 / 广播剧引擎** — 自动区分旁白与各角色对话，按角色画像绑定不同音色与情绪韵律，加 BGM 混音输出
-- [ ] **PPT 与视频工作台接入 System One 质控** — 用本地小模型做 PPT 信息密度/排版溢出预检与视频分镜一致性复核
-- [ ] **互动式文字冒险 / 视觉小说（AVG）导出** — 将小说世界观、角色状态与知识图谱一键导出为可玩的分支互动剧或世界观百科站
+- [ ] **PPT 工坊接入 `d1-2B` 视觉排版质检 & 小说 IP 提案 Deck** — 用本地多模态小模型自动审查每页 HTML 渲染图溢出/留白，并支持从 `novel.json` 一键生成影视/出版路演 PPT
+- [ ] **短剧剧本 / 深度自媒体长文 / 播客逐字稿模式** — 横向复用 Writers' Room 反 AI 味底座
+- [ ] **互动式文字冒险 / 视觉小说（AVG）导出** — 将小说世界观、角色状态与知识图谱一键导出为可玩的分支互动剧
 - [ ] **Web UI 三段式立项适配** — 在 Web 端补齐与 MCP/CLI 对齐的 `propose / accept / regenerate` 交互体验
 
 ---
