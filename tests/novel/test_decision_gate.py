@@ -581,11 +581,12 @@ def test_line_editor_gate_catches_ai_minimalist_negative_parallelism():
     ai_prose = (
         "没有霞光，没有钟鸣，只有一口浊气吐出。\n"
         "那不是威压，更像一口深不见底的井。\n"
-        "不是所有人在逃，有人只是不肯把命交给印。\n"
+        "厅内未见铺天盖地的剑光，只有一线极细的白。\n"
+        "铁扣并未四散飞溅，而是被剑意齐齐切成两列。\n"
         "“我不拦你。”她说，“我只斩你的链。”\n"
     )
     hits = detect_ai_minimalist_tics(ai_prose, max_allowed=2)
-    assert len(hits) >= 3
+    assert len(hits) >= 5
     assert all(h.axis == "ai_minimalism" for h in hits)
 
     backend = _FakeDecisionBackend(lambda _c, _s, _o: [0.99, 0.01])
