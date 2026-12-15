@@ -169,6 +169,33 @@ def _clip(text: Any, max_chars: int) -> str:
     return window.rstrip("，、；： ") + "…"
 
 
+def _summarize_character_arc(arc: Any) -> str:
+    """Format structured ``character_arc`` (str or dict) into clean Chinese prose."""
+    if not arc:
+        return ""
+    if isinstance(arc, str):
+        return _clean_text(arc)
+    if isinstance(arc, dict):
+        initial = _clean_text(arc.get("initial_state") or arc.get("start") or "")
+        final = _clean_text(arc.get("final_state") or arc.get("end") or "")
+        summary = _clean_text(arc.get("summary") or arc.get("description") or "")
+        if initial and final:
+            return f"从「{_clip(initial, 14)}」蜕变为「{_clip(final, 14)}」"
+        if summary:
+            return summary
+        if initial:
+            return initial
+        if final:
+            return final
+        turning = arc.get("turning_points")
+        if isinstance(turning, list) and turning:
+            first_tp = turning[0]
+            if isinstance(first_tp, dict):
+                return _clean_text(first_tp.get("event") or first_tp.get("description") or "")
+            return _clean_text(first_tp)
+    return _clean_text(arc)
+
+
 def _format_words_cn(word_count: int) -> str:
     if word_count <= 0:
         return "待定"
@@ -574,8 +601,8 @@ def build_novel_ip_slides(
         34,
     )
     p_arc = _clip(
-        (protagonist or {}).get("character_arc")
-        or main_storyline.get("character_arc")
+        _summarize_character_arc((protagonist or {}).get("character_arc"))
+        or _summarize_character_arc(main_storyline.get("character_arc"))
         or "从被动卷入的局外人蜕变为直面风暴的破局者",
         34,
     )

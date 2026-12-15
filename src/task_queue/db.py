@@ -1,6 +1,7 @@
 """SQLite-based task persistence."""
 
 import json
+import logging
 import sqlite3
 import uuid
 from datetime import datetime, timedelta
@@ -8,6 +9,8 @@ from pathlib import Path
 from typing import Optional
 
 from .models import TaskRecord, TaskStatus, TaskType
+
+log = logging.getLogger(__name__)
 
 _DB_DIR = Path.home() / ".novel-video"
 _DB_PATH = _DB_DIR / "tasks.db"
@@ -200,13 +203,27 @@ class TaskDB:
             conn.close()
 
     def list_tasks(self, limit: int = 50) -> list[TaskRecord]:
-        """Return recent tasks ordered by created_at DESC."""
+        """Return recent tasks ordered by created_at DESC.
+
+        Gracefully skips legacy rows whose ``task_type`` or ``status`` was
+        retired in an earlier schema version instead of failing the whole list.
+        """
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
-            return [self._row_to_record(r) for r in rows]
+            records: list[TaskRecord] = []
+            for r in rows:
+                try:
+                    records.append(self._row_to_record(r))
+                except ValueError as exc:
+                    log.warning(
+                        "Skipping legacy/invalid task row %s: %s",
+                        r["task_id"],
+                        exc,
+                    )
+            return records
         finally:
             conn.close()
 

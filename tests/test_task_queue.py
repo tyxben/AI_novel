@@ -486,3 +486,41 @@ class TestTaskClient:
         with patch("httpx.get", side_effect=httpx.TimeoutException("timeout")):
             with pytest.raises(httpx.TimeoutException):
                 TaskClient().get_task("abc123")
+
+
+def test_list_tasks_skips_legacy_retired_task_types(tmp_path):
+    """Legacy rows with retired TaskType (e.g. novel_narrative_rebuild) must not 500 list_tasks."""
+    from datetime import datetime
+    from src.task_queue.db import TaskDB
+
+    db = TaskDB(db_path=tmp_path / "legacy_tasks.db")
+    valid = db.create_task(TaskType.novel_create, {"genre": "玄幻"})
+
+    # Directly inject a retired legacy TaskType row as existed in older DBs
+    conn = db._connect()
+    try:
+        conn.execute(
+            """INSERT INTO tasks
+               (task_id, task_type, status, progress, progress_msg,
+                params, result, error, created_at, started_at, finished_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "legacy001",
+                "novel_narrative_rebuild",
+                "completed",
+                1.0,
+                "完成",
+                "{}",
+                None,
+                None,
+                datetime.now().isoformat(),
+                None,
+                None,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    tasks = db.list_tasks(limit=100)
+    assert [t.task_id for t in tasks] == [valid.task_id]

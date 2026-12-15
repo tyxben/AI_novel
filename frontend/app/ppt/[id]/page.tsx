@@ -1186,7 +1186,7 @@ export default function PptDetailPage({
                             {item.subtitle}
                           </p>
                         )}
-                        {item.purpose && (
+                        {item.purpose && item.purpose !== item.subtitle && (
                           <p className="mt-0.5 text-xs text-slate-500">
                             {item.purpose}
                           </p>
