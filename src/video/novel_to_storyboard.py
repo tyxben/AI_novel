@@ -43,6 +43,7 @@ class CharacterVisualAnchor(BaseModel):
     name: str
     appearance_prompt: str
     role: str = ""
+    reference_image: str | None = None
 
 
 class StoryboardShot(BaseModel):
@@ -711,7 +712,7 @@ def generate_chapter_storyboard(
     chapter_num: int,
     *,
     target_shots: int = 8,
-    style: str = "国风仙侠电影感",
+    style: str | None = None,
     decision_gate: Any | None = None,
     llm_client: Any | None = None,
 ) -> ChapterStoryboard:
@@ -729,6 +730,42 @@ def generate_chapter_storyboard(
     character_anchors = build_character_anchors(novel_data, chapter_text)
     alias_map = _collect_character_aliases(novel_data)
 
+    # Inherit locked visual style, character anchors, and scene anchors from asset_bible.json if present
+    explicit_style = (style or "").strip()
+    resolved_style = explicit_style or "国风仙侠电影感"
+    resolved_aspect_ratio = "9:16"
+    matched_scenes: list[Any] = []
+
+    if (novel_dir / "asset_bible.json").is_file():
+        try:
+            from src.novel.services.asset_bible import load_or_init_asset_bible
+
+            bible = load_or_init_asset_bible(novel_dir, persist_if_new=False)
+            if not explicit_style and (bible.visual_style or "").strip():
+                resolved_style = bible.visual_style.strip()
+            if (bible.aspect_ratio or "").strip():
+                resolved_aspect_ratio = bible.aspect_ratio.strip()
+
+            bible_chars = {c.name: c for c in bible.characters if c.name}
+            for anchor in character_anchors:
+                bc = bible_chars.get(anchor.name)
+                if bc is None:
+                    continue
+                if bc.locked and (bc.appearance_prompt or "").strip():
+                    anchor.appearance_prompt = bc.appearance_prompt.strip()
+                if bc.reference_image:
+                    anchor.reference_image = bc.reference_image
+
+            matched_scenes = [
+                sc
+                for sc in bible.scenes
+                if (sc.name or "").strip()
+                and (sc.visual_prompt or "").strip()
+                and sc.name.strip() in chapter_text
+            ]
+        except Exception as exc:
+            log.warning("加载资产圣经视觉锚点失败，回退默认分镜配置: %s", exc)
+
     raw_shots: list[dict[str, Any]] | None = None
     if llm_client is not None:
         raw_shots = _try_llm_shots(
@@ -736,7 +773,7 @@ def generate_chapter_storyboard(
             title=title,
             chapter_text=chapter_text,
             target_shots=target_shots,
-            style=style,
+            style=resolved_style,
             hook_hint=hook_hint,
             character_anchors=character_anchors,
             alias_map=alias_map,
@@ -746,11 +783,33 @@ def generate_chapter_storyboard(
         raw_shots = _build_rule_shots(
             chapter_text,
             target_shots=target_shots,
-            style=style,
+            style=resolved_style,
             hook_hint=hook_hint,
             character_anchors=character_anchors,
             alias_map=alias_map,
         )
+
+    # Weave matched scene visual anchors from asset_bible into relevant shots
+    if matched_scenes and raw_shots:
+        any_scene_woven = False
+        for item in raw_shots:
+            shot_text = f"{item.get('narration', '')}\n{item.get('visual_prompt', '')}"
+            for sc in matched_scenes:
+                sc_name = sc.name.strip()
+                sc_vp = sc.visual_prompt.strip()
+                if sc_name in shot_text and sc_vp not in item["visual_prompt"]:
+                    item["visual_prompt"] = (
+                        f"{item['visual_prompt']}，场景锚点：{sc_name}（{sc_vp}）"
+                    )
+                    any_scene_woven = True
+        if not any_scene_woven:
+            sc = matched_scenes[0]
+            sc_name = sc.name.strip()
+            sc_vp = sc.visual_prompt.strip()
+            if sc_vp not in raw_shots[0]["visual_prompt"]:
+                raw_shots[0]["visual_prompt"] = (
+                    f"{raw_shots[0]['visual_prompt']}，场景锚点：{sc_name}（{sc_vp}）"
+                )
 
     shots: list[StoryboardShot] = []
     for idx, item in enumerate(raw_shots, start=1):
@@ -779,8 +838,8 @@ def generate_chapter_storyboard(
         novel_id=novel_id,
         chapter_number=chapter_num,
         title=title,
-        style=style,
-        aspect_ratio="9:16",
+        style=resolved_style,
+        aspect_ratio=resolved_aspect_ratio,
         character_anchors=character_anchors,
         shots=shots,
     )

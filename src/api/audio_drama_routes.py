@@ -15,6 +15,10 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from src.api.helpers import get_workspace, validate_id
+from src.novel.services.asset_bible import (
+    get_global_voice_map,
+    sync_voices_to_asset_bible,
+)
 from src.tts.audio_drama import (
     AVAILABLE_ZH_VOICES,
     AudioDramaScript,
@@ -45,6 +49,7 @@ class RenderAudioDramaRequest(BaseModel):
     custom_cast: Optional[dict[str, str]] = None
     bgm_path: Optional[str] = None
     bgm_volume: float = Field(default=0.12, ge=0.0, le=1.0)
+    sync_to_asset_bible: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -270,6 +275,7 @@ def get_audio_drama_status(novel_id: str, chapter_num: int):
         "duration_sec": duration_sec,
         "size_bytes": size_bytes if has_audio else None,
         "available_voices": AVAILABLE_ZH_VOICES,
+        "asset_bible_voice_count": len(get_global_voice_map(_novel_dir(novel_id))),
     }
 
 
@@ -287,6 +293,10 @@ def generate_audio_drama_script(
     characters = novel_data.get("characters") or []
     gate = _try_load_decision_gate() if req.use_decision_gate else None
 
+    novel_dir = _novel_dir(novel_id)
+    global_voices = get_global_voice_map(novel_dir)
+    merged_cast = {**global_voices, **(req.custom_cast or {})}
+
     script = parse_chapter_to_script(
         chapter_text=chapter_text,
         characters=characters,
@@ -294,7 +304,7 @@ def generate_audio_drama_script(
         chapter_number=chapter_num,
         title=chapter_title,
         decision_gate=gate,
-        custom_cast=req.custom_cast,
+        custom_cast=merged_cast or None,
     )
     _save_script(novel_id, chapter_num, script)
 
@@ -302,6 +312,7 @@ def generate_audio_drama_script(
         "status": "ok",
         "script": script.to_dict(),
         "available_voices": AVAILABLE_ZH_VOICES,
+        "inherited_from_asset_bible": bool(global_voices),
     }
 
 
@@ -333,6 +344,8 @@ def render_chapter_audio_drama(
             chapter_text, chapter_title = _load_chapter_content(novel_id, chapter_num)
             characters = novel_data.get("characters") or []
             gate = _try_load_decision_gate()
+            global_voices = get_global_voice_map(_novel_dir(novel_id))
+            merged_cast = {**global_voices, **(req.custom_cast or {})}
             script = parse_chapter_to_script(
                 chapter_text=chapter_text,
                 characters=characters,
@@ -340,7 +353,7 @@ def render_chapter_audio_drama(
                 chapter_number=chapter_num,
                 title=chapter_title,
                 decision_gate=gate,
-                custom_cast=req.custom_cast,
+                custom_cast=merged_cast or None,
             )
             _save_script(novel_id, chapter_num, script)
 
@@ -366,12 +379,25 @@ def render_chapter_audio_drama(
         log.error("广播剧合成失败 (%s ch%d): %s", novel_id, chapter_num, exc)
         raise HTTPException(500, f"Audio drama render failed: {exc}") from exc
 
+    if req.sync_to_asset_bible:
+        cast_map = {
+            c.character: c.voice
+            for c in script.cast
+            if c.character and c.voice
+        }
+        for line in script.lines:
+            if line.speaker and line.voice and line.speaker not in cast_map:
+                cast_map[line.speaker] = line.voice
+        if cast_map:
+            sync_voices_to_asset_bible(_novel_dir(novel_id), cast_map)
+
     return {
         "status": "ok",
         "audio_url": _audio_url(novel_id, chapter_num),
         "line_count": render_info["line_count"],
         "duration_sec": render_info["duration_sec"],
         "size_bytes": render_info["size_bytes"],
+        "synced_to_asset_bible": bool(req.sync_to_asset_bible),
     }
 
 

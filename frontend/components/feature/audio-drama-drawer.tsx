@@ -16,6 +16,8 @@ import {
   MessageSquareText,
   Clock,
   SlidersHorizontal,
+  Palette,
+  Save,
 } from "lucide-react";
 
 const API_BASE =
@@ -87,6 +89,8 @@ interface AudioDramaResponse {
   audio_duration_sec?: number | null;
   line_count?: number;
   available_voices?: Array<string | Record<string, unknown>>;
+  asset_bible_voice_count?: number;
+  inherited_from_asset_bible?: boolean;
   [key: string]: unknown;
 }
 
@@ -358,12 +362,17 @@ export function AudioDramaDrawer({
   const [loading, setLoading] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [rendering, setRendering] = useState(false);
+  const [syncingAssetBible, setSyncingAssetBible] = useState(false);
+  const [syncToAssetBible, setSyncToAssetBible] = useState(true);
+  const [assetBibleVoiceCount, setAssetBibleVoiceCount] = useState<number>(0);
+  const [inheritedFromAssetBible, setInheritedFromAssetBible] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const analyzeAbortRef = useRef<AbortController | null>(null);
   const renderAbortRef = useRef<AbortController | null>(null);
+  const syncAbortRef = useRef<AbortController | null>(null);
   const onCloseRef = useRef(onClose);
   const mountedRef = useRef(true);
 
@@ -386,6 +395,8 @@ export function AudioDramaDrawer({
     analyzeAbortRef.current = null;
     renderAbortRef.current?.abort();
     renderAbortRef.current = null;
+    syncAbortRef.current?.abort();
+    syncAbortRef.current = null;
   }, []);
 
   useEffect(() => {
@@ -468,6 +479,12 @@ export function AudioDramaDrawer({
       setDurationSec(dur);
     } else {
       setDurationSec((prev) => (json.audio_url === null ? null : prev ?? null));
+    }
+    if (typeof json.asset_bible_voice_count === "number") {
+      setAssetBibleVoiceCount(json.asset_bible_voice_count);
+    }
+    if (typeof json.inherited_from_asset_bible === "boolean") {
+      setInheritedFromAssetBible(json.inherited_from_asset_bible);
     }
   }, []);
 
@@ -557,6 +574,9 @@ export function AudioDramaDrawer({
     setNotice(null);
     setAnalyzing(false);
     setRendering(false);
+    setSyncingAssetBible(false);
+    setAssetBibleVoiceCount(0);
+    setInheritedFromAssetBible(false);
 
     if (!open) {
       setLoading(false);
@@ -675,6 +695,7 @@ export function AudioDramaDrawer({
         body: JSON.stringify({
           script: payloadScript,
           custom_cast: customCastMap,
+          sync_to_asset_bible: syncToAssetBible,
         }),
       });
       if (!res.ok) {
@@ -690,7 +711,11 @@ export function AudioDramaDrawer({
       }
       applyResponseData(json);
       setCacheBust(Date.now());
-      setNotice("多角色广播剧 MP3 合成成功，可直接试听或下载。");
+      setNotice(
+        syncToAssetBible
+          ? "多角色广播剧 MP3 合成成功，角色音色已同步写回全局资产圣经。"
+          : "多角色广播剧 MP3 合成成功，可直接试听或下载。"
+      );
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") {
         if (
@@ -713,6 +738,75 @@ export function AudioDramaDrawer({
       }
       if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
         setRendering(false);
+      }
+    }
+  };
+
+  const handleSyncVoicesToAssetBible = async () => {
+    const reqBasePath = basePath;
+    syncAbortRef.current?.abort();
+    const controller = new AbortController();
+    syncAbortRef.current = controller;
+
+    setSyncingAssetBible(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/novels/${encodeURIComponent(novelId)}/asset-bible/sync-from-workshops`,
+        {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            ...getStoredApiKeysHeader(),
+          },
+          body: JSON.stringify({
+            chapter_number: chapterNum,
+            auto_fill_stills: false,
+            sync_visuals: false,
+            cast_overrides: Object.fromEntries(
+              castList
+                .filter((c) => c.speaker && c.voice)
+                .map((c) => [c.speaker, c.voice])
+            ),
+          }),
+        }
+      );
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as {
+        synced?: { voices_updated?: number };
+        stats?: { voice_assigned_count?: number };
+      };
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return;
+      }
+      const updated = json.synced?.voices_updated ?? 0;
+      if (typeof json.stats?.voice_assigned_count === "number") {
+        setAssetBibleVoiceCount(json.stats.voice_assigned_count);
+      }
+      setNotice(
+        updated > 0
+          ? `已将本章 ${updated} 个角色音色保存到全局资产圣经。`
+          : "已同步当前章节角色音色到全局资产圣经。"
+      );
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setError(e instanceof Error ? e.message : "保存音色到资产圣经失败");
+      }
+    } finally {
+      if (syncAbortRef.current === controller) {
+        syncAbortRef.current = null;
+      }
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setSyncingAssetBible(false);
       }
     }
   };
@@ -820,9 +914,17 @@ export function AudioDramaDrawer({
                 <Headphones className="h-4 w-4" />
               </span>
               <div className="min-w-0">
-                <h2 className="truncate text-base font-semibold text-ink">
-                  多角色广播剧工坊
-                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="truncate text-base font-semibold text-ink">
+                    多角色广播剧工坊
+                  </h2>
+                  {(inheritedFromAssetBible || assetBibleVoiceCount > 0) && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                      <Palette className="h-3 w-3" />
+                      已联动资产圣经全局音色
+                    </span>
+                  )}
+                </div>
                 <p className="truncate text-xs text-slate-500">
                   第 {chapterNum} 章{chapterTitle ? ` · ${chapterTitle}` : ""}
                 </p>
@@ -888,6 +990,39 @@ export function AudioDramaDrawer({
                   共 {lines.length} 句（旁白 {narrationCount} / 对白 {dialogueCount}）
                 </span>
               </div>
+            )}
+          </div>
+
+          {/* Asset Bible Voice Sync Controls */}
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white/80 px-3 py-2 text-xs">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink select-none">
+              <input
+                type="checkbox"
+                checked={syncToAssetBible}
+                onChange={(e) => setSyncToAssetBible(e.target.checked)}
+                disabled={rendering}
+                className="h-3.5 w-3.5 rounded border-slate-300 accent-accent"
+              />
+              <span className="font-medium">同时写回全局资产圣经</span>
+              <span className="hidden text-[11px] text-slate-400 sm:inline">
+                （后续章节自动沿用角色音色）
+              </span>
+            </label>
+
+            {script && (
+              <button
+                type="button"
+                onClick={handleSyncVoicesToAssetBible}
+                disabled={syncingAssetBible || analyzing || rendering}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-ink transition hover:border-accent/40 hover:bg-shell disabled:opacity-50"
+              >
+                {syncingAssetBible ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                ) : (
+                  <Save className="h-3 w-3 text-accent" />
+                )}
+                {syncingAssetBible ? "同步中..." : "保存音色到资产圣经"}
+              </button>
             )}
           </div>
 

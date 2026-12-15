@@ -50,7 +50,7 @@ class StoryboardGenerateRequest(BaseModel):
     """生成章节分镜请求参数（均可选）。"""
 
     target_shots: int = Field(default=8, ge=1, le=24)
-    style: str = "国风仙侠电影感"
+    style: Optional[str] = None
     use_decision_gate: bool = True
 
 
@@ -202,6 +202,7 @@ def get_chapter_storyboard(novel_id: str, chapter_num: int):
             if has_subtitle
             else None
         ),
+        "asset_bible_linked": (novel_dir / "asset_bible.json").is_file(),
     }
 
 

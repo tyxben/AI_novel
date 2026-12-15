@@ -28,6 +28,7 @@ import {
   HardDrive,
   Film as FilmIcon,
   PlayCircle,
+  Palette,
 } from "lucide-react";
 
 const API_BASE =
@@ -101,6 +102,7 @@ interface StoryboardApiResponse {
   shot_count?: number;
   duration_sec?: number;
   size_bytes?: number;
+  asset_bible_linked?: boolean;
   [key: string]: unknown;
 }
 
@@ -297,6 +299,17 @@ function formatQcScore(score: number): string {
   return Number.isInteger(score) ? String(score) : score.toFixed(1);
 }
 
+function normalizeStillRelPath(imagePath: string): string {
+  const cleaned = imagePath.replace(/\\/g, "/").trim();
+  if (!cleaned) return "";
+  const sbIdx = cleaned.indexOf("storyboards/");
+  if (sbIdx >= 0) return cleaned.slice(sbIdx);
+  const assetsIdx = cleaned.indexOf("assets/");
+  if (assetsIdx >= 0) return cleaned.slice(assetsIdx);
+  const basename = cleaned.split("/").pop() ?? cleaned;
+  return `storyboards/${basename}`;
+}
+
 export function StoryboardStudioDrawer({
   novelId,
   chapterNum,
@@ -320,6 +333,9 @@ export function StoryboardStudioDrawer({
   >({});
   const [imgTsMap, setImgTsMap] = useState<Record<string, number>>({});
   const [imgErrorMap, setImgErrorMap] = useState<Record<string, boolean>>({});
+  const [assetBibleLinked, setAssetBibleLinked] = useState<boolean>(false);
+  const [promotingMap, setPromotingMap] = useState<Record<string, string | null>>({});
+  const [promotedLabelMap, setPromotedLabelMap] = useState<Record<string, string>>({});
 
   const [renderTaskId, setRenderTaskId] = useState<string | null>(null);
   const [useMultiRoleAudio, setUseMultiRoleAudio] = useState<boolean>(true);
@@ -336,6 +352,7 @@ export function StoryboardStudioDrawer({
   const renderAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
   const regenAbortMapRef = useRef<Map<string, AbortController>>(new Map());
+  const promoteAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const onCloseRef = useRef(onClose);
   const mountedRef = useRef(true);
 
@@ -360,6 +377,8 @@ export function StoryboardStudioDrawer({
     actionAbortRef.current = null;
     regenAbortMapRef.current.forEach((ctrl) => ctrl.abort());
     regenAbortMapRef.current.clear();
+    promoteAbortMapRef.current.forEach((ctrl) => ctrl.abort());
+    promoteAbortMapRef.current.clear();
   }, []);
 
   useEffect(() => {
@@ -413,6 +432,7 @@ export function StoryboardStudioDrawer({
       }
       const sb = extractStoryboardFromResponse(json);
       setStoryboard(sb);
+      setAssetBibleLinked(Boolean(json.asset_bible_linked));
       setDirty(false);
       setImgErrorMap({});
       if (json.has_video && json.video_url) {
@@ -500,6 +520,9 @@ export function StoryboardStudioDrawer({
     setRegeneratingMap({});
     setImgErrorMap({});
     setImgTsMap({});
+    setAssetBibleLinked(false);
+    setPromotingMap({});
+    setPromotedLabelMap({});
     setError(null);
     setNotice(null);
     setRenderTaskId(null);
@@ -556,6 +579,9 @@ export function StoryboardStudioDrawer({
         return;
       }
       const sb = extractStoryboardFromResponse(json);
+      if (typeof json.asset_bible_linked === "boolean") {
+        setAssetBibleLinked(json.asset_bible_linked);
+      }
       setVideoUrl(null);
       setSubtitleUrl(null);
       setVideoMeta({});
@@ -919,6 +945,69 @@ export function StoryboardStudioDrawer({
     });
   };
 
+  const handlePromoteShotStill = async (
+    shot: StoryboardShot,
+    target: "cover" | "protagonist" | "world"
+  ) => {
+    if (!shot.image_path) return;
+    const reqBasePath = basePath;
+    const shotKey = String(shot.shot_id);
+    const relPath = normalizeStillRelPath(shot.image_path);
+    if (!relPath) return;
+
+    promoteAbortMapRef.current.get(shotKey)?.abort();
+    const controller = new AbortController();
+    promoteAbortMapRef.current.set(shotKey, controller);
+
+    setPromotingMap((prev) => ({ ...prev, [shotKey]: target }));
+    setError(null);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/novels/${safeId}/asset-bible/assign-still`,
+        {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            ...getStoredApiKeysHeader(),
+          },
+          body: JSON.stringify({ rel_path: relPath, target }),
+        }
+      );
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return;
+      }
+      const confirmMap: Record<"cover" | "protagonist" | "world", string> = {
+        cover: "已设为封面",
+        protagonist: "已设为主角图",
+        world: "已设为世界观",
+      };
+      setPromotedLabelMap((prev) => ({
+        ...prev,
+        [shotKey]: confirmMap[target],
+      }));
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setError(e instanceof Error ? e.message : "设为资产圣经原画失败");
+      }
+    } finally {
+      if (promoteAbortMapRef.current.get(shotKey) === controller) {
+        promoteAbortMapRef.current.delete(shotKey);
+      }
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setPromotingMap((prev) => ({ ...prev, [shotKey]: null }));
+      }
+    }
+  };
+
   const handleDeleteShot = (shotId: string | number) => {
     const key = String(shotId);
     setStoryboard((prev) => {
@@ -964,10 +1053,16 @@ export function StoryboardStudioDrawer({
               <Clapperboard className="h-4 w-4" />
             </span>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="truncate text-base font-semibold text-ink">
                   推文漫剧交互式分镜台
                 </h2>
+                {assetBibleLinked && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                    <Palette className="h-3 w-3" />
+                    已继承资产圣经定妆
+                  </span>
+                )}
                 {dirty && (
                   <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
                     有未保存修改
@@ -1504,6 +1599,44 @@ export function StoryboardStudioDrawer({
                           )}
                           {isRegenerating ? "重绘质检中..." : "重绘此镜 + d1 质检"}
                         </button>
+
+                        {Boolean(shot.image_path) && (
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap gap-1">
+                              {(
+                                [
+                                  { target: "cover" as const, label: "设为 PPT 封面" },
+                                  { target: "protagonist" as const, label: "设为主角图" },
+                                  { target: "world" as const, label: "设为世界观" },
+                                ]
+                              ).map((btn) => {
+                                const busy = promotingMap[shotKey] === btn.target;
+                                return (
+                                  <button
+                                    key={btn.target}
+                                    type="button"
+                                    disabled={Boolean(promotingMap[shotKey])}
+                                    onClick={() =>
+                                      handlePromoteShotStill(shot, btn.target)
+                                    }
+                                    className="inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-shell/50 px-1.5 py-1 text-[10px] font-medium text-slate-600 transition hover:border-accent/40 hover:bg-accent/5 hover:text-accent disabled:opacity-50"
+                                  >
+                                    {busy && (
+                                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                    )}
+                                    {btn.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            {promotedLabelMap[shotKey] && (
+                              <p className="flex items-center justify-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                                <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                {promotedLabelMap[shotKey]}
+                              </p>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       {/* Right Editing Column */}

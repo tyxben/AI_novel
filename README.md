@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v3.0-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v3.3-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -36,6 +36,10 @@
 - **Phase 4 三段式工具层** — `propose / accept / regenerate` 覆盖 9 类实体，MCP / CLI / `agent_chat` 三层共享 `NovelToolFacade`
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
+
+### 统一「IP 资产圣经（Asset Bible）」跨工坊联动 `NEW`
+- **项目级统一资产中心（`src/novel/services/asset_bible.py` + `src/api/asset_bible_routes.py`）** — 在小说工作台「资产圣经」Tab 中一次性锁定全书**全局视觉定调、角色配音音色、跨镜外貌定妆提示词、核心场景锚点**与 **4 个 IP 路演原画槽位**（原子落盘 `asset_bible.json`，严格路径白名单隔离），支持与广播剧/分镜双向一键同步
+- **三工坊自动继承与原画反哺** — 广播剧第 1–N 章自动继承全局音色表并支持音色独立回写；漫剧分镜自动复用锁定角色定妆提示词、画风与场景锚点；IP 路演 `.pptx` 自动按比例无变形裁切嵌入精选剧照（P1 封面 / P4 世界观 / P5 主角卡 / P8 精彩试读）
 
 ### 多角色有声书 / 广播剧工坊 `NEW`
 - **小说章节一键转广播剧（`src/tts/audio_drama.py`）** — 自动将章节切分为旁白与对白句，调用 `LiquidAI/d1-2B` 并发标注每句的**说话人归属 + 6 种情绪语气**（暴怒/嘲讽/恐惧/悲伤/兴奋/平静；离线时平滑降级中文规则）

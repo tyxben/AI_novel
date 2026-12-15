@@ -60,6 +60,7 @@ class PPTFromNovelRequest(BaseModel):
     novel_id: str
     audience: str = "影视制片方 / 出版编辑"
     theme: str = "modern"
+    use_asset_bible_stills: bool = True
 
 
 class PPTLayoutQCRequest(BaseModel):
@@ -234,6 +235,7 @@ def create_ppt_from_novel(req: PPTFromNovelRequest):
             output_workspace=workspace,
             audience=req.audience,
             theme=req.theme,
+            use_asset_bible_stills=req.use_asset_bible_stills,
         )
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -348,6 +350,8 @@ def get_ppt(project_id: str):
         "slides": [],
         "pptx_url": None,
         "quality_report": None,
+        "attached_stills": {},
+        "visual_assets_count": 0,
         "files": [],
     }
 
@@ -370,6 +374,10 @@ def get_ppt(project_id: str):
 
             info["outline"] = stages.get("outline", {}).get("data")
             info["quality_report"] = data.get("quality_report")
+            if isinstance(data.get("attached_stills"), dict):
+                info["attached_stills"] = data["attached_stills"]
+            if data.get("visual_assets_count") is not None:
+                info["visual_assets_count"] = int(data["visual_assets_count"])
             if data.get("source_type") or data.get("source"):
                 info["source_type"] = str(data.get("source_type") or data.get("source"))
 
@@ -408,6 +416,10 @@ def get_ppt(project_id: str):
                     info["theme"] = slides_meta["theme"]
                 if slides_meta.get("audience"):
                     info["audience"] = slides_meta["audience"]
+                if isinstance(slides_meta.get("attached_stills"), dict):
+                    info["attached_stills"] = slides_meta["attached_stills"]
+                if slides_meta.get("visual_assets_count") is not None:
+                    info["visual_assets_count"] = int(slides_meta["visual_assets_count"])
         except Exception:
             pass
 
