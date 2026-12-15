@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -23,12 +24,14 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from PIL import Image, ImageOps
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
+from src.novel.services.asset_bible import resolve_deck_hero_images
 from src.ppt.d1_layout_qc import run_ppt_layout_qc
 
 log = logging.getLogger("ppt.novel_ip_deck")
@@ -840,6 +843,71 @@ def _add_textbox(
     return box
 
 
+def _add_cropped_picture(
+    slide: Any,
+    img_path: Path,
+    left: Any,
+    top: Any,
+    width: Any,
+    height: Any,
+    *,
+    border_hex: str | None = None,
+) -> Any:
+    """使用 Pillow ImageOps.fit 按目标框比例无畸变居中裁剪并嵌入高清晰度 PNG。"""
+    w_in = float(width) / 914400.0
+    h_in = float(height) / 914400.0
+    dpi = 160
+    target_px_w = max(120, min(1400, int(round(w_in * dpi))))
+    target_px_h = max(120, min(1400, int(round(h_in * dpi))))
+
+    img: Image.Image | None = None
+    rgb: Image.Image | None = None
+    fitted: Image.Image | None = None
+    buf = io.BytesIO()
+    try:
+        img = Image.open(img_path)
+        rgb = img.convert("RGB")
+        fitted = ImageOps.fit(
+            rgb,
+            (target_px_w, target_px_h),
+            method=Image.Resampling.LANCZOS,
+        )
+        fitted.save(buf, format="PNG")
+    finally:
+        if fitted is not None and fitted is not rgb:
+            fitted.close()
+        if rgb is not None and rgb is not img:
+            rgb.close()
+        if img is not None:
+            img.close()
+
+    buf.seek(0)
+
+    if border_hex:
+        pad = Pt(2)
+        frame = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE,
+            left - pad,
+            top - pad,
+            width + pad * 2,
+            height + pad * 2,
+        )
+        frame.fill.solid()
+        frame.fill.fore_color.rgb = _hex_to_rgb(border_hex)
+        frame.line.color.rgb = _hex_to_rgb(border_hex)
+        frame.line.width = Pt(1)
+
+    return slide.shapes.add_picture(buf, left, top, width=width, height=height)
+
+
+def _resolve_slide_image(slide_data: dict[str, Any]) -> Path | None:
+    raw = slide_data.get("_image_path")
+    if not raw:
+        return None
+    p = Path(str(raw))
+    return p if p.is_file() else None
+
+
 def _split_heading_desc(item: str) -> tuple[str, str]:
     for sep in ("：", ":"):
         if sep in item:
@@ -921,9 +989,28 @@ def _render_cover_slide(slide: Any, slide_data: dict[str, Any], palette: DeckPal
     _set_slide_bg(slide, palette.cover_bg)
     # Left architectural accent bar
     _add_rect(slide, Inches(0), Inches(0), Inches(0.28), SLIDE_HEIGHT, fill_hex=palette.accent)
-    # Subtle decorative geometric block on right
-    _add_rect(slide, Inches(10.8), Inches(0), Inches(2.533), SLIDE_HEIGHT, fill_hex=palette.secondary)
-    _add_rect(slide, Inches(10.8), Inches(4.8), Inches(2.533), Inches(0.08), fill_hex=palette.accent)
+
+    cover_img = _resolve_slide_image(slide_data)
+    if cover_img is not None:
+        # Subtle dark backdrop behind framed poster on right
+        _add_rect(slide, Inches(8.35), Inches(0), Inches(4.983), SLIDE_HEIGHT, fill_hex=palette.secondary)
+        _add_cropped_picture(
+            slide,
+            cover_img,
+            Inches(8.55),
+            Inches(0.65),
+            Inches(4.2),
+            Inches(6.2),
+            border_hex=palette.accent,
+        )
+        text_w = Inches(7.15)
+        title_w = Inches(7.15)
+    else:
+        # Subtle decorative geometric block on right
+        _add_rect(slide, Inches(10.8), Inches(0), Inches(2.533), SLIDE_HEIGHT, fill_hex=palette.secondary)
+        _add_rect(slide, Inches(10.8), Inches(4.8), Inches(2.533), Inches(0.08), fill_hex=palette.accent)
+        text_w = Inches(9.0)
+        title_w = Inches(9.2)
 
     # Badge pill
     badge = slide_data.get("badge") or "原创 IP 商业提案"
@@ -942,10 +1029,10 @@ def _render_cover_slide(slide: Any, slide_data: dict[str, Any], palette: DeckPal
         slide,
         Inches(1.0),
         Inches(2.4),
-        Inches(9.2),
+        title_w,
         Inches(1.3),
         slide_data["title"],
-        font_size=44,
+        font_size=44 if cover_img is None else 38,
         color_hex=palette.on_dark,
         font_family=palette.font_family,
         bold=True,
@@ -956,10 +1043,10 @@ def _render_cover_slide(slide: Any, slide_data: dict[str, Any], palette: DeckPal
             slide,
             Inches(1.05),
             Inches(3.85),
-            Inches(9.0),
+            text_w,
             Inches(0.8),
             slide_data["subtitle"],
-            font_size=20,
+            font_size=20 if cover_img is None else 18,
             color_hex=palette.on_dark_muted,
             font_family=palette.font_family,
         )
@@ -971,7 +1058,7 @@ def _render_cover_slide(slide: Any, slide_data: dict[str, Any], palette: DeckPal
             slide,
             Inches(1.05),
             Inches(5.25),
-            Inches(9.0),
+            text_w,
             Inches(0.55),
             slide_data["body_text"],
             font_size=14,
@@ -1053,11 +1140,32 @@ def _render_two_column_cards_slide(
 ) -> None:
     _render_header_and_footer(slide, slide_data, palette, deck_title, total_slides)
     bullets = slide_data.get("bullets") or []
-    start_x = Inches(0.75)
+    portrait_img = _resolve_slide_image(slide_data)
+
+    if portrait_img is not None:
+        _add_cropped_picture(
+            slide,
+            portrait_img,
+            Inches(0.75),
+            Inches(1.92),
+            Inches(3.55),
+            Inches(4.76),
+            border_hex=palette.card_border,
+        )
+        start_x = Inches(4.58)
+        bw = Inches(3.85)
+        col_gap = Inches(0.30)
+        head_fs = 15
+        desc_fs = 13
+    else:
+        start_x = Inches(0.75)
+        bw = Inches(5.72)
+        col_gap = Inches(0.39)
+        head_fs = 16
+        desc_fs = 14
+
     base_y = Inches(1.92)
-    bw = Inches(5.72)
     bh = Inches(2.22)
-    col_gap = Inches(0.39)
     row_gap = Inches(0.32)
 
     for idx, item in enumerate(bullets[:4]):
@@ -1070,13 +1178,13 @@ def _render_two_column_cards_slide(
         )
         # Number badge
         badge = _add_rect(
-            slide, bx + Inches(0.24), by + Inches(0.22), Inches(0.46), Inches(0.42),
+            slide, bx + Inches(0.22), by + Inches(0.20), Inches(0.44), Inches(0.40),
             fill_hex=palette.accent, rounded=True,
         )
         bp = badge.text_frame.paragraphs[0]
         bp.text = f"{idx + 1:02d}"
         bp.alignment = PP_ALIGN.CENTER
-        bp.font.size = Pt(13)
+        bp.font.size = Pt(12)
         bp.font.bold = True
         bp.font.name = palette.font_family
         bp.font.color.rgb = _hex_to_rgb(palette.on_dark)
@@ -1084,27 +1192,27 @@ def _render_two_column_cards_slide(
         head, desc = _split_heading_desc(item)
         _add_textbox(
             slide,
-            bx + Inches(0.84),
-            by + Inches(0.22),
-            bw - Inches(1.05),
-            Inches(0.44),
+            bx + Inches(0.78),
+            by + Inches(0.20),
+            bw - Inches(0.96),
+            Inches(0.42),
             head or f"核心维度 {idx + 1}",
-            font_size=16,
+            font_size=head_fs,
             color_hex=palette.primary,
             font_family=palette.font_family,
             bold=True,
         )
         _add_textbox(
             slide,
-            bx + Inches(0.26),
-            by + Inches(0.82),
-            bw - Inches(0.52),
-            Inches(1.22),
+            bx + Inches(0.22),
+            by + Inches(0.76),
+            bw - Inches(0.44),
+            Inches(1.28),
             desc,
-            font_size=14,
+            font_size=desc_fs,
             color_hex=palette.text,
             font_family=palette.font_family,
-            line_spacing=1.35,
+            line_spacing=1.32,
         )
 
 
@@ -1118,6 +1226,60 @@ def _render_columns_slide(
     _render_header_and_footer(slide, slide_data, palette, deck_title, total_slides)
     bullets = (slide_data.get("bullets") or [])[:4]
     count = max(1, len(bullets))
+    concept_img = _resolve_slide_image(slide_data)
+
+    if concept_img is not None:
+        _add_cropped_picture(
+            slide,
+            concept_img,
+            Inches(0.75),
+            Inches(1.98),
+            Inches(3.9),
+            Inches(4.55),
+            border_hex=palette.card_border,
+        )
+        stack_x = Inches(4.95)
+        stack_w = Inches(7.63)
+        total_h = 4.55
+        v_gap = 0.18
+        card_h_in = (total_h - v_gap * (count - 1)) / count
+        for idx, item in enumerate(bullets):
+            cy = Inches(1.98 + idx * (card_h_in + v_gap))
+            ch = Inches(card_h_in)
+            _add_rect(
+                slide, stack_x, cy, stack_w, ch,
+                fill_hex=palette.card_bg, border_hex=palette.card_border, rounded=True,
+            )
+            header_color = palette.accent if idx % 2 == 0 else palette.primary
+            _add_rect(slide, stack_x, cy, Inches(0.12), ch, fill_hex=header_color)
+
+            head, desc = _split_heading_desc(item)
+            _add_textbox(
+                slide,
+                stack_x + Inches(0.28),
+                cy + Inches(0.12),
+                stack_w - Inches(0.48),
+                Inches(0.38),
+                f"0{idx + 1} · {head or f'板块 {idx + 1}'}",
+                font_size=15,
+                color_hex=palette.primary,
+                font_family=palette.font_family,
+                bold=True,
+            )
+            _add_textbox(
+                slide,
+                stack_x + Inches(0.28),
+                cy + Inches(0.52),
+                stack_w - Inches(0.48),
+                max(Inches(0.55), ch - Inches(0.62)),
+                desc,
+                font_size=13,
+                color_hex=palette.text,
+                font_family=palette.font_family,
+                line_spacing=1.3,
+            )
+        return
+
     total_w = 11.83
     gap = 0.28
     col_w = (total_w - gap * (count - 1)) / count
@@ -1221,6 +1383,78 @@ def _render_showcase_quote_slide(
 ) -> None:
     _render_header_and_footer(slide, slide_data, palette, deck_title, total_slides)
 
+    highlight_img = _resolve_slide_image(slide_data)
+    bullets = slide_data.get("bullets") or []
+    quote = slide_data.get("body_text") or "样章已备妥，欢迎现场试读完整首章。"
+
+    if highlight_img is not None:
+        # Left narrowed quote + metrics stack (width = 7.65 in), right framed highlight still
+        panel_x = Inches(0.75)
+        panel_w = Inches(7.65)
+        top_y = Inches(1.98)
+
+        # Top dark editorial quote card
+        quote_h = Inches(2.72)
+        _add_rect(slide, panel_x, top_y, panel_w, quote_h, fill_hex=palette.cover_bg, rounded=True)
+        _add_rect(slide, panel_x + Inches(0.36), top_y + Inches(0.28), Inches(0.65), Inches(0.05), fill_hex=palette.accent)
+        _add_textbox(
+            slide, panel_x + Inches(0.36), top_y + Inches(0.44), panel_w - Inches(0.72), Inches(0.34),
+            "首章 / 样章高能节选",
+            font_size=12, color_hex=palette.on_dark_muted, font_family=palette.font_family, bold=True,
+        )
+        _add_textbox(
+            slide,
+            panel_x + Inches(0.36),
+            top_y + Inches(0.86),
+            panel_w - Inches(0.72),
+            Inches(1.68),
+            quote,
+            font_size=17,
+            color_hex=palette.on_dark,
+            font_family=palette.font_family,
+            line_spacing=1.45,
+        )
+
+        # Bottom compact stats & style anchor strip
+        strip_y = top_y + quote_h + Inches(0.20)
+        strip_h = Inches(1.63)
+        _add_rect(
+            slide, panel_x, strip_y, panel_w, strip_h,
+            fill_hex=palette.card_bg, border_hex=palette.card_border, rounded=True,
+        )
+        items = bullets[:3]
+        cnt = max(1, len(items))
+        inner_pad = 0.24
+        col_gap = 0.20
+        col_w_in = (7.65 - inner_pad * 2 - col_gap * (cnt - 1)) / cnt
+        for idx, item in enumerate(items):
+            head, desc = _split_heading_desc(item)
+            ix = Inches(0.75 + inner_pad + idx * (col_w_in + col_gap))
+            iw = Inches(col_w_in)
+            _add_rect(slide, ix, strip_y + Inches(0.22), Inches(0.06), Inches(1.16), fill_hex=palette.accent)
+            _add_textbox(
+                slide, ix + Inches(0.16), strip_y + Inches(0.20), iw - Inches(0.18), Inches(0.32),
+                head or "亮点",
+                font_size=12, color_hex=palette.muted, font_family=palette.font_family, bold=True,
+            )
+            _add_textbox(
+                slide, ix + Inches(0.16), strip_y + Inches(0.54), iw - Inches(0.18), Inches(0.92),
+                desc,
+                font_size=12, color_hex=palette.text, font_family=palette.font_family, line_spacing=1.28,
+            )
+
+        # Right framed highlight still
+        _add_cropped_picture(
+            slide,
+            highlight_img,
+            Inches(8.72),
+            Inches(1.98),
+            Inches(3.86),
+            Inches(4.55),
+            border_hex=palette.card_border,
+        )
+        return
+
     # Left panel: stats & style anchor
     left_x = Inches(0.75)
     left_w = Inches(4.85)
@@ -1235,7 +1469,6 @@ def _render_showcase_quote_slide(
         "文本实绩与风格锚点",
         font_size=16, color_hex=palette.primary, font_family=palette.font_family, bold=True,
     )
-    bullets = slide_data.get("bullets") or []
     cur_y = top_y + Inches(0.92)
     for item in bullets[:3]:
         head, desc = _split_heading_desc(item)
@@ -1262,7 +1495,6 @@ def _render_showcase_quote_slide(
         "首章 / 样章高能节选",
         font_size=13, color_hex=palette.on_dark_muted, font_family=palette.font_family, bold=True,
     )
-    quote = slide_data.get("body_text") or "样章已备妥，欢迎现场试读完整首章。"
     _add_textbox(
         slide,
         right_x + Inches(0.45),
@@ -1351,6 +1583,7 @@ def generate_novel_ip_deck(
     audience: str = "影视制片方 / 出版编辑",
     theme: str = "modern",
     decision_gate: Any | None = None,
+    use_asset_bible_stills: bool = True,
 ) -> dict[str, Any]:
     """从小说项目一键生成 10 页 IP 商业路演提案 PPT 与标准工作区项目。
 
@@ -1361,10 +1594,12 @@ def generate_novel_ip_deck(
         audience: 目标受众定位（如 ``影视制片方 / 出版编辑``）。
         theme: 主题色板（``modern`` / ``business`` / ``creative`` / ``tech``）。
         decision_gate: 可选 ``LiquidAI/d1-2B`` 决策引擎实例。
+        use_asset_bible_stills: 是否自动挂载资产圣经中的关键剧照（封面/世界观/主角/样章高光）。
 
     Returns:
         包含 ``project_id``、``novel_id``、``title``、``theme``、``audience``、
-        ``slide_count``、``pptx_path``、``pptx_url``、``qc_report``、``slides`` 的字典。
+        ``slide_count``、``pptx_path``、``pptx_url``、``qc_report``、``slides``、
+        ``attached_stills``、``visual_assets_count`` 的字典。
     """
     novel_path = Path(novel_dir)
     novel_json_path = novel_path / "novel.json"
@@ -1381,6 +1616,26 @@ def generate_novel_ip_deck(
     chapter_stats = _load_written_chapters(novel_path, novel_data)
     slides = build_novel_ip_slides(novel_data, chapter_stats, audience=audience)
 
+    # Resolve & attach validated hero stills from Asset Bible (or rendered storyboards)
+    attached_stills: dict[str, str] = {}
+    if use_asset_bible_stills:
+        hero_images = resolve_deck_hero_images(novel_path)
+        slot_targets: dict[str, dict[str, Any] | None] = {
+            "cover": next((s for s in slides if s.get("slide_number") == 1), None),
+            "world": next((s for s in slides if s.get("slide_number") == 4), None),
+            "protagonist": next((s for s in slides if s.get("slide_number") == 5), None),
+            "highlight": next(
+                (s for s in slides if s.get("layout") == "showcase_quote"), None
+            ),
+        }
+        for slot, target_slide in slot_targets.items():
+            if target_slide is None or slot not in hero_images:
+                continue
+            abs_img, rel_img = hero_images[slot]
+            target_slide["_image_path"] = str(abs_img)
+            target_slide["image_rel_path"] = rel_img
+            attached_stills[slot] = rel_img
+
     # Create standard PPT workspace project directory
     project_id = f"ppt_ip_{safe_novel_id}_{uuid4().hex[:6]}"
     workspace_root = Path(output_workspace)
@@ -1395,6 +1650,12 @@ def generate_novel_ip_deck(
         theme=resolved_theme,
         deck_title=f"《{novel_title}》",
     )
+
+    # Strip internal filesystem paths before persisting JSON or returning API payload
+    for s in slides:
+        s.pop("_image_path", None)
+
+    visual_assets_count = len(attached_stills)
 
     # Run layout QC (deterministic + optional d1-2B)
     qc_report = run_ppt_layout_qc(slides, decision_gate=decision_gate)
@@ -1413,6 +1674,8 @@ def generate_novel_ip_deck(
         "slide_count": len(slides),
         "slides": slides,
         "qc_report": qc_report,
+        "attached_stills": attached_stills,
+        "visual_assets_count": visual_assets_count,
     }
     _atomic_write_json(project_dir / "slides.json", slides_payload)
 
@@ -1442,6 +1705,8 @@ def generate_novel_ip_deck(
             "source": "novel_ip_deck",
             "source_type": "novel_ip_deck",
             "quality_report": qc_report,
+            "attached_stills": attached_stills,
+            "visual_assets_count": visual_assets_count,
             "stages": {
                 "outline": {"data": outline_entries},
                 "design": {"theme": resolved_theme, "slide_count": len(slides)},
@@ -1451,10 +1716,11 @@ def generate_novel_ip_deck(
     _atomic_write_json(project_dir / "checkpoint.json", checkpoint_payload)
 
     log.info(
-        "Generated Novel IP Deck: project_id=%s novel=%s slides=%d theme=%s qc=%.2f",
+        "Generated Novel IP Deck: project_id=%s novel=%s slides=%d stills=%d theme=%s qc=%.2f",
         project_id,
         raw_novel_id,
         len(slides),
+        visual_assets_count,
         resolved_theme,
         qc_report["overall_score"],
     )
@@ -1470,4 +1736,6 @@ def generate_novel_ip_deck(
         "pptx_url": f"/api/ppt/{project_id}/download",
         "qc_report": qc_report,
         "slides": slides,
+        "attached_stills": attached_stills,
+        "visual_assets_count": visual_assets_count,
     }

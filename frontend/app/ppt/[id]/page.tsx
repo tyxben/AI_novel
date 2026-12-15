@@ -270,6 +270,8 @@ type PPTProject = {
   output_pptx?: string;
   pptx_url?: string | null;
   total_pages?: number;
+  attached_stills?: Record<string, string>;
+  visual_assets_count?: number;
   files?: { name: string; path: string; size: number }[];
 };
 
@@ -580,6 +582,9 @@ export default function PptDetailPage({
   const headerDescription = [
     `状态: ${ppt.status}`,
     totalPages > 0 ? `${totalPages} 页` : null,
+    (ppt.visual_assets_count ?? 0) > 0
+      ? `已嵌入 ${ppt.visual_assets_count} 张原画剧照`
+      : null,
   ]
     .filter(Boolean)
     .join(" | ");
@@ -866,6 +871,12 @@ export default function PptDetailPage({
                     ? "生成完成"
                     : ppt.status}
               </span>
+              {(ppt.visual_assets_count ?? 0) > 0 && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                  <ImageIcon className="h-3.5 w-3.5" />
+                  已嵌入 {ppt.visual_assets_count} 张原画剧照
+                </span>
+              )}
             </div>
 
             {/* Action buttons */}

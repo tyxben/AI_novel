@@ -17,6 +17,7 @@ import {
   Palette,
   Layers,
   ListChecks,
+  Image as ImageIcon,
 } from "lucide-react";
 
 const API_BASE =
@@ -80,6 +81,8 @@ export interface IpDeckResponse {
   pptx_url: string;
   qc_report?: IpDeckQcReport;
   slides?: IpDeckSlideItem[];
+  attached_stills?: Record<string, string>;
+  visual_assets_count?: number;
 }
 
 const AUDIENCE_OPTIONS = [
@@ -217,6 +220,7 @@ export function IpDeckDrawer({
 }: IpDeckDrawerProps) {
   const [audience, setAudience] = useState<string>(AUDIENCE_OPTIONS[0].value);
   const [theme, setTheme] = useState<string>(THEME_OPTIONS[0].value);
+  const [useAssetBibleStills, setUseAssetBibleStills] = useState<boolean>(true);
   const [generating, setGenerating] = useState(false);
   const [result, setResult] = useState<IpDeckResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -282,6 +286,7 @@ export function IpDeckDrawer({
           novel_id: novelId,
           audience,
           theme,
+          use_asset_bible_stills: useAssetBibleStills,
         }),
       });
       if (!res.ok) {
@@ -434,6 +439,23 @@ export function IpDeckDrawer({
               {generating ? "正在生成路演 PPT..." : "一键生成 IP 路演提案 PPT"}
             </button>
           </div>
+
+          {/* Asset Bible Stills Toggle */}
+          <div className="rounded-xl border border-slate-200/80 bg-white/80 px-3 py-2">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-ink select-none">
+              <input
+                type="checkbox"
+                checked={useAssetBibleStills}
+                onChange={(e) => setUseAssetBibleStills(e.target.checked)}
+                disabled={generating}
+                className="h-3.5 w-3.5 rounded border-slate-300 accent-accent"
+              />
+              <ImageIcon className="h-3.5 w-3.5 text-accent" />
+              <span className="font-medium">
+                自动挂载资产圣经精选剧照（封面 / 世界观 / 主角卡带原画）
+              </span>
+            </label>
+          </div>
         </div>
 
         {/* Scrollable Body */}
@@ -508,6 +530,12 @@ export function IpDeckDrawer({
                         <Layers className="h-3 w-3 text-accent" />
                         共 {result.slide_count} 页
                       </span>
+                      {(result.visual_assets_count ?? 0) > 0 && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                          <ImageIcon className="h-3.5 w-3.5" />
+                          已嵌入 {result.visual_assets_count} 张精选原画
+                        </span>
+                      )}
                       {qc && (
                         <span
                           className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${

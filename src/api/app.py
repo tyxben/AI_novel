@@ -84,6 +84,7 @@ def create_app() -> FastAPI:
 
     # ---- Include domain routers ----
     from src.api.novel_routes import router as novel_router
+    from src.api.asset_bible_routes import router as asset_bible_router
     from src.api.audio_drama_routes import router as audio_drama_router
     from src.api.storyboard_routes import router as storyboard_router
     from src.api.video_routes import router as video_router
@@ -94,6 +95,7 @@ def create_app() -> FastAPI:
     from src.api.narrative_routes import router as narrative_router
 
     app.include_router(novel_router)
+    app.include_router(asset_bible_router)
     app.include_router(audio_drama_router)
     app.include_router(storyboard_router)
     app.include_router(video_router)
