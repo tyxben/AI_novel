@@ -574,6 +574,29 @@ def test_settings_api_decision_gate_probe_test_and_local_yaml_isolation(tmp_path
     assert test_res.json()["passed"] == 3
 
 
+def test_line_editor_gate_catches_ai_minimalist_negative_parallelism():
+    """Spammed '不是A，而是/更像B' and '没有A，只有B' AI epigram formulas trigger LineEditor."""
+    from src.novel.services.decision_gate import detect_ai_minimalist_tics
+
+    ai_prose = (
+        "没有霞光，没有钟鸣，只有一口浊气吐出。\n"
+        "那不是威压，更像一口深不见底的井。\n"
+        "不是所有人在逃，有人只是不肯把命交给印。\n"
+        "“我不拦你。”她说，“我只斩你的链。”\n"
+    )
+    hits = detect_ai_minimalist_tics(ai_prose, max_allowed=2)
+    assert len(hits) >= 3
+    assert all(h.axis == "ai_minimalism" for h in hits)
+
+    backend = _FakeDecisionBackend(lambda _c, _s, _o: [0.99, 0.01])
+    gate = NovelDecisionGate(backend, pass_threshold=0.85)
+    res = gate.should_run_line_editor(ai_prose)
+    assert res.should_edit is True
+    assert "ai_minimalism" in res.weak_axes
+    assert len(res.flagged_spans) >= 3
+    assert len(backend.sessions) == 0
+
+
 def test_config_default_disabled_returns_none():
     cfg = NovelConfig()
     assert isinstance(cfg.decision_gate, DecisionGateConfig)

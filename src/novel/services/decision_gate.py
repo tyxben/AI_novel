@@ -217,6 +217,44 @@ def _split_paragraphs(text: str) -> list[str]:
     return [p.strip() for p in re.split(r"\n+", text or "") if p.strip()]
 
 
+_AI_NEG_PARALLEL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "那不是威压，更像..." / "不是所有人在逃，有人只是..." / "铁扣没有飞散，而是..."
+    re.compile(r"(?:不是|并非|没有)[^，。？！\n]{1,18}[，,]\s*(?:而是|更像|只是|反倒|有人只是)"),
+    # "没有霞光，没有钟鸣，只有..." / "没有铺天盖地的剑光，只有..."
+    re.compile(r"没有[^，。？！\n]{1,16}[，,。]\s*(?:没有[^，。？！\n]{1,16}[，,。]\s*)?只有"),
+    # "我不拦你，我只斩你的链" / "我不买货，我只是..." / "你救的是账，不是人"
+    re.compile(r"我不[^，。？！\n]{1,10}[，,。]”[^“”\n]{0,20}“?我只|救的是[^，。？！\n]{1,8}[，,]不是"),
+)
+
+
+def detect_ai_minimalist_tics(
+    chapter_text: str,
+    *,
+    max_allowed: int = 2,
+) -> list[FlaggedSpan]:
+    """0.1ms 确定性检测“高级 AI 极简否定排比腔”密度（不是A而是/更像B、没有A只有B、我不X我只Y）。
+
+    单章允许偶发 ≤ max_allowed 次；超出即返回精确命中的段落坐标列表，交由 LineEditor 舒展改写。
+    """
+    paras = _split_paragraphs(chapter_text)
+    hits: list[FlaggedSpan] = []
+    for idx, p in enumerate(paras, start=1):
+        for pat in _AI_NEG_PARALLEL_PATTERNS:
+            m = pat.search(p)
+            if m:
+                hits.append(
+                    FlaggedSpan(
+                        start_para=idx,
+                        end_para=idx,
+                        axis="ai_minimalism",
+                        prob_yes=0.15,
+                        excerpt=m.group(0)[:60],
+                    )
+                )
+                break
+    return hits if len(hits) > max_allowed else []
+
+
 def _extract_query_terms(query: str) -> tuple[list[str], list[str]]:
     """提取中文连续词块与 2-gram 索引词用于轻量证据段召回。"""
     # 标点切出词块
@@ -1065,12 +1103,38 @@ class NovelDecisionGate:
                 flagged_spans=tuple(ban_spans[:5]),
             )
 
+        # 1.5) 0.1ms 确定性“高级 AI 极简否定排比腔”守卫（不是A而是/更像B、没有A只有B 滥用）
+        minimalist_spans = detect_ai_minimalist_tics(chapter_text, max_allowed=2)
+        if minimalist_spans:
+            fail_dec = NoulDecision(
+                verdict=False,
+                prob_yes=0.20,
+                prob_no=0.80,
+                confidence=0.80,
+                zone="confident_fail",
+                latency_ms=0.1,
+                debiased=False,
+            )
+            sample_quotes = " / ".join(s.excerpt[:18] for s in minimalist_spans[:3])
+            return LineEditGateResult(
+                should_edit=True,
+                reason=f"检测到高频 AI 否定排比腔({len(minimalist_spans)}处，如「{sample_quotes}」)，需舒展改写为自然活人语感",
+                prose_decision=fail_dec,
+                immersion_decision=NoulDecision(
+                    verdict=True, prob_yes=0.85, prob_no=0.15, confidence=0.85,
+                    zone="confident_pass", latency_ms=0.0, debiased=False,
+                ),
+                total_latency_ms=0.1,
+                weak_axes=("ai_minimalism",),
+                flagged_spans=tuple(minimalist_spans[:6]),
+            )
+
         # 2) 微切片分块探针（每块 ~360 字，最多 3 块，彻底告别 3,000 字全文灌入！）
         chunks = extract_prose_probe_chunks(chapter_text, chunk_chars=360, max_chunks=3)
         anchor_hint = f"（目标文风：{style_anchor[:60]}）" if style_anchor else ""
         prose_q = (
-            f"这段小说片段是否保持了克制的书面文学质感{anchor_hint}，"
-            "没有明显口水话、现代网络段子腔或直白情绪播报？"
+            f"这段小说片段是否自然鲜活、有活人语感{anchor_hint}，"
+            "既没有明显口水话/现代段子腔，也没有过度极简冷硬的“不是A而是B/全员五字装酷金句”AI腔？"
         )
         immersion_q = (
             "这段小说片段是否段落饱满、有感官画面与动作细节，"
@@ -1653,6 +1717,7 @@ __all__ = [
     "Qwen3RerankerVerifier",
     "ScoreDecision",
     "create_decision_gate",
+    "detect_ai_minimalist_tics",
     "extract_character_focus_slice",
     "extract_ending_slice",
     "extract_evidence_snippet",
