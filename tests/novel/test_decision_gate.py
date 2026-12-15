@@ -563,8 +563,18 @@ def test_validate_system_one_url_blocks_metadata_ssrf_and_http_media_raises():
 
 
 def test_local_d1_backend_has_infer_lock_and_shared_per_model_lock(monkeypatch):
+    import contextlib
+    import sys
     import threading
+    import types
     from src.novel.services.decision_gate import LocalD1DecisionBackend
+
+    # CI 环境无 torch：注入轻量桩模块以在全环境验证推理互斥锁行为
+    fake_torch = types.SimpleNamespace(
+        no_grad=contextlib.nullcontext,
+        mps=types.SimpleNamespace(synchronize=lambda: None),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
     shared_lock = threading.Lock()
     lock_held_during_infer = []

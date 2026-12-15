@@ -335,10 +335,11 @@ class TestAudioDramaRoutes:
         assert d2["size_bytes"] > 500
         assert d2["duration_sec"] > 0.3
 
-        # 4) 下载音频接口返回 200 audio/mpeg
+        # 4) 下载音频接口返回 200 且 MIME 与实际音频魔数匹配（有 FFmpeg 为 audio/mpeg，降级 WAV 为 audio/wav）
         r3 = client.get(d2["audio_url"])
         assert r3.status_code == 200
-        assert r3.headers["content-type"].startswith("audio/mpeg")
+        expected_mime = "audio/wav" if r3.content[:4] == b"RIFF" else "audio/mpeg"
+        assert r3.headers["content-type"].startswith(expected_mime)
         assert len(r3.content) == d2["size_bytes"]
 
         # 再次查询状态，has_script 与 has_audio 均为 True，且保留前端编辑后的情绪
