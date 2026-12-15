@@ -1375,10 +1375,10 @@ export function StoryboardStudioDrawer({
                       title={anchor.description}
                       className="inline-flex max-w-[260px] shrink-0 items-center gap-1.5 rounded-full border border-slate-200 bg-shell/60 px-3 py-1 text-xs"
                     >
-                      <span className="font-semibold text-ink">
+                      <span className="shrink-0 whitespace-nowrap font-semibold text-ink">
                         {anchor.name}
                       </span>
-                      <span className="truncate text-[11px] text-slate-500">
+                      <span className="min-w-0 truncate text-[11px] text-slate-500">
                         {anchor.description}
                       </span>
                     </div>

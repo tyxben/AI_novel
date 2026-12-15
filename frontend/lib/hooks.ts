@@ -490,7 +490,13 @@ export function usePPT(id: string | null) {
     queryKey: ["ppt", id],
     queryFn: () => api.getPPT(id!),
     enabled: !!id,
-    refetchInterval: 10000,
+    refetchInterval: (query) => {
+      const status = (query.state.data as any)?.status;
+      if (status === "running" || status === "in_progress" || status === "pending") {
+        return 5000;
+      }
+      return false;
+    },
   });
 }
 

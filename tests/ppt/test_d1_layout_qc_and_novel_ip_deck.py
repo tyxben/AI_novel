@@ -600,3 +600,28 @@ def test_ppt_routes_full_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert r_dl_404.status_code == 404
     finally:
         api_helpers.set_workspace(prev_ws)
+
+
+def test_novel_ip_deck_formats_dict_character_arc_cleanly(tmp_path: Path):
+    """Dict-shaped character_arc must render as clean Chinese text, never raw Python dict repr."""
+    novel_dir = _make_sample_novel_dir(tmp_path, novel_id="novel_arc_dict")
+    novel_json = novel_dir / "novel.json"
+    data = json.loads(novel_json.read_text(encoding="utf-8"))
+    data["characters"][0]["character_arc"] = {
+        "initial_state": "青萍宗没落后的年轻账房",
+        "turning_points": [{"chapter": 3, "event": "揭开仙界坏账黑幕"}],
+        "final_state": "执掌三界清算权的新秩序缔造者",
+    }
+    novel_json.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    deck = generate_novel_ip_deck(
+        novel_dir,
+        output_workspace=tmp_path,
+    )
+    slide5 = deck["slides"][4]
+    arc_bullets = [b for b in slide5["bullets"] if b.startswith("成长弧光：")]
+    assert len(arc_bullets) == 1
+    assert "{" not in arc_bullets[0]
+    assert "initial_state" not in arc_bullets[0]
+    assert "青萍宗" in arc_bullets[0]
+    assert "清算权" in arc_bullets[0]

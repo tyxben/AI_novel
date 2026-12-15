@@ -333,7 +333,8 @@ export function IpDeckDrawer({
                 📊 小说 IP 路演提案 PPT
               </h2>
               <p className="truncate text-xs text-slate-500">
-                {novelTitle ? `《${novelTitle}》` : `项目 ${novelId}`} · 1 秒级直出 10 页标准商业路演 `.pptx`
+                {novelTitle ? `《${novelTitle}》` : `项目 ${novelId}`} · 1 秒级直出 10 页标准商业路演{" "}
+                <code className="rounded bg-shell px-1 py-0.5 text-[11px]">.pptx</code>
               </p>
             </div>
           </div>
@@ -468,7 +469,7 @@ export function IpDeckDrawer({
                 将小说资产一键打包为商业级 IP 路演提案 PPT
               </h3>
               <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500">
-                选择目标受众与视觉配色后点击「一键生成 IP 路演提案 PPT」，系统将在 1 秒级直出包含核心卖点、人物矩阵、世界观设定与商业改编路径的 10 页 `.pptx` 路演稿，并附带排版质检评估。
+                选择目标受众与视觉配色后点击「一键生成 IP 路演提案 PPT」，系统将在 1 秒级直出包含核心卖点、人物矩阵、世界观设定与商业改编路径的 10 页 .pptx 路演稿，并附带排版质检评估。
               </p>
               <div className="mt-5 grid w-full max-w-md grid-cols-2 gap-2 text-left text-[11px] text-slate-600">
                 <div className="rounded-xl border border-slate-200/80 bg-white px-3 py-2">
