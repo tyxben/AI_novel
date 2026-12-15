@@ -1,8 +1,9 @@
-"""图片质量评估工具 - 使用 Vision LLM 评分"""
+"""图片质量评估工具 - 支持 LiquidAI/d1-2B 原生多模态免费质检与 Vision LLM 评分"""
 from __future__ import annotations
 
 import base64
 from pathlib import Path
+from typing import Any
 
 from src.agents.state import QualityEvaluation
 from src.agents.utils import extract_json_obj
@@ -10,11 +11,12 @@ from src.logger import log
 
 
 class EvaluateQualityTool:
-    """使用 GPT-4V/Gemini Vision 评估图片质量。"""
+    """使用 LiquidAI/d1-2B 或 GPT-4V/Gemini Vision 评估图片质量。"""
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, decision_gate: Any | None = None):
         self.config = config
         self._vision_llm = None
+        self._decision_gate = decision_gate
 
     def _get_vision_llm(self):
         if self._vision_llm is not None:
@@ -44,8 +46,74 @@ class EvaluateQualityTool:
             self._vision_llm = None
         return self._vision_llm
 
+    def _try_d1_vision(
+        self, image_path: Path, text: str, prompt: str, threshold: float
+    ) -> QualityEvaluation | None:
+        """优先尝试使用 d1-2B 原生多模态质检；未启用或推理失败时返回 None 供上游回退。"""
+        from src.video.d1_vision_qc import (
+            evaluate_frame_with_d1,
+            load_default_decision_gate,
+        )
+
+        gate = self._decision_gate
+        if gate is None:
+            gate = load_default_decision_gate(self.config)
+        if gate is None:
+            gate = load_default_decision_gate()
+        if gate is None:
+            return None
+
+        scene_prompt = (prompt or "").strip() or (text or "").strip()
+        if prompt and text and text.strip() not in prompt:
+            scene_prompt = f"{prompt.strip()}（原文：{text.strip()[:160]}）"
+
+        try:
+            d1_res = evaluate_frame_with_d1(
+                image_path,
+                scene_prompt,
+                decision_gate=gate,
+                pass_threshold=threshold,
+            )
+        except (FileNotFoundError, OSError):
+            raise
+        except Exception as exc:
+            log.warning("d1_vision 视觉质检失败，回退传统 Vision LLM: %s", exc)
+            return None
+
+        details = d1_res.get("details") or {}
+        visual_norm = float(details.get("visual_appeal_norm", 0.5))
+        matches_prompt = float(details.get("matches_prompt", 0.5))
+        no_anatomy = float(details.get("no_anatomy_defect", 0.5))
+        no_garbled = float(details.get("no_garbled_text", 0.5))
+
+        result: dict[str, Any] = {
+            "score": float(d1_res["score"]),
+            "composition": round(visual_norm * 2.0, 2),
+            "clarity": round(no_garbled * 2.0, 2),
+            "text_match": round(matches_prompt * 3.0, 2),
+            "color": round(visual_norm * 2.0, 2),
+            "consistency": round(no_anatomy * 1.0, 2),
+            "feedback": str(d1_res.get("feedback", "")),
+            "passed": bool(d1_res.get("passed", False)),
+            "backend": "d1_vision",
+            "latency_ms": float(d1_res.get("latency_ms", 0.0)),
+            "details": details,
+        }
+        return result  # type: ignore[return-value]
+
     def run(self, image_path: Path, text: str, prompt: str) -> QualityEvaluation:
         """评估图片质量，返回 QualityEvaluation。"""
+        quality_cfg = self.config.get("agent", {}).get("quality_check", {})
+        provider = str(quality_cfg.get("vision_provider", "openai")).lower()
+        threshold = float(quality_cfg.get("threshold", 6.0))
+
+        if self._decision_gate is not None or provider in ("d1", "auto"):
+            d1_eval = self._try_d1_vision(
+                Path(image_path), text, prompt, threshold
+            )
+            if d1_eval is not None:
+                return d1_eval
+
         vision_llm = self._get_vision_llm()
         if vision_llm is None:
             return QualityEvaluation(

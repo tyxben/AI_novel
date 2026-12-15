@@ -43,6 +43,8 @@ import {
 } from "@/lib/hooks";
 import { PageHeader } from "@/components/layout/page-header";
 import { WritersRoomDrawer } from "@/components/feature/writers-room-drawer";
+import { AudioDramaDrawer } from "@/components/feature/audio-drama-drawer";
+import { StoryboardStudioDrawer } from "@/components/feature/storyboard-studio-drawer";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
 import type { TaskDetail } from "@/lib/types";
@@ -79,6 +81,8 @@ import {
   ChevronUp,
   Copy,
   ListChecks,
+  Headphones,
+  Clapperboard,
 } from "lucide-react";
 
 const btnCls =
@@ -104,6 +108,14 @@ export default function NovelDetailPage({
 }) {
   const { id } = use(params);
   const [writersRoomOpen, setWritersRoomOpen] = useState(false);
+  const [audioDramaTarget, setAudioDramaTarget] = useState<{
+    chapterNum: number;
+    title?: string;
+  } | null>(null);
+  const [storyboardTarget, setStoryboardTarget] = useState<{
+    chapterNum: number;
+    title?: string;
+  } | null>(null);
   const { data: novel, isLoading, isError, error } = useNovel(id);
   const [activeTab, setActiveTab] = useState<
     "overview" | "chapters" | "settings" | "feedback" | "edit" | "agent" | "narrative"
@@ -171,19 +183,67 @@ export default function NovelDetailPage({
             {tab.label}
           </button>
         ))}
-        <button
-          type="button"
-          onClick={() => setWritersRoomOpen(true)}
-          className={tabInactive + " ml-auto border border-slate-200 bg-white"}
-        >
-          <Sparkles className="mr-1.5 inline h-4 w-4 text-accent" />
-          编剧室
-        </button>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {(novel.chapters?.length ?? 0) > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const latest = novel.chapters![novel.chapters!.length - 1];
+                  setAudioDramaTarget({
+                    chapterNum: latest.chapter_number,
+                    title: latest.title,
+                  });
+                }}
+                className={tabInactive + " border border-slate-200 bg-white"}
+              >
+                <Headphones className="mr-1.5 inline h-4 w-4 text-emerald-600" />
+                广播剧
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const latest = novel.chapters![novel.chapters!.length - 1];
+                  setStoryboardTarget({
+                    chapterNum: latest.chapter_number,
+                    title: latest.title,
+                  });
+                }}
+                className={tabInactive + " border border-slate-200 bg-white"}
+              >
+                <Clapperboard className="mr-1.5 inline h-4 w-4 text-indigo-600" />
+                漫剧分镜
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => setWritersRoomOpen(true)}
+            className={tabInactive + " border border-slate-200 bg-white"}
+          >
+            <Sparkles className="mr-1.5 inline h-4 w-4 text-accent" />
+            编剧室
+          </button>
+        </div>
       </div>
       <WritersRoomDrawer
         novelId={id}
         open={writersRoomOpen}
         onClose={() => setWritersRoomOpen(false)}
+      />
+      <AudioDramaDrawer
+        novelId={id}
+        chapterNum={audioDramaTarget?.chapterNum ?? 1}
+        chapterTitle={audioDramaTarget?.title}
+        open={audioDramaTarget !== null}
+        onClose={() => setAudioDramaTarget(null)}
+      />
+      <StoryboardStudioDrawer
+        novelId={id}
+        chapterNum={storyboardTarget?.chapterNum ?? 1}
+        chapterTitle={storyboardTarget?.title}
+        open={storyboardTarget !== null}
+        onClose={() => setStoryboardTarget(null)}
       />
 
       <div className={`grid gap-5 px-6 py-4 md:px-8 overflow-hidden ${activeTab === "agent" ? "" : "xl:grid-cols-[minmax(0,1.45fr)_360px]"}`}>
@@ -202,6 +262,12 @@ export default function NovelDetailPage({
             <ChaptersSection
               chapters={novel.chapters ?? []}
               novelId={id}
+              onOpenAudioDrama={(chapterNum, title) =>
+                setAudioDramaTarget({ chapterNum, title })
+              }
+              onOpenStoryboard={(chapterNum, title) =>
+                setStoryboardTarget({ chapterNum, title })
+              }
             />
           </div>
           <div style={{ display: activeTab === "settings" ? "block" : "none" }}>
@@ -1063,9 +1129,13 @@ function EditableTitle({ novelId, chapter }: { novelId: string; chapter: any }) 
 function ChaptersSection({
   chapters,
   novelId,
+  onOpenAudioDrama,
+  onOpenStoryboard,
 }: {
   chapters: any[];
   novelId: string;
+  onOpenAudioDrama?: (chapterNum: number, title?: string) => void;
+  onOpenStoryboard?: (chapterNum: number, title?: string) => void;
 }) {
   const [expandedChapter, setExpandedChapter] = useState<number | null>(null);
   const publishMut = usePublishChapters(novelId);
@@ -1189,6 +1259,34 @@ function ChaptersSection({
                 </span>
               )}
               {ch.status && <StatusBadge status={ch.status} />}
+              {onOpenAudioDrama && (
+                <span
+                  role="button"
+                  title="打开本章多角色广播剧工坊"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenAudioDrama(ch.chapter_number, ch.title);
+                  }}
+                  className="ml-1 flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-100"
+                >
+                  <Headphones className="h-3 w-3" />
+                  广播剧
+                </span>
+              )}
+              {onOpenStoryboard && (
+                <span
+                  role="button"
+                  title="打开本章推文漫剧分镜台"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenStoryboard(ch.chapter_number, ch.title);
+                  }}
+                  className="flex shrink-0 items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100"
+                >
+                  <Clapperboard className="h-3 w-3" />
+                  漫剧分镜
+                </span>
+              )}
               {/* Publish toggle */}
               <span
                 role="button"

@@ -1,0 +1,1045 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Headphones,
+  Sparkles,
+  Volume2,
+  Download,
+  RefreshCw,
+  X,
+  Loader2,
+  AlertCircle,
+  CheckCircle2,
+  Mic,
+  Users,
+  MessageSquareText,
+  Clock,
+  SlidersHorizontal,
+} from "lucide-react";
+
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+
+export interface AudioDramaDrawerProps {
+  novelId: string;
+  chapterNum: number;
+  chapterTitle?: string;
+  open: boolean;
+  onClose: () => void;
+}
+
+export type EmotionKey =
+  | "calm"
+  | "angry"
+  | "sarcastic"
+  | "fearful"
+  | "sad"
+  | "excited";
+
+export interface VoiceOption {
+  id: string;
+  label: string;
+  gender?: string;
+  style?: string;
+}
+
+export interface CastMember {
+  speaker: string;
+  voice: string;
+  role_hint?: string;
+  gender?: string;
+  [key: string]: unknown;
+}
+
+export interface DialogueLine {
+  line_id?: string | number;
+  index?: number;
+  speaker: string;
+  type?: "narration" | "dialogue" | string;
+  is_narration?: boolean;
+  emotion: EmotionKey | string;
+  text: string;
+  voice?: string;
+  rate?: string;
+  pitch?: string;
+  pause_ms?: number;
+  [key: string]: unknown;
+}
+
+export interface AudioDramaScript {
+  chapter_number?: number;
+  title?: string;
+  cast?: CastMember[] | Record<string, string | { voice?: string; role_hint?: string; description?: string }>;
+  lines: DialogueLine[];
+  estimated_duration_sec?: number;
+  decision_gate_used?: boolean;
+  [key: string]: unknown;
+}
+
+interface AudioDramaResponse {
+  script?: AudioDramaScript | null;
+  audio_url?: string | null;
+  audio_exists?: boolean;
+  duration_sec?: number | null;
+  audio_duration_sec?: number | null;
+  line_count?: number;
+  available_voices?: Array<string | Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+const DEFAULT_EDGE_TTS_VOICES: VoiceOption[] = [
+  { id: "zh-CN-YunxiNeural", label: "云希 · 男声 / 青年叙事", gender: "男", style: "叙事旁白" },
+  { id: "zh-CN-XiaoxiaoNeural", label: "晓晓 · 女声 / 温柔细腻", gender: "女", style: "情感多变" },
+  { id: "zh-CN-YunjianNeural", label: "云健 · 男声 / 沉稳刚毅", gender: "男", style: "热血硬朗" },
+  { id: "zh-CN-YunyangNeural", label: "云扬 · 男声 / 专业播音", gender: "男", style: "厚重旁白" },
+  { id: "zh-CN-XiaoyiNeural", label: "晓伊 · 女声 / 清脆活泼", gender: "女", style: "少女灵动" },
+  { id: "zh-CN-YunxiaNeural", label: "云夏 · 男声 / 少年清亮", gender: "男", style: "少年感" },
+  { id: "zh-CN-liaoning-XiaobeiNeural", label: "晓北 · 女声 / 爽朗东北", gender: "女", style: "方言特色" },
+  { id: "zh-CN-shaanxi-XiaoniNeural", label: "晓妮 · 女声 / 关中特色", gender: "女", style: "方言特色" },
+];
+
+const EMOTION_META: Record<
+  EmotionKey,
+  { label: string; badgeCls: string; selectCls: string }
+> = {
+  calm: {
+    label: "平静",
+    badgeCls: "bg-slate-100 text-slate-700 ring-slate-200",
+    selectCls: "border-slate-200 bg-slate-50 text-slate-700",
+  },
+  angry: {
+    label: "愤怒",
+    badgeCls: "bg-rose-50 text-rose-700 ring-rose-200",
+    selectCls: "border-rose-200 bg-rose-50/70 text-rose-700",
+  },
+  sarcastic: {
+    label: "讽刺",
+    badgeCls: "bg-purple-50 text-purple-700 ring-purple-200",
+    selectCls: "border-purple-200 bg-purple-50/70 text-purple-700",
+  },
+  fearful: {
+    label: "恐惧",
+    badgeCls: "bg-indigo-50 text-indigo-700 ring-indigo-200",
+    selectCls: "border-indigo-200 bg-indigo-50/70 text-indigo-700",
+  },
+  sad: {
+    label: "悲伤",
+    badgeCls: "bg-sky-50 text-sky-700 ring-sky-200",
+    selectCls: "border-sky-200 bg-sky-50/70 text-sky-700",
+  },
+  excited: {
+    label: "激动",
+    badgeCls: "bg-amber-50 text-amber-800 ring-amber-200",
+    selectCls: "border-amber-200 bg-amber-50/70 text-amber-800",
+  },
+};
+
+const EMOTION_KEYS: EmotionKey[] = [
+  "calm",
+  "angry",
+  "sarcastic",
+  "fearful",
+  "sad",
+  "excited",
+];
+
+function getStoredApiKeysHeader(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem("ai-novel-settings");
+    if (!raw) return {};
+    const settings = JSON.parse(raw);
+    const keys: Record<string, string> = {};
+    const envKeys = [
+      "GEMINI_API_KEY",
+      "DEEPSEEK_API_KEY",
+      "OPENAI_API_KEY",
+      "SILICONFLOW_API_KEY",
+      "DASHSCOPE_API_KEY",
+      "MINIMAX_API_KEY",
+      "KIMI_CODING_API_KEY",
+    ];
+    for (const envKey of envKeys) {
+      const val = settings?.[envKey];
+      if (val) keys[envKey] = val;
+    }
+    return Object.keys(keys).length > 0
+      ? { "x-api-keys": JSON.stringify(keys) }
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function normalizeVoices(
+  raw: Array<string | Record<string, unknown>> | undefined
+): VoiceOption[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return DEFAULT_EDGE_TTS_VOICES;
+  }
+  const seen = new Set<string>();
+  const parsed: VoiceOption[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const id = item.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const fallback = DEFAULT_EDGE_TTS_VOICES.find((v) => v.id === id);
+      parsed.push(fallback ?? { id, label: id });
+    } else if (item && typeof item === "object") {
+      const id = String(
+        item.id ?? item.voice ?? item.voice_id ?? item.short_name ?? ""
+      ).trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const name = String(item.label ?? item.name ?? item.display_name ?? "").trim();
+      const gender = item.gender ? String(item.gender) : undefined;
+      const style = item.style
+        ? String(item.style)
+        : item.description
+        ? String(item.description)
+        : undefined;
+      const parts = [name || id];
+      if (gender && !parts[0].includes(gender)) parts.push(gender);
+      if (style && !parts[0].includes(style)) parts.push(style);
+      parsed.push({
+        id,
+        label: parts.join(" · "),
+        gender,
+        style,
+      });
+    }
+  }
+  return parsed.length > 0 ? parsed : DEFAULT_EDGE_TTS_VOICES;
+}
+
+function normalizeCast(
+  rawCast: AudioDramaScript["cast"],
+  lines: DialogueLine[],
+  defaultVoice: string
+): CastMember[] {
+  const result: CastMember[] = [];
+  const seen = new Set<string>();
+
+  if (Array.isArray(rawCast)) {
+    for (const item of rawCast) {
+      if (!item || typeof item !== "object") continue;
+      const speaker = String(
+        item.speaker ?? item.character ?? item.name ?? ""
+      ).trim();
+      if (!speaker || seen.has(speaker)) continue;
+      seen.add(speaker);
+      result.push({
+        ...item,
+        speaker,
+        voice: String(item.voice ?? item.voice_id ?? defaultVoice),
+        role_hint: String(
+          item.role_hint ?? item.role ?? item.description ?? item.persona ?? ""
+        ),
+        gender: item.gender ? String(item.gender) : undefined,
+      });
+    }
+  } else if (rawCast && typeof rawCast === "object") {
+    for (const [speaker, val] of Object.entries(rawCast)) {
+      const name = speaker.trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      if (typeof val === "string") {
+        result.push({ speaker: name, voice: val, role_hint: "" });
+      } else if (val && typeof val === "object") {
+        result.push({
+          speaker: name,
+          voice: String(val.voice ?? defaultVoice),
+          role_hint: String(val.role_hint ?? val.description ?? ""),
+        });
+      }
+    }
+  }
+
+  for (const line of lines) {
+    const sp = String(line.speaker || "旁白").trim();
+    if (!seen.has(sp)) {
+      seen.add(sp);
+      result.push({
+        speaker: sp,
+        voice: line.voice || defaultVoice,
+        role_hint: sp === "旁白" ? "全章叙事旁白" : "出场角色",
+      });
+    }
+  }
+
+  return result;
+}
+
+function normalizeEmotion(val: unknown): EmotionKey {
+  const s = String(val ?? "calm").toLowerCase().trim();
+  if (
+    s === "calm" ||
+    s === "angry" ||
+    s === "sarcastic" ||
+    s === "fearful" ||
+    s === "sad" ||
+    s === "excited"
+  ) {
+    return s;
+  }
+  return "calm";
+}
+
+function isNarrationLine(line: DialogueLine): boolean {
+  if (typeof line.is_narration === "boolean") return line.is_narration;
+  if (line.type === "narration" || line.type === "旁白") return true;
+  if (line.type === "dialogue" || line.type === "对白") return false;
+  return line.speaker === "旁白" || line.speaker.toLowerCase() === "narrator";
+}
+
+function formatDuration(seconds: number | null | undefined): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+    return "";
+  }
+  const total = Math.round(seconds);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  if (m === 0) return `${s} 秒`;
+  return `${m} 分 ${s.toString().padStart(2, "0")} 秒`;
+}
+
+function resolveMediaUrl(url: string, cacheBust: number): string {
+  const full = url.startsWith("http") ? url : `${API_BASE}${url}`;
+  const sep = full.includes("?") ? "&" : "?";
+  return `${full}${sep}t=${cacheBust}`;
+}
+
+async function extractErrorDetail(res: Response): Promise<string> {
+  try {
+    const body = await res.json();
+    if (typeof body?.detail === "string") return body.detail;
+    if (body?.detail) return JSON.stringify(body.detail);
+    if (typeof body?.message === "string") return body.message;
+  } catch {
+    // ignore parse failure
+  }
+  return `请求失败 (HTTP ${res.status})`;
+}
+
+export function AudioDramaDrawer({
+  novelId,
+  chapterNum,
+  chapterTitle,
+  open,
+  onClose,
+}: AudioDramaDrawerProps) {
+  const [script, setScript] = useState<AudioDramaScript | null>(null);
+  const [castFormat, setCastFormat] = useState<"array" | "record">("array");
+  const [castList, setCastList] = useState<CastMember[]>([]);
+  const [voices, setVoices] = useState<VoiceOption[]>(DEFAULT_EDGE_TTS_VOICES);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [durationSec, setDurationSec] = useState<number | null>(null);
+  const [cacheBust, setCacheBust] = useState<number>(() => Date.now());
+
+  const [loading, setLoading] = useState(false);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [rendering, setRendering] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+
+  const basePath = useMemo(
+    () =>
+      `${API_BASE}/api/novels/${encodeURIComponent(novelId)}/chapters/${chapterNum}/audio-drama`,
+    [novelId, chapterNum]
+  );
+
+  const applyResponseData = useCallback((json: AudioDramaResponse) => {
+    const voiceList = normalizeVoices(json.available_voices);
+    setVoices(voiceList);
+    const defaultVoice = voiceList[0]?.id ?? "zh-CN-YunxiNeural";
+
+    if (json.script && Array.isArray(json.script.lines)) {
+      const incomingCast = json.script.cast;
+      const isRecord =
+        Boolean(incomingCast) &&
+        !Array.isArray(incomingCast) &&
+        typeof incomingCast === "object";
+      setCastFormat(isRecord ? "record" : "array");
+
+      const normalizedLines: DialogueLine[] = json.script.lines.map(
+        (line, idx) => ({
+          ...line,
+          index: line.index ?? idx + 1,
+          speaker: String(line.speaker || "旁白"),
+          emotion: normalizeEmotion(line.emotion),
+          text: String(line.text ?? ""),
+        })
+      );
+
+      const normalizedCast = normalizeCast(
+        incomingCast,
+        normalizedLines,
+        defaultVoice
+      );
+      const voiceBySpeaker = new Map(
+        normalizedCast.map((c) => [c.speaker, c.voice])
+      );
+
+      const syncedLines = normalizedLines.map((line) => ({
+        ...line,
+        voice: line.voice || voiceBySpeaker.get(line.speaker) || defaultVoice,
+      }));
+
+      setCastList(normalizedCast);
+      setScript({
+        ...json.script,
+        lines: syncedLines,
+        cast: isRecord
+          ? Object.fromEntries(normalizedCast.map((c) => [c.speaker, c.voice]))
+          : normalizedCast,
+      });
+    } else if (json.script === null) {
+      setScript(null);
+      setCastList([]);
+    }
+
+    if (typeof json.audio_url === "string" && json.audio_url.trim()) {
+      setAudioUrl(json.audio_url);
+      setCacheBust(Date.now());
+    } else if (json.audio_url === null) {
+      setAudioUrl(null);
+    }
+
+    const dur =
+      json.duration_sec ??
+      json.audio_duration_sec ??
+      json.script?.estimated_duration_sec ??
+      null;
+    if (typeof dur === "number") {
+      setDurationSec(dur);
+    }
+  }, []);
+
+  const loadAudioDrama = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(basePath, {
+        signal: controller.signal,
+        headers: {
+          ...getStoredApiKeysHeader(),
+        },
+        cache: "no-store",
+      });
+      if (res.status === 404) {
+        if (!controller.signal.aborted) {
+          setScript(null);
+          setCastList([]);
+          setAudioUrl(null);
+          setDurationSec(null);
+        }
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as AudioDramaResponse;
+      if (!controller.signal.aborted) {
+        applyResponseData(json);
+      }
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (!controller.signal.aborted) {
+        setError(e instanceof Error ? e.message : "加载广播剧台本失败");
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
+    }
+  }, [basePath, applyResponseData]);
+
+  useEffect(() => {
+    if (!open) return;
+    setNotice(null);
+    loadAudioDrama();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      abortRef.current?.abort();
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open, loadAudioDrama, onClose]);
+
+  const customCastMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const c of castList) {
+      if (c.speaker && c.voice) {
+        map[c.speaker] = c.voice;
+      }
+    }
+    return map;
+  }, [castList]);
+
+  const buildPayloadScript = useCallback((): AudioDramaScript | null => {
+    if (!script) return null;
+    return {
+      ...script,
+      cast:
+        castFormat === "record"
+          ? Object.fromEntries(castList.map((c) => [c.speaker, c.voice]))
+          : castList,
+    };
+  }, [script, castList, castFormat]);
+
+  const handleAnalyzeScript = async () => {
+    setAnalyzing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch(`${basePath}/script`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getStoredApiKeysHeader(),
+        },
+        body: JSON.stringify({
+          custom_cast: customCastMap,
+          use_decision_gate: true,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as AudioDramaResponse;
+      applyResponseData(json);
+      const count = json.script?.lines?.length ?? 0;
+      setNotice(`台本分析完成，已切分 ${count} 句台词并分配角色音色。`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "分析台本失败，请稍后重试");
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleRenderAudio = async () => {
+    const payloadScript = buildPayloadScript();
+    if (!payloadScript || payloadScript.lines.length === 0) {
+      setError("请先点击「分析台本与分配音色」生成分角色台本。");
+      return;
+    }
+    setRendering(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch(`${basePath}/render`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getStoredApiKeysHeader(),
+        },
+        body: JSON.stringify({
+          script: payloadScript,
+          custom_cast: customCastMap,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as AudioDramaResponse;
+      applyResponseData(json);
+      setCacheBust(Date.now());
+      setNotice("多角色广播剧 MP3 合成成功，可直接试听或下载。");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "合成多角色 MP3 失败");
+    } finally {
+      setRendering(false);
+    }
+  };
+
+  const handleCastVoiceChange = (speaker: string, newVoice: string) => {
+    const nextCast = castList.map((member) =>
+      member.speaker === speaker ? { ...member, voice: newVoice } : member
+    );
+    setCastList(nextCast);
+    setScript((prev) => {
+      if (!prev) return prev;
+      const nextLines = prev.lines.map((line) =>
+        line.speaker === speaker ? { ...line, voice: newVoice } : line
+      );
+      return {
+        ...prev,
+        cast:
+          castFormat === "record"
+            ? Object.fromEntries(nextCast.map((c) => [c.speaker, c.voice]))
+            : nextCast,
+        lines: nextLines,
+      };
+    });
+  };
+
+  const handleLineSpeakerChange = (lineIdx: number, newSpeaker: string) => {
+    const targetVoice =
+      customCastMap[newSpeaker] ?? voices[0]?.id ?? "zh-CN-YunxiNeural";
+    const narration =
+      newSpeaker === "旁白" || newSpeaker.toLowerCase() === "narrator";
+    setScript((prev) => {
+      if (!prev) return prev;
+      const nextLines = prev.lines.map((line, i) =>
+        i === lineIdx
+          ? {
+              ...line,
+              speaker: newSpeaker,
+              voice: targetVoice,
+              type: narration ? "narration" : "dialogue",
+              is_narration: narration,
+            }
+          : line
+      );
+      return { ...prev, lines: nextLines };
+    });
+  };
+
+  const handleLineEmotionChange = (lineIdx: number, emotion: EmotionKey) => {
+    setScript((prev) => {
+      if (!prev) return prev;
+      const nextLines = prev.lines.map((line, i) =>
+        i === lineIdx ? { ...line, emotion } : line
+      );
+      return { ...prev, lines: nextLines };
+    });
+  };
+
+  const handleLineTextChange = (lineIdx: number, text: string) => {
+    setScript((prev) => {
+      if (!prev) return prev;
+      const nextLines = prev.lines.map((line, i) =>
+        i === lineIdx ? { ...line, text } : line
+      );
+      return { ...prev, lines: nextLines };
+    });
+  };
+
+  if (!open) return null;
+
+  const lines = script?.lines ?? [];
+  const speakerOptions = Array.from(
+    new Set([
+      "旁白",
+      ...castList.map((c) => c.speaker),
+      ...lines.map((l) => l.speaker),
+    ])
+  ).filter(Boolean);
+
+  const narrationCount = lines.filter((l) => isNarrationLine(l)).length;
+  const dialogueCount = lines.length - narrationCount;
+  const resolvedAudioSrc = audioUrl ? resolveMediaUrl(audioUrl, cacheBust) : null;
+  const durationLabel = formatDuration(durationSec);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/30 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="多角色广播剧工坊"
+      onClick={onClose}
+    >
+      <div
+        className="flex h-full w-full max-w-3xl flex-col bg-white shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Drawer Header */}
+        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-accent/10 text-accent">
+                <Headphones className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <h2 className="truncate text-base font-semibold text-ink">
+                  多角色广播剧工坊
+                </h2>
+                <p className="truncate text-xs text-slate-500">
+                  第 {chapterNum} 章{chapterTitle ? ` · ${chapterTitle}` : ""}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadAudioDrama}
+              disabled={loading || analyzing || rendering}
+              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink disabled:opacity-50"
+              title="刷新台本与音频状态"
+            >
+              <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink"
+              title="关闭"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Sticky Top Action Bar */}
+        <div className="border-b border-slate-200 bg-paper/50 px-6 py-3.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleAnalyzeScript}
+              disabled={analyzing || rendering}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-ink shadow-sm transition hover:bg-shell disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {analyzing ? (
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+              ) : (
+                <Sparkles className="h-4 w-4 text-accent" />
+              )}
+              {analyzing ? "正在切分台本与判别情绪..." : "分析台本与分配音色"}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRenderAudio}
+              disabled={rendering || analyzing || lines.length === 0}
+              className="inline-flex items-center gap-2 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {rendering ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Volume2 className="h-4 w-4" />
+              )}
+              {rendering ? "正在合成多角色 MP3..." : "合成多角色 MP3"}
+            </button>
+
+            {lines.length > 0 && (
+              <div className="ml-auto hidden items-center gap-2 text-xs text-slate-500 sm:flex">
+                <span className="rounded-full bg-white px-2.5 py-1 ring-1 ring-slate-200">
+                  共 {lines.length} 句（旁白 {narrationCount} / 对白 {dialogueCount}）
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Audio Player Bar */}
+          {resolvedAudioSrc && (
+            <div className="mt-3 rounded-2xl border border-accent/20 bg-white p-3.5 shadow-sm">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-accent/10 px-2.5 py-0.5 text-xs font-semibold text-accent">
+                    <Volume2 className="h-3.5 w-3.5" />
+                    广播剧音频已就绪
+                  </span>
+                  {durationLabel && (
+                    <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+                      <Clock className="h-3.5 w-3.5" />
+                      时长 {durationLabel}
+                    </span>
+                  )}
+                  {lines.length > 0 && (
+                    <span className="text-xs text-slate-400">
+                      · {lines.length} 句台词
+                    </span>
+                  )}
+                </div>
+
+                <a
+                  href={resolvedAudioSrc}
+                  download={`novel-${novelId}-ch${chapterNum}-audio-drama.mp3`}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-shell/60 px-2.5 py-1 text-xs font-medium text-ink transition hover:border-accent/40 hover:bg-accent/5 hover:text-accent"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  下载 MP3
+                </a>
+              </div>
+              <audio
+                key={resolvedAudioSrc}
+                controls
+                preload="metadata"
+                src={resolvedAudioSrc}
+                className="h-9 w-full"
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Scrollable Content */}
+        <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5 text-sm">
+          {/* Error Banner */}
+          {error && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="flex-1 leading-relaxed">{error}</div>
+            </div>
+          )}
+
+          {/* Notice Banner */}
+          {notice && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+              <div className="flex-1 leading-relaxed">{notice}</div>
+            </div>
+          )}
+
+          {/* Initial Loading State */}
+          {loading && !script && (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/60 py-16 text-slate-500">
+              <Loader2 className="mb-2.5 h-6 w-6 animate-spin text-accent" />
+              <p className="text-xs">正在加载本章广播剧台本与配音状态...</p>
+            </div>
+          )}
+
+          {/* Empty State */}
+          {!loading && !script && (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-paper/40 px-6 py-14 text-center">
+              <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-accent/10 text-accent">
+                <Mic className="h-6 w-6" />
+              </div>
+              <h3 className="text-sm font-semibold text-ink">
+                尚未生成第 {chapterNum} 章广播剧台本
+              </h3>
+              <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500">
+                系统将自动拆解本章旁白与角色对白，结合角色性格与情绪强度分配多角色{" "}
+                <code className="rounded bg-white px-1 py-0.5 text-[11px] ring-1 ring-slate-200">
+                  edge-tts
+                </code>{" "}
+                中文音色，支持自由微调后再合成完整 MP3。
+              </p>
+              <button
+                type="button"
+                onClick={handleAnalyzeScript}
+                disabled={analyzing}
+                className="mt-5 inline-flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:opacity-50"
+              >
+                {analyzing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-4 w-4" />
+                )}
+                {analyzing ? "正在分析台本..." : "开始分析台本与分配音色"}
+              </button>
+            </div>
+          )}
+
+          {/* Voice Cast Section */}
+          {script && (
+            <section className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="mb-3 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Users className="h-4 w-4 text-accent" />
+                  <h3 className="text-sm font-semibold text-ink">
+                    角色配音卡 (Voice Cast · {castList.length} 人)
+                  </h3>
+                </div>
+                <span className="flex items-center gap-1 text-[11px] text-slate-400">
+                  <SlidersHorizontal className="h-3 w-3" />
+                  切换音色将同步更新全部对应台词
+                </span>
+              </div>
+
+              {castList.length === 0 ? (
+                <p className="text-xs text-slate-400">暂无角色配音分配</p>
+              ) : (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {castList.map((member) => {
+                    const isNarrator =
+                      member.speaker === "旁白" ||
+                      member.speaker.toLowerCase() === "narrator";
+                    const lineCountForSpeaker = lines.filter(
+                      (l) => l.speaker === member.speaker
+                    ).length;
+
+                    return (
+                      <div
+                        key={member.speaker}
+                        className="flex flex-col justify-between gap-2 rounded-xl border border-slate-200/80 bg-shell/40 p-3 transition hover:border-accent/30"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate font-semibold text-ink">
+                                {member.speaker}
+                              </span>
+                              <span
+                                className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                                  isNarrator
+                                    ? "bg-slate-200/80 text-slate-700"
+                                    : "bg-accent/10 text-accent"
+                                }`}
+                              >
+                                {isNarrator ? "旁白" : "角色"}
+                              </span>
+                            </div>
+                            {member.role_hint && (
+                              <p className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-slate-500">
+                                {member.role_hint}
+                              </p>
+                            )}
+                          </div>
+                          <span className="shrink-0 rounded-md bg-white px-1.5 py-0.5 text-[10px] text-slate-500 ring-1 ring-slate-200">
+                            {lineCountForSpeaker} 句
+                          </span>
+                        </div>
+
+                        <select
+                          aria-label={`${member.speaker} 配音音色`}
+                          value={member.voice}
+                          onChange={(e) =>
+                            handleCastVoiceChange(member.speaker, e.target.value)
+                          }
+                          className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-ink outline-none transition focus:border-accent focus:ring-1 focus:ring-accent/30"
+                        >
+                          {!voices.some((v) => v.id === member.voice) &&
+                            member.voice && (
+                              <option value={member.voice}>{member.voice}</option>
+                            )}
+                          {voices.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Dialogue Timeline Section */}
+          {script && (
+            <section className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="mb-3 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <MessageSquareText className="h-4 w-4 text-accent" />
+                  <h3 className="text-sm font-semibold text-ink">
+                    分角色台本时间线 ({lines.length} 句)
+                  </h3>
+                </div>
+                <span className="text-[11px] text-slate-400">
+                  可直接微调说话人、情绪与台词后合成 MP3
+                </span>
+              </div>
+
+              {lines.length === 0 ? (
+                <p className="py-6 text-center text-xs text-slate-400">
+                  当前台本暂无台词条目
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {lines.map((line, idx) => {
+                    const narration = isNarrationLine(line);
+                    const emotionKey = normalizeEmotion(line.emotion);
+                    const emotionStyle = EMOTION_META[emotionKey];
+
+                    return (
+                      <div
+                        key={line.line_id ?? idx}
+                        className={`rounded-xl border p-3 transition ${
+                          narration
+                            ? "border-slate-200/80 bg-slate-50/70"
+                            : "border-slate-200 bg-white hover:border-accent/30"
+                        }`}
+                      >
+                        {/* Meta Row */}
+                        <div className="mb-2 flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[11px] font-semibold text-slate-400">
+                            #{String(idx + 1).padStart(2, "0")}
+                          </span>
+
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                              narration
+                                ? "bg-slate-200/80 text-slate-700"
+                                : "bg-accent/10 text-accent"
+                            }`}
+                          >
+                            {narration ? "旁白" : "对白"}
+                          </span>
+
+                          {/* Speaker Selector */}
+                          <select
+                            aria-label={`第 ${idx + 1} 句说话人`}
+                            value={line.speaker}
+                            onChange={(e) =>
+                              handleLineSpeakerChange(idx, e.target.value)
+                            }
+                            className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-ink outline-none transition focus:border-accent focus:ring-1 focus:ring-accent/30"
+                          >
+                            {speakerOptions.map((sp) => (
+                              <option key={sp} value={sp}>
+                                {sp}
+                              </option>
+                            ))}
+                          </select>
+
+                          {/* Emotion Selector + Colored Tag */}
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              aria-label={`第 ${idx + 1} 句情绪`}
+                              value={emotionKey}
+                              onChange={(e) =>
+                                handleLineEmotionChange(
+                                  idx,
+                                  e.target.value as EmotionKey
+                                )
+                              }
+                              className={`rounded-lg border px-2 py-1 text-xs font-medium outline-none transition focus:ring-1 focus:ring-accent/30 ${emotionStyle.selectCls}`}
+                            >
+                              {EMOTION_KEYS.map((key) => (
+                                <option key={key} value={key}>
+                                  {EMOTION_META[key].label} ({key})
+                                </option>
+                              ))}
+                            </select>
+
+                            <span
+                              className={`hidden rounded-full px-2 py-0.5 text-[10px] font-medium ring-1 sm:inline-flex ${emotionStyle.badgeCls}`}
+                            >
+                              {emotionStyle.label}
+                            </span>
+                          </div>
+
+                          {line.voice && (
+                            <span className="ml-auto hidden truncate text-[10px] text-slate-400 md:inline">
+                              {line.voice}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Line Text */}
+                        <textarea
+                          rows={Math.min(
+                            4,
+                            Math.max(1, Math.ceil((line.text?.length ?? 0) / 36))
+                          )}
+                          value={line.text}
+                          onChange={(e) =>
+                            handleLineTextChange(idx, e.target.value)
+                          }
+                          placeholder="输入台词或旁白正文..."
+                          className="w-full resize-y rounded-lg border border-transparent bg-transparent px-2 py-1 text-sm leading-relaxed text-ink outline-none transition hover:border-slate-200 hover:bg-white focus:border-accent focus:bg-white focus:ring-1 focus:ring-accent/20"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

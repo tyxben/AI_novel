@@ -1,0 +1,1214 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Clapperboard,
+  Sparkles,
+  Save,
+  Film,
+  RefreshCw,
+  X,
+  Loader2,
+  AlertCircle,
+  CheckCircle2,
+  Trash2,
+  ShieldCheck,
+  ShieldAlert,
+  Image as ImageIcon,
+  Video,
+  ChevronDown,
+  ChevronUp,
+  Lock,
+  ExternalLink,
+  Wand2,
+} from "lucide-react";
+
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+
+export interface StoryboardStudioDrawerProps {
+  novelId: string;
+  chapterNum: number;
+  chapterTitle?: string;
+  open: boolean;
+  onClose: () => void;
+}
+
+export type MotionMode = "static_ken_burns" | "ai_video";
+
+export interface CharacterAnchorItem {
+  name: string;
+  description: string;
+  role?: string;
+}
+
+export interface StoryboardShot {
+  shot_id: string | number;
+  shot_number?: number;
+  shot_type?: string;
+  camera_angle?: string;
+  framing?: string;
+  narration?: string;
+  dialogue?: string;
+  voiceover?: string;
+  visual_prompt?: string;
+  image_prompt?: string;
+  prompt?: string;
+  motion_mode?: MotionMode | string;
+  motion_type?: MotionMode | string;
+  motion_reason?: string;
+  duration_sec?: number;
+  image_path?: string | null;
+  image_url?: string | null;
+  qc_score?: number | null;
+  qc_feedback?: string | null;
+  qc_passed?: boolean | null;
+  characters?: string[];
+  [key: string]: unknown;
+}
+
+export interface StoryboardData {
+  chapter_number?: number;
+  title?: string;
+  style?: string;
+  art_style?: string;
+  character_anchors?:
+    | Record<string, string | Record<string, unknown>>
+    | Array<Record<string, unknown>>;
+  shots: StoryboardShot[];
+  [key: string]: unknown;
+}
+
+interface StoryboardApiResponse {
+  storyboard?: StoryboardData | null;
+  shots?: StoryboardShot[];
+  character_anchors?: StoryboardData["character_anchors"];
+  style?: string;
+  art_style?: string;
+  [key: string]: unknown;
+}
+
+interface RenderTaskResponse {
+  task_id?: string;
+  status?: string;
+  message?: string;
+  [key: string]: unknown;
+}
+
+const SHOT_COUNT_OPTIONS = [6, 8, 10, 12] as const;
+
+function getStoredApiKeysHeader(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem("ai-novel-settings");
+    if (!raw) return {};
+    const settings = JSON.parse(raw);
+    const keys: Record<string, string> = {};
+    const envKeys = [
+      "GEMINI_API_KEY",
+      "DEEPSEEK_API_KEY",
+      "OPENAI_API_KEY",
+      "SILICONFLOW_API_KEY",
+      "DASHSCOPE_API_KEY",
+      "MINIMAX_API_KEY",
+      "KIMI_CODING_API_KEY",
+    ];
+    for (const envKey of envKeys) {
+      const val = settings?.[envKey];
+      if (val) keys[envKey] = val;
+    }
+    return Object.keys(keys).length > 0
+      ? { "x-api-keys": JSON.stringify(keys) }
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+async function extractErrorDetail(res: Response): Promise<string> {
+  try {
+    const body = await res.json();
+    if (typeof body?.detail === "string") return body.detail;
+    if (body?.detail) return JSON.stringify(body.detail);
+    if (typeof body?.message === "string") return body.message;
+  } catch {
+    // ignore parse failure
+  }
+  return `请求失败 (HTTP ${res.status})`;
+}
+
+function extractStoryboardFromResponse(
+  json: StoryboardApiResponse | null | undefined
+): StoryboardData | null {
+  if (!json || typeof json !== "object") return null;
+  if (json.storyboard && Array.isArray(json.storyboard.shots)) {
+    return json.storyboard;
+  }
+  if (Array.isArray(json.shots)) {
+    return {
+      ...json,
+      shots: json.shots,
+    };
+  }
+  return null;
+}
+
+function normalizeCharacterAnchors(
+  raw: StoryboardData["character_anchors"]
+): CharacterAnchorItem[] {
+  if (!raw) return [];
+  const items: CharacterAnchorItem[] = [];
+
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (!entry || typeof entry !== "object") continue;
+      const name = String(
+        entry.name ?? entry.character ?? entry.speaker ?? ""
+      ).trim();
+      const desc = String(
+        entry.appearance ??
+          entry.prompt_anchor ??
+          entry.anchor ??
+          entry.description ??
+          entry.prompt ??
+          ""
+      ).trim();
+      if (!name && !desc) continue;
+      items.push({
+        name: name || "未命名角色",
+        description: desc || "已锁定角色外貌特征",
+        role: entry.role ? String(entry.role) : undefined,
+      });
+    }
+    return items;
+  }
+
+  if (typeof raw === "object") {
+    for (const [key, val] of Object.entries(raw)) {
+      const name = key.trim();
+      if (!name) continue;
+      if (typeof val === "string") {
+        items.push({ name, description: val });
+      } else if (val && typeof val === "object") {
+        const desc = String(
+          val.appearance ??
+            val.prompt_anchor ??
+            val.anchor ??
+            val.description ??
+            val.prompt ??
+            ""
+        ).trim();
+        items.push({
+          name,
+          description: desc || "已锁定角色外貌特征",
+          role: val.role ? String(val.role) : undefined,
+        });
+      }
+    }
+  }
+  return items;
+}
+
+function getShotMotionMode(shot: StoryboardShot): MotionMode {
+  const raw = String(
+    shot.motion_mode ?? shot.motion_type ?? "static_ken_burns"
+  ).toLowerCase();
+  if (raw === "ai_video" || raw === "video" || raw === "image2video") {
+    return "ai_video";
+  }
+  return "static_ken_burns";
+}
+
+function getShotNarration(shot: StoryboardShot): string {
+  if (typeof shot.narration === "string") return shot.narration;
+  if (typeof shot.dialogue === "string") return shot.dialogue;
+  if (typeof shot.voiceover === "string") return shot.voiceover;
+  return "";
+}
+
+function getShotVisualPrompt(shot: StoryboardShot): string {
+  if (typeof shot.visual_prompt === "string") return shot.visual_prompt;
+  if (typeof shot.image_prompt === "string") return shot.image_prompt;
+  if (typeof shot.prompt === "string") return shot.prompt;
+  return "";
+}
+
+function formatQcScore(score: number): string {
+  return Number.isInteger(score) ? String(score) : score.toFixed(1);
+}
+
+export function StoryboardStudioDrawer({
+  novelId,
+  chapterNum,
+  chapterTitle,
+  open,
+  onClose,
+}: StoryboardStudioDrawerProps) {
+  const [storyboard, setStoryboard] = useState<StoryboardData | null>(null);
+  const [shotCount, setShotCount] = useState<number>(8);
+  const [artStyle, setArtStyle] = useState<string>("国风仙侠电影感");
+  const [anchorsExpanded, setAnchorsExpanded] = useState<boolean>(false);
+
+  const [loading, setLoading] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [rendering, setRendering] = useState(false);
+  const [dirty, setDirty] = useState(false);
+
+  const [regeneratingMap, setRegeneratingMap] = useState<
+    Record<string, boolean>
+  >({});
+  const [imgTsMap, setImgTsMap] = useState<Record<string, number>>({});
+  const [imgErrorMap, setImgErrorMap] = useState<Record<string, boolean>>({});
+
+  const [renderTaskId, setRenderTaskId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+
+  const safeId = useMemo(() => encodeURIComponent(novelId), [novelId]);
+  const basePath = useMemo(
+    () => `${API_BASE}/api/novels/${safeId}/chapters/${chapterNum}/storyboard`,
+    [safeId, chapterNum]
+  );
+
+  const loadStoryboard = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(basePath, {
+        signal: controller.signal,
+        headers: {
+          ...getStoredApiKeysHeader(),
+        },
+        cache: "no-store",
+      });
+      if (res.status === 404) {
+        if (!controller.signal.aborted) {
+          setStoryboard(null);
+          setDirty(false);
+        }
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as StoryboardApiResponse;
+      if (!controller.signal.aborted) {
+        const sb = extractStoryboardFromResponse(json);
+        setStoryboard(sb);
+        setDirty(false);
+        setImgErrorMap({});
+        if (sb?.style || sb?.art_style) {
+          setArtStyle(String(sb.style ?? sb.art_style));
+        }
+        if (sb?.shots && sb.shots.length > 0) {
+          const now = Date.now();
+          const tsInit: Record<string, number> = {};
+          for (const shot of sb.shots) {
+            tsInit[String(shot.shot_id)] = now;
+          }
+          setImgTsMap(tsInit);
+        }
+      }
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (!controller.signal.aborted) {
+        setError(e instanceof Error ? e.message : "加载分镜表失败");
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
+    }
+  }, [basePath]);
+
+  useEffect(() => {
+    if (!open) return;
+    setNotice(null);
+    setRenderTaskId(null);
+    loadStoryboard();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      abortRef.current?.abort();
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open, loadStoryboard, onClose]);
+
+  const handleGenerateStoryboard = async () => {
+    setGenerating(true);
+    setError(null);
+    setNotice(null);
+    setRenderTaskId(null);
+    try {
+      const styleValue = artStyle.trim() || "国风仙侠电影感";
+      const res = await fetch(`${basePath}/generate`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getStoredApiKeysHeader(),
+        },
+        body: JSON.stringify({
+          num_shots: shotCount,
+          target_shots: shotCount,
+          style: styleValue,
+          art_style: styleValue,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as StoryboardApiResponse;
+      const sb = extractStoryboardFromResponse(json);
+      if (sb) {
+        setStoryboard(sb);
+        setDirty(false);
+        setImgErrorMap({});
+        const now = Date.now();
+        const tsNext: Record<string, number> = {};
+        for (const shot of sb.shots) {
+          tsNext[String(shot.shot_id)] = now;
+        }
+        setImgTsMap(tsNext);
+        setNotice(`已成功提取 ${sb.shots.length} 组漫剧分镜与角色定妆锚点。`);
+      } else {
+        setNotice("分镜生成请求已完成，请刷新查看最新分镜表。");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "提取漫剧分镜失败");
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleSaveStoryboard = async (): Promise<boolean> => {
+    if (!storyboard) return false;
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const payloadStoryboard: StoryboardData = {
+        ...storyboard,
+        style: artStyle.trim() || storyboard.style || "国风仙侠电影感",
+      };
+      const res = await fetch(basePath, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          ...getStoredApiKeysHeader(),
+        },
+        body: JSON.stringify({ storyboard: payloadStoryboard }),
+      });
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as StoryboardApiResponse;
+      const sb = extractStoryboardFromResponse(json);
+      if (sb) {
+        setStoryboard(sb);
+      } else {
+        setStoryboard(payloadStoryboard);
+      }
+      setDirty(false);
+      setNotice("分镜表修改已保存。");
+      return true;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存分镜表失败");
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRenderVideo = async () => {
+    if (!storyboard || storyboard.shots.length === 0) {
+      setError("当前没有可合成的分镜，请先提取漫剧分镜。");
+      return;
+    }
+    setRendering(true);
+    setError(null);
+    setNotice(null);
+    try {
+      // Auto-save unsaved edits before submitting render task
+      if (dirty) {
+        const savedOk = await handleSaveStoryboard();
+        if (!savedOk) {
+          setRendering(false);
+          return;
+        }
+      }
+      const res = await fetch(`${basePath}/render`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getStoredApiKeysHeader(),
+        },
+        body: JSON.stringify({
+          storyboard,
+          style: artStyle.trim() || storyboard.style || "国风仙侠电影感",
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as RenderTaskResponse;
+      const taskId = json.task_id ? String(json.task_id) : "已加入队列";
+      setRenderTaskId(taskId);
+      setNotice(`竖屏漫剧 MP4 合成任务已提交（任务 ID：${taskId}）。`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "提交竖屏漫剧合成任务失败");
+    } finally {
+      setRendering(false);
+    }
+  };
+
+  const handleRegenerateShotImage = async (shot: StoryboardShot) => {
+    const key = String(shot.shot_id);
+    setRegeneratingMap((prev) => ({ ...prev, [key]: true }));
+    setError(null);
+    try {
+      const promptText = getShotVisualPrompt(shot);
+      const res = await fetch(
+        `${basePath}/shots/${encodeURIComponent(key)}/regenerate-image`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getStoredApiKeysHeader(),
+          },
+          body: JSON.stringify({
+            visual_prompt: promptText,
+            image_prompt: promptText,
+            prompt: promptText,
+            style: artStyle.trim() || storyboard?.style || "国风仙侠电影感",
+            shot,
+          }),
+        }
+      );
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as {
+        shot?: StoryboardShot;
+        image_path?: string;
+        qc_score?: number;
+        qc_feedback?: string;
+        qc_passed?: boolean;
+      };
+      const updatedShot: Partial<StoryboardShot> = json.shot ?? {
+        image_path: json.image_path,
+        qc_score: json.qc_score,
+        qc_feedback: json.qc_feedback,
+        qc_passed: json.qc_passed,
+      };
+
+      setStoryboard((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          shots: prev.shots.map((s) =>
+            String(s.shot_id) === key
+              ? {
+                  ...s,
+                  ...updatedShot,
+                  image_path:
+                    updatedShot.image_path ?? s.image_path ?? `shot_${key}.png`,
+                }
+              : s
+          ),
+        };
+      });
+      setImgErrorMap((prev) => ({ ...prev, [key]: false }));
+      setImgTsMap((prev) => ({ ...prev, [key]: Date.now() }));
+      setNotice(`镜头 #${key} 重绘并完成 d1-2B 视觉质检。`);
+    } catch (e) {
+      setError(
+        e instanceof Error
+          ? `镜头 #${key} 重绘失败：${e.message}`
+          : `镜头 #${key} 重绘失败`
+      );
+    } finally {
+      setRegeneratingMap((prev) => ({ ...prev, [key]: false }));
+    }
+  };
+
+  const updateShot = (
+    shotId: string | number,
+    updater: (shot: StoryboardShot) => StoryboardShot
+  ) => {
+    const key = String(shotId);
+    setStoryboard((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        shots: prev.shots.map((s) =>
+          String(s.shot_id) === key ? updater(s) : s
+        ),
+      };
+    });
+    setDirty(true);
+  };
+
+  const handleToggleMotionMode = (
+    shotId: string | number,
+    nextMode: MotionMode
+  ) => {
+    updateShot(shotId, (shot) => {
+      const next: StoryboardShot = {
+        ...shot,
+        motion_mode: nextMode,
+      };
+      if ("motion_type" in shot) {
+        next.motion_type = nextMode;
+      }
+      return next;
+    });
+  };
+
+  const handleNarrationChange = (shotId: string | number, value: string) => {
+    updateShot(shotId, (shot) => {
+      const next: StoryboardShot = { ...shot, narration: value };
+      if ("dialogue" in shot && !("narration" in shot)) {
+        next.dialogue = value;
+      }
+      if ("voiceover" in shot && !("narration" in shot)) {
+        next.voiceover = value;
+      }
+      return next;
+    });
+  };
+
+  const handleVisualPromptChange = (shotId: string | number, value: string) => {
+    updateShot(shotId, (shot) => {
+      const next: StoryboardShot = { ...shot, visual_prompt: value };
+      if ("image_prompt" in shot && !("visual_prompt" in shot)) {
+        next.image_prompt = value;
+      }
+      if ("prompt" in shot && !("visual_prompt" in shot)) {
+        next.prompt = value;
+      }
+      return next;
+    });
+  };
+
+  const handleDeleteShot = (shotId: string | number) => {
+    const key = String(shotId);
+    setStoryboard((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        shots: prev.shots.filter((s) => String(s.shot_id) !== key),
+      };
+    });
+    setDirty(true);
+  };
+
+  if (!open) return null;
+
+  const shots = storyboard?.shots ?? [];
+  const characterAnchors = normalizeCharacterAnchors(
+    storyboard?.character_anchors
+  );
+  const aiVideoCount = shots.filter(
+    (s) => getShotMotionMode(s) === "ai_video"
+  ).length;
+  const staticCount = shots.length - aiVideoCount;
+  const renderedImagesCount = shots.filter(
+    (s) => Boolean(s.image_path || s.image_url)
+  ).length;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/30 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="推文漫剧交互式分镜台"
+      onClick={onClose}
+    >
+      <div
+        className="flex h-full w-full max-w-4xl flex-col bg-white shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Drawer Header */}
+        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-highlight/10 text-highlight">
+              <Clapperboard className="h-4 w-4" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="truncate text-base font-semibold text-ink">
+                  推文漫剧交互式分镜台
+                </h2>
+                {dirty && (
+                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                    有未保存修改
+                  </span>
+                )}
+              </div>
+              <p className="truncate text-xs text-slate-500">
+                第 {chapterNum} 章{chapterTitle ? ` · ${chapterTitle}` : ""} · 9:16 竖屏漫剧工作台
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadStoryboard}
+              disabled={loading || generating || saving || rendering}
+              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink disabled:opacity-50"
+              title="重新加载分镜表"
+            >
+              <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink"
+              title="关闭"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Sticky Top Toolbar */}
+        <div className="border-b border-slate-200 bg-paper/50 px-6 py-3.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Shot Count Select */}
+            <div className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5">
+              <span className="text-xs font-medium text-slate-500">镜头数</span>
+              <select
+                aria-label="目标镜头数"
+                value={shotCount}
+                onChange={(e) => setShotCount(Number(e.target.value))}
+                disabled={generating}
+                className="bg-transparent text-xs font-semibold text-ink outline-none"
+              >
+                {SHOT_COUNT_OPTIONS.map((n) => (
+                  <option key={n} value={n}>
+                    {n} 镜
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Art Style Input */}
+            <div className="flex min-w-[180px] flex-1 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 focus-within:border-accent focus-within:ring-1 focus-within:ring-accent/30">
+              <span className="shrink-0 text-xs font-medium text-slate-500">
+                画风
+              </span>
+              <input
+                type="text"
+                aria-label="漫剧画风"
+                value={artStyle}
+                onChange={(e) => {
+                  setArtStyle(e.target.value);
+                  if (storyboard) setDirty(true);
+                }}
+                placeholder="国风仙侠电影感"
+                className="w-full bg-transparent text-xs text-ink outline-none placeholder:text-slate-400"
+              />
+            </div>
+
+            {/* Generate Storyboard */}
+            <button
+              type="button"
+              onClick={handleGenerateStoryboard}
+              disabled={generating || rendering}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-ink shadow-sm transition hover:bg-shell disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {generating ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 text-accent" />
+              )}
+              {generating ? "正在提取分镜..." : "一键提取漫剧分镜"}
+            </button>
+
+            {/* Save Edits */}
+            <button
+              type="button"
+              onClick={handleSaveStoryboard}
+              disabled={!storyboard || saving || generating || rendering}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                dirty
+                  ? "border-accent/40 bg-accent/10 text-accent hover:bg-accent/15"
+                  : "border-slate-200 bg-white text-ink hover:bg-shell"
+              }`}
+            >
+              {saving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              {saving ? "保存中..." : "保存修改"}
+            </button>
+
+            {/* Render Vertical MP4 */}
+            <button
+              type="button"
+              onClick={handleRenderVideo}
+              disabled={
+                !storyboard || shots.length === 0 || rendering || generating
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {rendering ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Film className="h-3.5 w-3.5" />
+              )}
+              {rendering ? "正在提交合成任务..." : "一键合成竖屏漫剧 MP4"}
+            </button>
+          </div>
+
+          {/* Render Task Submitted Callout */}
+          {renderTaskId && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/25 bg-accent/5 px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-ink">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-accent" />
+                <span>
+                  竖屏漫剧合成任务已提交，任务 ID：
+                  <code className="ml-1 rounded bg-white px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent ring-1 ring-accent/20">
+                    {renderTaskId}
+                  </code>
+                </span>
+              </div>
+              <Link
+                href="/tasks"
+                className="inline-flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-accent/90"
+              >
+                前往任务中心查看进度
+                <ExternalLink className="h-3 w-3" />
+              </Link>
+            </div>
+          )}
+        </div>
+
+        {/* Scrollable Body */}
+        <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5 text-sm">
+          {/* Error Banner */}
+          {error && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="flex-1 leading-relaxed">{error}</div>
+            </div>
+          )}
+
+          {/* Notice Banner */}
+          {notice && !renderTaskId && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+              <div className="flex-1 leading-relaxed">{notice}</div>
+            </div>
+          )}
+
+          {/* Initial Loading State */}
+          {loading && !storyboard && (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/60 py-16 text-slate-500">
+              <Loader2 className="mb-2.5 h-6 w-6 animate-spin text-accent" />
+              <p className="text-xs">正在加载本章漫剧分镜表与角色定妆锚点...</p>
+            </div>
+          )}
+
+          {/* Empty State */}
+          {!loading && !storyboard && (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-paper/40 px-6 py-14 text-center">
+              <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-highlight/10 text-highlight">
+                <Clapperboard className="h-6 w-6" />
+              </div>
+              <h3 className="text-sm font-semibold text-ink">
+                尚未生成第 {chapterNum} 章推文漫剧分镜表
+              </h3>
+              <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-slate-500">
+                点击「一键提取漫剧分镜」，系统将自动提取{" "}
+                <code className="rounded bg-white px-1 py-0.5 text-[11px] ring-1 ring-slate-200">
+                  novel.json
+                </code>{" "}
+                角色定妆外貌锚点（确保跨镜头不换脸），并按镜头动态复杂度智能分配「免费静态图 Ken Burns」或「AI 动态视频」。
+              </p>
+              <button
+                type="button"
+                onClick={handleGenerateStoryboard}
+                disabled={generating}
+                className="mt-5 inline-flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:opacity-50"
+              >
+                {generating ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-4 w-4" />
+                )}
+                {generating ? "正在提取分镜表..." : `一键提取 ${shotCount} 镜漫剧分镜`}
+              </button>
+            </div>
+          )}
+
+          {/* Character Anchors Section */}
+          {storyboard && (
+            <section className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Lock className="h-4 w-4 text-accent" />
+                  <h3 className="text-sm font-semibold text-ink">
+                    锁定角色定妆卡 ({characterAnchors.length})
+                  </h3>
+                  <span className="hidden rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent sm:inline">
+                    跨镜头人物不换脸
+                  </span>
+                </div>
+
+                {characterAnchors.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setAnchorsExpanded((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 transition hover:bg-shell hover:text-ink"
+                  >
+                    {anchorsExpanded ? "收起详情" : "展开外貌锚点"}
+                    {anchorsExpanded ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
+              </div>
+
+              <p className="mt-1 text-[11px] text-slate-500">
+                自动从 <code className="rounded bg-shell px-1 py-0.5">novel.json</code>{" "}
+                提取角色外貌定妆锚点，在每镜重绘与视频合成中统一注入，避免跨镜头人物换脸。
+              </p>
+
+              {characterAnchors.length === 0 ? (
+                <p className="mt-2.5 text-xs text-slate-400">
+                  本章分镜未检测到具名角色定妆锚点
+                </p>
+              ) : anchorsExpanded ? (
+                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {characterAnchors.map((anchor) => (
+                    <div
+                      key={anchor.name}
+                      className="rounded-xl border border-slate-200/80 bg-paper/40 p-3 text-xs"
+                    >
+                      <div className="flex items-center gap-1.5 font-semibold text-ink">
+                        <Lock className="h-3 w-3 text-accent" />
+                        <span>{anchor.name}</span>
+                        {anchor.role && (
+                          <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-normal text-slate-500 ring-1 ring-slate-200">
+                            {anchor.role}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 leading-relaxed text-slate-600">
+                        {anchor.description}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="mt-2.5 flex gap-2 overflow-x-auto pb-1">
+                  {characterAnchors.map((anchor) => (
+                    <div
+                      key={anchor.name}
+                      title={anchor.description}
+                      className="inline-flex max-w-[260px] shrink-0 items-center gap-1.5 rounded-full border border-slate-200 bg-shell/60 px-3 py-1 text-xs"
+                    >
+                      <span className="font-semibold text-ink">
+                        {anchor.name}
+                      </span>
+                      <span className="truncate text-[11px] text-slate-500">
+                        {anchor.description}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Shots Summary Strip */}
+          {storyboard && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-slate-500">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-ink">
+                  交互式分镜列表 ({shots.length} 镜)
+                </span>
+                <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] text-slate-600">
+                  免费静态图 {staticCount} 镜
+                </span>
+                <span className="rounded-full bg-highlight/10 px-2.5 py-0.5 text-[11px] font-medium text-highlight">
+                  AI 动态视频 {aiVideoCount} 镜
+                </span>
+                <span className="rounded-full bg-accent/10 px-2.5 py-0.5 text-[11px] font-medium text-accent">
+                  已出图 {renderedImagesCount}/{shots.length}
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-400">
+                编辑台词或 Prompt 后可单镜重绘，或保存后整章合成 MP4
+              </span>
+            </div>
+          )}
+
+          {/* Shot Cards List */}
+          {storyboard && shots.length === 0 && (
+            <div className="rounded-2xl border border-dashed border-slate-200 py-10 text-center text-xs text-slate-400">
+              当前分镜列表为空，请点击顶部「一键提取漫剧分镜」重新生成。
+            </div>
+          )}
+
+          {storyboard && shots.length > 0 && (
+            <div className="space-y-4">
+              {shots.map((shot, idx) => {
+                const shotKey = String(shot.shot_id);
+                const motionMode = getShotMotionMode(shot);
+                const isAiVideo = motionMode === "ai_video";
+                const isRegenerating = Boolean(regeneratingMap[shotKey]);
+                const hasImage = Boolean(shot.image_path || shot.image_url);
+                const imgErrored = Boolean(imgErrorMap[shotKey]);
+                const imgTs = imgTsMap[shotKey] ?? 0;
+                const imgSrc = `${API_BASE}/api/novels/${safeId}/chapters/${chapterNum}/storyboard/shots/${encodeURIComponent(
+                  shotKey
+                )}/image?t=${imgTs}`;
+
+                const shotTypeLabel =
+                  shot.shot_type || shot.camera_angle || shot.framing || "中景";
+                const hasQc = typeof shot.qc_score === "number";
+                const qcGood = hasQc && (shot.qc_score as number) >= 7;
+
+                return (
+                  <article
+                    key={shotKey}
+                    className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-slate-300"
+                  >
+                    <div className="flex flex-col gap-4 sm:flex-row">
+                      {/* Left 9:16 Preview + Regenerate */}
+                      <div className="flex w-full shrink-0 flex-col gap-2 sm:w-40">
+                        <div className="relative aspect-[9/16] w-full overflow-hidden rounded-xl border border-slate-200 bg-slate-900/5">
+                          {hasImage && !imgErrored ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={imgSrc}
+                              alt={`分镜 #${idx + 1} 预览图`}
+                              onError={() =>
+                                setImgErrorMap((prev) => ({
+                                  ...prev,
+                                  [shotKey]: true,
+                                }))
+                              }
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-b from-slate-50 to-slate-100 px-3 text-center text-slate-400">
+                              <ImageIcon className="mb-2 h-7 w-7 text-slate-300" />
+                              <span className="text-[11px] font-medium text-slate-500">
+                                9:16 竖屏预览
+                              </span>
+                              <span className="mt-0.5 text-[10px] leading-tight text-slate-400">
+                                点击下方生成分镜图并触发 d1 质检
+                              </span>
+                            </div>
+                          )}
+
+                          {/* Corner Shot Number Overlay */}
+                          <span className="absolute left-2 top-2 rounded-md bg-ink/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white backdrop-blur-sm">
+                            #{String(idx + 1).padStart(2, "0")}
+                          </span>
+
+                          {isRegenerating && (
+                            <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-white/80 text-xs font-medium text-ink backdrop-blur-[2px]">
+                              <Loader2 className="h-5 w-5 animate-spin text-accent" />
+                              <span>重绘 + d1 质检中</span>
+                            </div>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleRegenerateShotImage(shot)}
+                          disabled={isRegenerating || generating || rendering}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-accent/5 hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {isRegenerating ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Wand2 className="h-3.5 w-3.5 text-accent" />
+                          )}
+                          {isRegenerating ? "重绘质检中..." : "重绘此镜 + d1 质检"}
+                        </button>
+                      </div>
+
+                      {/* Right Editing Column */}
+                      <div className="flex min-w-0 flex-1 flex-col gap-3">
+                        {/* Shot Header */}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-lg bg-ink px-2 py-0.5 font-mono text-xs font-semibold text-white">
+                              镜 {idx + 1}
+                            </span>
+                            <span className="rounded-full bg-shell px-2.5 py-0.5 text-xs font-medium text-ink">
+                              {shotTypeLabel}
+                            </span>
+                            {typeof shot.duration_sec === "number" && (
+                              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500">
+                                {shot.duration_sec}s
+                              </span>
+                            )}
+                            {hasQc && (
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
+                                  qcGood
+                                    ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
+                                    : "bg-amber-50 text-amber-800 ring-amber-200"
+                                }`}
+                              >
+                                {qcGood ? (
+                                  <ShieldCheck className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ShieldAlert className="h-3.5 w-3.5" />
+                                )}
+                                d1-2B 视觉质检 {formatQcScore(shot.qc_score as number)}/10
+                              </span>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteShot(shot.shot_id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-xs text-slate-400 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+                            title="删除此分镜"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            删除
+                          </button>
+                        </div>
+
+                        {/* Motion Mode One-Click Switch */}
+                        <div className="rounded-xl border border-slate-200/80 bg-shell/40 p-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-slate-600">
+                              画面运动模式
+                            </span>
+                            <div
+                              className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5"
+                              role="group"
+                              aria-label={`镜 ${idx + 1} 运动模式切换`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleToggleMotionMode(
+                                    shot.shot_id,
+                                    "static_ken_burns"
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                                  !isAiVideo
+                                    ? "bg-accent text-white shadow-sm"
+                                    : "text-slate-600 hover:text-ink"
+                                }`}
+                              >
+                                <ImageIcon className="h-3 w-3" />
+                                免费静态图
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleToggleMotionMode(
+                                    shot.shot_id,
+                                    "ai_video"
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                                  isAiVideo
+                                    ? "bg-highlight text-white shadow-sm"
+                                    : "text-slate-600 hover:text-ink"
+                                }`}
+                              >
+                                <Video className="h-3 w-3" />
+                                AI 动态视频
+                              </button>
+                            </div>
+                          </div>
+
+                          {shot.motion_reason && (
+                            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
+                              <span className="font-medium text-slate-600">
+                                推荐理由：
+                              </span>
+                              {shot.motion_reason}
+                            </p>
+                          )}
+                        </div>
+
+                        {/* d1-2B QC Feedback */}
+                        {hasQc && shot.qc_feedback && (
+                          <div
+                            className={`rounded-xl px-3 py-2 text-xs leading-relaxed ${
+                              qcGood
+                                ? "border border-emerald-200/70 bg-emerald-50/60 text-emerald-900"
+                                : "border border-amber-200/80 bg-amber-50/70 text-amber-900"
+                            }`}
+                          >
+                            <span className="font-semibold">d1 质检反馈：</span>
+                            {shot.qc_feedback}
+                          </div>
+                        )}
+
+                        {/* Narration / Dialogue Textarea */}
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-500">
+                            旁白 / 台词
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={getShotNarration(shot)}
+                            onChange={(e) =>
+                              handleNarrationChange(
+                                shot.shot_id,
+                                e.target.value
+                              )
+                            }
+                            placeholder="输入本镜配音旁白或角色台词..."
+                            className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs leading-relaxed text-ink outline-none transition focus:border-accent focus:ring-1 focus:ring-accent/30"
+                          />
+                        </div>
+
+                        {/* Visual Prompt Textarea */}
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-500">
+                            画面 Prompt（绘图 / 视频生成提示词）
+                          </label>
+                          <textarea
+                            rows={3}
+                            value={getShotVisualPrompt(shot)}
+                            onChange={(e) =>
+                              handleVisualPromptChange(
+                                shot.shot_id,
+                                e.target.value
+                              )
+                            }
+                            placeholder="描述本镜画面构图、光线、角色动作与景别..."
+                            className="w-full resize-y rounded-xl border border-slate-200 bg-slate-50/50 px-3 py-2 font-mono text-[11px] leading-relaxed text-ink outline-none transition focus:border-accent focus:bg-white focus:ring-1 focus:ring-accent/30"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
