@@ -20,11 +20,47 @@ import {
   Trash2,
   Plus,
   Image as ImageIcon,
+  Sparkles,
+  ShieldCheck,
+  ShieldAlert,
+  CheckCircle2,
+  AlertCircle,
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { usePPT, useTask, useContinuePPT, useRenderPPT, useExportPPT } from "@/lib/hooks";
+
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+
+function getStoredApiKeysHeader(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem("ai-novel-settings");
+    if (!raw) return {};
+    const settings = JSON.parse(raw);
+    const keys: Record<string, string> = {};
+    const envKeys = [
+      "GEMINI_API_KEY",
+      "DEEPSEEK_API_KEY",
+      "OPENAI_API_KEY",
+      "SILICONFLOW_API_KEY",
+      "DASHSCOPE_API_KEY",
+      "MINIMAX_API_KEY",
+      "KIMI_CODING_API_KEY",
+    ];
+    for (const envKey of envKeys) {
+      const val = settings?.[envKey];
+      if (val) keys[envKey] = val;
+    }
+    return Object.keys(keys).length > 0
+      ? { "x-api-keys": JSON.stringify(keys) }
+      : {};
+  } catch {
+    return {};
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /*  Local types                                                       */
@@ -45,6 +81,150 @@ type QualityReport = {
   issues?: string[];
   suggestions?: string[];
 };
+
+type LayoutQcSlideIssue = {
+  slideNumber: number;
+  title?: string;
+  score?: number;
+  issues: string[];
+  suggestions: string[];
+};
+
+type LayoutQcReport = {
+  overallScore: number;
+  passed: boolean;
+  usedDecisionGate: boolean;
+  summary: string;
+  problemSlides: LayoutQcSlideIssue[];
+  topLevelIssues: string[];
+  topLevelSuggestions: string[];
+};
+
+function toStringList(val: unknown): string[] {
+  if (!val) return [];
+  if (typeof val === "string") return val.trim() ? [val.trim()] : [];
+  if (Array.isArray(val)) {
+    const out: string[] = [];
+    for (const item of val) {
+      if (typeof item === "string" && item.trim()) {
+        out.push(item.trim());
+      } else if (item && typeof item === "object") {
+        const obj = item as Record<string, unknown>;
+        const text = String(
+          obj.reason ?? obj.issue ?? obj.message ?? obj.description ?? ""
+        ).trim();
+        if (text) out.push(text);
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+function normalizeLayoutQcReport(raw: unknown): LayoutQcReport {
+  const root = (raw && typeof raw === "object" ? raw : {}) as Record<
+    string,
+    unknown
+  >;
+  const data = (
+    root.qc_report && typeof root.qc_report === "object"
+      ? root.qc_report
+      : root.report && typeof root.report === "object"
+        ? root.report
+        : root
+  ) as Record<string, unknown>;
+
+  const overallScore =
+    typeof data.overall_score === "number"
+      ? data.overall_score
+      : typeof data.score === "number"
+        ? data.score
+        : 0;
+
+  const usedDecisionGate = Boolean(
+    data.used_decision_gate ??
+      data.decision_gate_used ??
+      data.visual_review_enabled ??
+      data.d1_enabled ??
+      root.used_decision_gate ??
+      root.decision_gate_used ??
+      (typeof data.reviewer_model === "string" &&
+        data.reviewer_model.toLowerCase().includes("d1"))
+  );
+
+  const rawSlides = (data.slide_reports ??
+    data.problem_slides ??
+    data.page_reports ??
+    data.slides ??
+    []) as unknown[];
+
+  const problemSlides: LayoutQcSlideIssue[] = [];
+  if (Array.isArray(rawSlides)) {
+    rawSlides.forEach((entry, idx) => {
+      if (!entry || typeof entry !== "object") return;
+      const s = entry as Record<string, unknown>;
+      const slideNumber = Number(
+        s.slide_number ?? s.page_number ?? s.page ?? idx + 1
+      );
+      const issues = [
+        ...toStringList(s.issues),
+        ...toStringList(s.reason),
+        ...toStringList(s.problems),
+      ];
+      const suggestions = [
+        ...toStringList(s.suggestions),
+        ...toStringList(s.suggestion),
+        ...toStringList(s.fix),
+        ...toStringList(s.rewrite_suggestion),
+      ];
+      const slidePassed =
+        typeof s.passed === "boolean" ? s.passed : issues.length === 0;
+      if (issues.length > 0 || suggestions.length > 0 || !slidePassed) {
+        problemSlides.push({
+          slideNumber: Number.isFinite(slideNumber) ? slideNumber : idx + 1,
+          title: typeof s.title === "string" ? s.title : undefined,
+          score: typeof s.score === "number" ? s.score : undefined,
+          issues:
+            issues.length > 0
+              ? issues
+              : ["检测到页面排版密度或信息留白需要优化"],
+          suggestions,
+        });
+      }
+    });
+  }
+
+  const topLevelIssues = toStringList(data.issues);
+  const topLevelSuggestions = toStringList(data.suggestions);
+
+  const passed =
+    typeof data.passed === "boolean"
+      ? data.passed
+      : problemSlides.length === 0 &&
+        topLevelIssues.length === 0 &&
+        overallScore >= 7.5;
+
+  const summary =
+    typeof data.summary === "string" && data.summary.trim()
+      ? data.summary.trim()
+      : passed
+        ? "全部幻灯片通过排版留白与反 AI 空话审查，信息密度均衡。"
+        : `检测到 ${Math.max(problemSlides.length, topLevelIssues.length)} 处排版或表达问题，建议按下方建议精简优化。`;
+
+  return {
+    overallScore,
+    passed,
+    usedDecisionGate,
+    summary,
+    problemSlides,
+    topLevelIssues,
+    topLevelSuggestions,
+  };
+}
+
+function formatQcScore(score: number): string {
+  return Number.isInteger(score) ? String(score) : score.toFixed(1);
+}
 
 type PPTProject = {
   id: string;
@@ -132,6 +312,14 @@ export default function PptDetailPage({
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const { data: activeTask } = useTask(activeTaskId);
 
+  // Layout QC state (System One + d1-2B)
+  const [qcLoading, setQcLoading] = useState(false);
+  const [layoutQcReport, setLayoutQcReport] = useState<LayoutQcReport | null>(
+    null
+  );
+  const [layoutQcError, setLayoutQcError] = useState<string | null>(null);
+  const [qcPanelOpen, setQcPanelOpen] = useState(false);
+
   // Mutations
   const continueMutation = useContinuePPT(id);
   const renderMutation = useRenderPPT(id);
@@ -216,6 +404,44 @@ export default function PptDetailPage({
     }
   };
 
+  const handleRunLayoutQc = async () => {
+    setQcLoading(true);
+    setLayoutQcError(null);
+    setQcPanelOpen(true);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/ppt/${encodeURIComponent(id)}/layout-qc`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getStoredApiKeysHeader(),
+          },
+          body: JSON.stringify({ use_decision_gate: true }),
+        }
+      );
+      if (!res.ok) {
+        let msg = `质检请求失败 (HTTP ${res.status})`;
+        try {
+          const errBody = await res.json();
+          if (typeof errBody?.detail === "string") msg = errBody.detail;
+          else if (typeof errBody?.message === "string") msg = errBody.message;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const json = await res.json();
+      setLayoutQcReport(normalizeLayoutQcReport(json));
+    } catch (e) {
+      setLayoutQcError(
+        e instanceof Error ? e.message : "执行 d1-2B 排版质检失败"
+      );
+    } finally {
+      setQcLoading(false);
+    }
+  };
+
   if (isLoading && !project) {
     return (
       <>
@@ -277,7 +503,20 @@ export default function PptDetailPage({
         title={ppt.name}
         description={`状态: ${ppt.status} | ${ppt.total_pages ? `${ppt.total_pages} 页` : ""}`}
         action={
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={handleRunLayoutQc}
+              disabled={qcLoading}
+              className="inline-flex items-center gap-2 rounded-full bg-accent px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {qcLoading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Sparkles className="h-4 w-4" />
+              )}
+              {qcLoading ? "正在质检..." : "✨ d1-2B 排版质检"}
+            </button>
             <button
               onClick={() => refetch()}
               className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-shell"
@@ -295,6 +534,217 @@ export default function PptDetailPage({
           </div>
         }
       />
+
+      {/* System One Layout & Anti-Fluff QC Report Card */}
+      {qcPanelOpen && (
+        <div className="px-6 pt-6 md:px-8">
+          <div className="rounded-[22px] border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-3.5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent">
+                  {layoutQcReport && !layoutQcReport.passed ? (
+                    <ShieldAlert className="h-4 w-4 text-amber-600" />
+                  ) : (
+                    <ShieldCheck className="h-4 w-4" />
+                  )}
+                </span>
+                <div className="min-w-0">
+                  <h2 className="text-base font-semibold text-ink">
+                    System One 排版与反 AI 空话质检报告
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    检查每页信息溢出、字数超标、AI 空话堆砌与留白失衡
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setQcPanelOpen(false)}
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink"
+                title="关闭质检报告"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {qcLoading && (
+              <div className="flex items-center gap-3 py-6 text-sm text-slate-500">
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                <span>正在调用 System One 规则引擎与 d1-2B 视觉门控审查排版质量...</span>
+              </div>
+            )}
+
+            {!qcLoading && layoutQcError && (
+              <div className="mt-4 flex items-start gap-2.5 rounded-[16px] border border-rose-200 bg-rose-50 p-4 text-xs text-rose-700">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="flex-1 leading-relaxed">{layoutQcError}</div>
+              </div>
+            )}
+
+            {!qcLoading && layoutQcReport && (
+              <div className="mt-4 space-y-4">
+                {/* Score + d1-2B Badge + Summary */}
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] bg-shell/70 p-4">
+                  <div className="flex flex-wrap items-center gap-4">
+                    <div className="flex items-baseline gap-1">
+                      <span
+                        className={`text-3xl font-bold tracking-tight ${
+                          layoutQcReport.passed
+                            ? "text-emerald-700"
+                            : layoutQcReport.overallScore >= 6
+                              ? "text-amber-700"
+                              : "text-rose-700"
+                        }`}
+                      >
+                        {formatQcScore(layoutQcReport.overallScore)}
+                      </span>
+                      <span className="text-sm font-medium text-slate-400">
+                        / 10
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${
+                          layoutQcReport.passed
+                            ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
+                            : "bg-amber-50 text-amber-800 ring-amber-200"
+                        }`}
+                      >
+                        {layoutQcReport.passed ? (
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                        ) : (
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                        )}
+                        {layoutQcReport.passed ? "质检通过" : "存在待优化页面"}
+                      </span>
+
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${
+                          layoutQcReport.usedDecisionGate
+                            ? "bg-accent/10 text-accent ring-accent/25"
+                            : "bg-slate-100 text-slate-600 ring-slate-200"
+                        }`}
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        {layoutQcReport.usedDecisionGate
+                          ? "d1-2B 视觉审查已启用"
+                          : "规则引擎快速审查"}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <p className="text-sm leading-relaxed text-slate-700">
+                  {layoutQcReport.summary}
+                </p>
+
+                {/* All Passed Green Callout */}
+                {layoutQcReport.problemSlides.length === 0 &&
+                layoutQcReport.topLevelIssues.length === 0 ? (
+                  <div className="flex items-center gap-2.5 rounded-[16px] border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-sm font-medium text-emerald-800">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                    <span>
+                      全部页面均通过排版溢出、字数密度与反 AI 空话质检，可直接用于演示交付。
+                    </span>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {/* Slide-by-slide problem list */}
+                    {layoutQcReport.problemSlides.length > 0 && (
+                      <div className="space-y-2.5">
+                        <p className="text-xs font-semibold text-slate-500">
+                          问题页明细 ({layoutQcReport.problemSlides.length} 页)
+                        </p>
+                        {layoutQcReport.problemSlides.map((item, idx) => (
+                          <div
+                            key={`${item.slideNumber}-${idx}`}
+                            className="rounded-[16px] border border-amber-200/80 bg-amber-50/40 p-3.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className="inline-flex rounded-lg bg-ink px-2 py-0.5 font-mono text-xs font-semibold text-white">
+                                  第 {item.slideNumber} 页
+                                </span>
+                                {item.title && (
+                                  <span className="text-sm font-semibold text-ink">
+                                    {item.title}
+                                  </span>
+                                )}
+                              </div>
+                              {typeof item.score === "number" && (
+                                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800">
+                                  {formatQcScore(item.score)}/10
+                                </span>
+                              )}
+                            </div>
+
+                            {item.issues.length > 0 && (
+                              <div className="mt-2">
+                                <p className="text-[11px] font-semibold text-amber-900">
+                                  问题原因
+                                </p>
+                                <ul className="mt-1 list-disc space-y-1 pl-4 text-xs leading-relaxed text-amber-950/90">
+                                  {item.issues.map((reason, rIdx) => (
+                                    <li key={rIdx}>{reason}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {item.suggestions.length > 0 && (
+                              <div className="mt-2 rounded-xl bg-white/80 px-3 py-2">
+                                <p className="text-[11px] font-semibold text-accent">
+                                  精简与优化建议
+                                </p>
+                                <ul className="mt-1 list-disc space-y-1 pl-4 text-xs leading-relaxed text-slate-700">
+                                  {item.suggestions.map((sug, sIdx) => (
+                                    <li key={sIdx}>{sug}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Top-level fallback issues/suggestions if no slide_reports */}
+                    {layoutQcReport.problemSlides.length === 0 &&
+                      layoutQcReport.topLevelIssues.length > 0 && (
+                        <div className="rounded-[16px] border border-amber-200/80 bg-amber-50/40 p-3.5 text-xs text-amber-950">
+                          <p className="font-semibold text-amber-900">
+                            检测到以下排版问题
+                          </p>
+                          <ul className="mt-1.5 list-disc space-y-1 pl-4 leading-relaxed">
+                            {layoutQcReport.topLevelIssues.map((iss, idx) => (
+                              <li key={idx}>{iss}</li>
+                            ))}
+                          </ul>
+                          {layoutQcReport.topLevelSuggestions.length > 0 && (
+                            <div className="mt-2.5 rounded-xl bg-white/80 px-3 py-2 text-slate-700">
+                              <p className="font-semibold text-accent">
+                                精简建议
+                              </p>
+                              <ul className="mt-1 list-disc space-y-1 pl-4 leading-relaxed">
+                                {layoutQcReport.topLevelSuggestions.map(
+                                  (sug, idx) => (
+                                    <li key={idx}>{sug}</li>
+                                  )
+                                )}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="grid gap-5 px-6 py-6 md:px-8 xl:grid-cols-[minmax(0,1.45fr)_360px]">
         {/* ---- Left Column ---- */}
