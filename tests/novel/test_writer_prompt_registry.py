@@ -135,7 +135,7 @@ class TestDefaultBehaviorNoRegistry:
 
         assert llm.chat.called
         system_msg = llm.chat.call_args[0][0][0]["content"]
-        assert "书面文学质感与去口语化底线" in system_msg  # from _ANTI_AI_FLAVOR
+        assert _ANTI_AI_FLAVOR in system_msg  # from _ANTI_AI_FLAVOR
         assert "反重复与叙事推进原则" in system_msg  # from _ANTI_REPETITION
         assert "叙事因果与事实一致性" in system_msg  # from _NARRATIVE_LOGIC
         assert "角色名称锁定" in system_msg  # from _CHARACTER_NAME_LOCK
@@ -342,7 +342,7 @@ class TestRegistryFallback:
         system_msg = llm.chat.call_args[0][0][0]["content"]
 
         # Hardcoded blocks should be present since registry returned empty
-        assert "书面文学质感与去口语化底线" in system_msg
+        assert _ANTI_AI_FLAVOR in system_msg
         assert "反重复与叙事推进原则" in system_msg
         assert "叙事因果与事实一致性" in system_msg
         assert "角色名称锁定" in system_msg
