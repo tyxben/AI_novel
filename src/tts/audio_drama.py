@@ -835,6 +835,46 @@ def _escape_concat_path(path: Path) -> str:
     return str(path.resolve()).replace("'", "'\\''")
 
 
+def _fallback_concat_without_ffmpeg(
+    rendered_segments: list[tuple[DramaLine, Path]],
+    output_path: Path,
+) -> float:
+    """无 ffmpeg 时的纯 Python 兜底拼接：WAV 走 stdlib wave 精确插静音，MP3 走帧流顺序拼接。"""
+    import wave
+
+    first_head = rendered_segments[0][1].read_bytes()[:4]
+    if first_head == b"RIFF":
+        total_frames = 0
+        framerate = 24000
+        with wave.open(str(rendered_segments[0][1]), "rb") as w0:
+            nchannels = w0.getnchannels()
+            sampwidth = w0.getsampwidth()
+            framerate = w0.getframerate() or 24000
+        sil_switch = b"\x00" * (int(framerate * 0.320) * nchannels * sampwidth)
+        sil_same = b"\x00" * (int(framerate * 0.160) * nchannels * sampwidth)
+        with wave.open(str(output_path), "wb") as out_w:
+            out_w.setnchannels(nchannels)
+            out_w.setsampwidth(sampwidth)
+            out_w.setframerate(framerate)
+            for i, (line, seg_path) in enumerate(rendered_segments):
+                if i > 0:
+                    prev_speaker = rendered_segments[i - 1][0].speaker
+                    sil = sil_same if line.speaker == prev_speaker else sil_switch
+                    out_w.writeframes(sil)
+                    total_frames += len(sil) // max(1, nchannels * sampwidth)
+                with wave.open(str(seg_path), "rb") as rw:
+                    frames = rw.readframes(rw.getnframes())
+                    out_w.writeframes(frames)
+                    total_frames += rw.getnframes()
+        return total_frames / float(framerate)
+
+    # MP3 等非 WAV 流直接顺序拼接
+    with output_path.open("wb") as out_f:
+        for _line, seg_path in rendered_segments:
+            out_f.write(seg_path.read_bytes())
+    return max(0.1, sum(max(0.2, len(line.text) * 0.18) for line, _ in rendered_segments))
+
+
 def render_audio_drama(
     script: AudioDramaScript,
     output_mp3: Path,
@@ -843,11 +883,14 @@ def render_audio_drama(
     bgm_path: str | None = None,
     bgm_volume: float = 0.12,
 ) -> dict[str, Any]:
-    """逐句合成并经 FFmpeg 拼接多角色广播剧 MP3（换人 320ms / 同人 160ms 静音，支持循环 BGM 混音）。"""
+    """逐句合成并经 FFmpeg 拼接多角色广播剧 MP3（换人 320ms / 同人 160ms 静音，支持循环 BGM 混音；无 FFmpeg 时自动纯 Python 兜底）。"""
+    import shutil
+
     output_mp3 = Path(output_mp3)
     output_mp3.parent.mkdir(parents=True, exist_ok=True)
 
     synth_fn = tts_fn or _default_tts_synthesize
+    has_ffmpeg = shutil.which("ffmpeg") is not None
 
     with tempfile.TemporaryDirectory(prefix="audio_drama_") as tmp:
         tmp_dir = Path(tmp)
@@ -862,8 +905,11 @@ def render_audio_drama(
                 synth_fn(line, raw_seg)
                 if not raw_seg.exists() or raw_seg.stat().st_size == 0:
                     raise RuntimeError("合成产物为空")
-                _normalize_to_wav(raw_seg, norm_wav)
-                rendered_segments.append((line, norm_wav))
+                if has_ffmpeg:
+                    _normalize_to_wav(raw_seg, norm_wav)
+                    rendered_segments.append((line, norm_wav))
+                else:
+                    rendered_segments.append((line, raw_seg))
             except Exception as exc:
                 log.warning(
                     "广播剧第 %d 句（%s）合成失败，已跳过: %s",
@@ -874,6 +920,17 @@ def render_audio_drama(
 
         if not rendered_segments:
             raise RuntimeError("所有台词均合成失败或台本为空，无法导出广播剧音频")
+
+        if not has_ffmpeg:
+            log.info("未检测到 ffmpeg，启用纯 Python 音频拼接回退（忽略 BGM 混音）")
+            duration_sec = _fallback_concat_without_ffmpeg(rendered_segments, output_mp3)
+            size_bytes = output_mp3.stat().st_size if output_mp3.exists() else 0
+            return {
+                "audio_path": str(output_mp3),
+                "line_count": len(rendered_segments),
+                "duration_sec": round(duration_sec, 2),
+                "size_bytes": size_bytes,
+            }
 
         silence_switch = tmp_dir / "silence_320ms.wav"
         silence_same = tmp_dir / "silence_160ms.wav"
