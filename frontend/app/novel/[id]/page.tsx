@@ -45,6 +45,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { WritersRoomDrawer } from "@/components/feature/writers-room-drawer";
 import { AudioDramaDrawer } from "@/components/feature/audio-drama-drawer";
 import { StoryboardStudioDrawer } from "@/components/feature/storyboard-studio-drawer";
+import { IpDeckDrawer } from "@/components/feature/ip-deck-drawer";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
 import type { TaskDetail } from "@/lib/types";
@@ -83,6 +84,7 @@ import {
   ListChecks,
   Headphones,
   Clapperboard,
+  Presentation,
 } from "lucide-react";
 
 const btnCls =
@@ -116,6 +118,7 @@ export default function NovelDetailPage({
     chapterNum: number;
     title?: string;
   } | null>(null);
+  const [ipDeckOpen, setIpDeckOpen] = useState(false);
   const { data: novel, isLoading, isError, error } = useNovel(id);
   const [activeTab, setActiveTab] = useState<
     "overview" | "chapters" | "settings" | "feedback" | "edit" | "agent" | "narrative"
@@ -218,6 +221,14 @@ export default function NovelDetailPage({
           )}
           <button
             type="button"
+            onClick={() => setIpDeckOpen(true)}
+            className={tabInactive + " border border-slate-200 bg-white"}
+          >
+            <Presentation className="mr-1.5 inline h-4 w-4 text-amber-600" />
+            IP 提案 PPT
+          </button>
+          <button
+            type="button"
             onClick={() => setWritersRoomOpen(true)}
             className={tabInactive + " border border-slate-200 bg-white"}
           >
@@ -244,6 +255,12 @@ export default function NovelDetailPage({
         chapterTitle={storyboardTarget?.title}
         open={storyboardTarget !== null}
         onClose={() => setStoryboardTarget(null)}
+      />
+      <IpDeckDrawer
+        novelId={id}
+        novelTitle={novel.title}
+        open={ipDeckOpen}
+        onClose={() => setIpDeckOpen(false)}
       />
 
       <div className={`grid gap-5 px-6 py-4 md:px-8 overflow-hidden ${activeTab === "agent" ? "" : "xl:grid-cols-[minmax(0,1.45fr)_360px]"}`}>

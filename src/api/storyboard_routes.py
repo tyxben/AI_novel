@@ -27,6 +27,11 @@ from src.video.novel_to_storyboard import (
     save_storyboard,
     storyboard_shot_image_path,
 )
+from src.video.storyboard_renderer import (
+    render_storyboard_to_video,
+    storyboard_subtitle_path,
+    storyboard_video_path,
+)
 
 log = logging.getLogger("api.storyboard")
 
@@ -60,12 +65,22 @@ class ShotRegenerateImageRequest(BaseModel):
 
 
 class StoryboardRenderRequest(BaseModel):
-    """提交分镜视频合成任务的可选配置。"""
+    """分镜视频合成配置（支持新版所见即所得成片及旧版队列参数向后兼容）。"""
 
+    use_multi_role_audio: bool = True
+    use_ai_video: bool = False
+    async_mode: bool = False
+    bgm_path: Optional[str] = None
+    bgm_volume: float = Field(default=0.12, ge=0.0, le=1.0)
+
+    # 旧版 video_generate 队列兼容字段
     run_mode: str = "classic"
     budget_mode: bool = False
     quality_threshold: Optional[float] = None
     config: dict[str, Any] = Field(default_factory=dict)
+
+
+_LEGACY_RENDER_FIELDS = frozenset({"run_mode", "budget_mode", "quality_threshold", "config"})
 
 
 # ---------------------------------------------------------------------------
@@ -111,18 +126,53 @@ def _is_key_or_backend_config_error(exc: Exception) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_storyboard_video(novel_dir: Path, chapter_num: int, sb: ChapterStoryboard | None = None) -> Path | None:
+    """安全定位已合成的章节漫剧 MP4 文件（仅限 storyboards/ 目录内）。"""
+    default_path = storyboard_video_path(novel_dir, chapter_num)
+    if default_path.is_file():
+        return default_path
+
+    if sb is None:
+        sb = load_storyboard(novel_dir, chapter_num)
+    if sb is not None and sb.video_path:
+        cand = Path(sb.video_path)
+        try:
+            sb_root = (novel_dir / "storyboards").resolve()
+            if cand.is_file() and cand.resolve().is_relative_to(sb_root):
+                return cand
+        except Exception:
+            pass
+    return None
+
+
 @router.get("/{novel_id}/chapters/{chapter_num}/storyboard")
 def get_chapter_storyboard(novel_id: str, chapter_num: int):
-    """读取章节漫剧分镜表（未生成时返回 exists=false）。"""
+    """读取章节漫剧分镜表（未生成时返回 exists=false），并附带成片与字幕状态。"""
     _validate_chapter_num(chapter_num)
     novel_dir = _novel_dir(novel_id)
     sb = load_storyboard(novel_dir, chapter_num)
+    video_file = _resolve_storyboard_video(novel_dir, chapter_num, sb)
+    srt_file = storyboard_subtitle_path(novel_dir, chapter_num)
+    has_video = video_file is not None
+    has_subtitle = srt_file.is_file()
     return {
         "novel_id": novel_id,
         "chapter_number": chapter_num,
         "exists": sb is not None,
         "storyboard": sb.model_dump() if sb is not None else None,
         "shot_image_base_url": f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/shots",
+        "has_video": has_video,
+        "video_url": (
+            f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/video"
+            if has_video
+            else None
+        ),
+        "has_subtitle": has_subtitle,
+        "subtitle_url": (
+            f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/subtitle"
+            if has_subtitle
+            else None
+        ),
     }
 
 
@@ -279,10 +329,9 @@ def render_storyboard_endpoint(
     request: Request,
     req: Optional[StoryboardRenderRequest] = Body(default=None),
 ):
-    """将确认后的分镜表导出为脚本并提交后台 ``video_generate`` 渲染任务。"""
+    """将确认后的分镜表合成为有声漫剧 MP4 + SRT（支持同步直出、异步队列与旧版兼容）。"""
     _validate_chapter_num(chapter_num)
     novel_dir = _novel_dir(novel_id)
-    body = req or StoryboardRenderRequest()
 
     sb = load_storyboard(novel_dir, chapter_num)
     if sb is None:
@@ -290,23 +339,137 @@ def render_storyboard_endpoint(
     if not sb.shots:
         raise HTTPException(400, "分镜表为空，无法提交视频合成任务")
 
-    script_path = export_storyboard_script(novel_dir, sb)
     keys = extract_api_keys(request)
-    task_id = submit_to_queue(
-        "video_generate",
-        {
-            "input_file": str(script_path),
-            "run_mode": body.run_mode,
-            "budget_mode": body.budget_mode,
-            "quality_threshold": body.quality_threshold,
-            "config": body.config,
-            "novel_id": novel_id,
-            "chapter_number": chapter_num,
-        },
-        keys=keys,
+
+    # 向后兼容：无请求体或仅传旧版 video_generate 字段时，沿用原有后台脚本队列流程
+    is_legacy_call = req is None or (
+        bool(req.model_fields_set) and req.model_fields_set.issubset(_LEGACY_RENDER_FIELDS)
     )
+    body = req or StoryboardRenderRequest()
+    if is_legacy_call:
+        script_path = export_storyboard_script(novel_dir, sb)
+        task_id = submit_to_queue(
+            "video_generate",
+            {
+                "input_file": str(script_path),
+                "run_mode": body.run_mode,
+                "budget_mode": body.budget_mode,
+                "quality_threshold": body.quality_threshold,
+                "config": body.config,
+                "novel_id": novel_id,
+                "chapter_number": chapter_num,
+            },
+            keys=keys,
+        )
+        return {
+            "status": "queued",
+            "task_id": task_id,
+            "script_path": str(script_path),
+        }
+
+    # 异步模式：提交 storyboard_render 任务队列
+    if body.async_mode:
+        script_path = export_storyboard_script(novel_dir, sb)
+        task_id = submit_to_queue(
+            "storyboard_render",
+            {
+                "workspace": get_workspace(),
+                "novel_dir": str(novel_dir),
+                "novel_id": novel_id,
+                "chapter_number": chapter_num,
+                "use_multi_role_audio": body.use_multi_role_audio,
+                "use_ai_video": body.use_ai_video,
+                "bgm_path": body.bgm_path,
+                "bgm_volume": body.bgm_volume,
+                "script_path": str(script_path),
+            },
+            keys=keys,
+        )
+        return {
+            "status": "queued",
+            "task_id": task_id,
+            "script_path": str(script_path),
+        }
+
+    # 同步模式（默认）：所见即所得直接合成 MP4 + SRT
+    if keys:
+        set_thread_keys(keys)
+    try:
+        video_gen = None
+        if body.use_ai_video:
+            try:
+                from src.config_manager import load_config
+                from src.videogen.video_generator import create_video_generator
+
+                cfg = load_config()
+                vg_cfg = cfg.get("videogen") or {}
+                if vg_cfg:
+                    video_gen = create_video_generator(vg_cfg)
+            except Exception as exc:
+                log.warning("AI 视频后端初始化失败，将自动降级为 Ken Burns: %s", exc)
+
+        gate = load_default_decision_gate()
+        result = render_storyboard_to_video(
+            novel_dir,
+            chapter_num,
+            use_multi_role_audio=body.use_multi_role_audio,
+            use_ai_video=body.use_ai_video,
+            decision_gate=gate,
+            video_gen=video_gen,
+            bgm_path=body.bgm_path,
+            bgm_volume=body.bgm_volume,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        if "ffmpeg" in str(exc).lower():
+            raise HTTPException(503, str(exc)) from exc
+        if _is_key_or_backend_config_error(exc):
+            raise HTTPException(400, str(exc)) from exc
+        log.warning("漫剧成片合成失败 novel=%s ch=%d: %s", novel_id, chapter_num, exc)
+        raise HTTPException(503, f"漫剧视频合成失败：{exc}") from exc
+    except Exception as exc:
+        log.exception("漫剧成片合成异常 novel=%s ch=%d", novel_id, chapter_num)
+        raise HTTPException(503, f"漫剧视频合成失败：{exc}") from exc
+    finally:
+        if keys:
+            clear_thread_keys()
+
     return {
-        "status": "queued",
-        "task_id": task_id,
-        "script_path": str(script_path),
+        "status": "ok",
+        "video_url": f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/video",
+        "subtitle_url": f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/subtitle",
+        **result,
     }
+
+
+@router.get("/{novel_id}/chapters/{chapter_num}/storyboard/video")
+def get_storyboard_video_endpoint(novel_id: str, chapter_num: int):
+    """返回已合成的章节漫剧 MP4 视频流。"""
+    _validate_chapter_num(chapter_num)
+    novel_dir = _novel_dir(novel_id)
+    video_path = _resolve_storyboard_video(novel_dir, chapter_num)
+    if video_path is None:
+        raise HTTPException(404, f"第 {chapter_num} 章漫剧视频尚未合成")
+    return FileResponse(
+        str(video_path),
+        media_type="video/mp4",
+        filename=f"chapter_{chapter_num:03d}_drama.mp4",
+    )
+
+
+@router.get("/{novel_id}/chapters/{chapter_num}/storyboard/subtitle")
+def get_storyboard_subtitle_endpoint(novel_id: str, chapter_num: int):
+    """返回已生成的章节漫剧 UTF-8 SRT 字幕文件。"""
+    _validate_chapter_num(chapter_num)
+    novel_dir = _novel_dir(novel_id)
+    srt_path = storyboard_subtitle_path(novel_dir, chapter_num)
+    if not srt_path.is_file():
+        raise HTTPException(404, f"第 {chapter_num} 章漫剧字幕尚未生成")
+    return FileResponse(
+        str(srt_path),
+        media_type="text/plain; charset=utf-8",
+        filename=f"chapter_{chapter_num:03d}_drama.srt",
+    )

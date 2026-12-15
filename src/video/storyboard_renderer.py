@@ -1,0 +1,983 @@
+"""有声漫剧所见即所得成片渲染引擎（分镜图 + 动静路由 + 多角色情绪配音 + 字幕 → 9:16 MP4）。
+
+核心职责：
+1. 复用已落盘的分镜 JSON 与用户已抽卡确认的分镜图（绝不丢弃已有图片）；
+   未抽卡镜头支持调用 ``image_gen`` 补图，或自动渲染高质感暗色电影风竖屏分镜卡。
+2. 逐镜调用 ``src.tts.audio_drama`` 完成多角色台词归属、情绪韵律配音与精确时长探测，
+   单镜视频时长自动对齐 ``max(2.0, audio_dur + 0.35)``，确保全片音画严格同步。
+3. 动静路由：``asset_mode == "ai_video"`` 且启用 ``use_ai_video`` 且传入 ``video_gen`` 时走图生视频，
+   其余镜头走免费 FFmpeg Ken Burns 动态运镜（奇数镜缓慢推近，偶数镜缓慢拉远平移）。
+4. 自动生成精确时间轴 UTF-8 SRT 字幕，FFmpeg 拼接并可选混入循环 BGM，输出浏览器 ``<video>``
+   原生可播的 H.264 + AAC 竖屏 MP4，并回写分镜 JSON 的 ``video_path``。
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+from PIL import Image, ImageDraw, ImageFont
+
+from src.tts.audio_drama import (
+    DEFAULT_NARRATOR_VOICE,
+    EMOTION_PROSODY,
+    NARRATOR_SPEAKER,
+    AudioDramaScript,
+    DramaLine,
+    VoiceCastEntry,
+    parse_chapter_to_script,
+    render_audio_drama,
+)
+from src.video.novel_to_storyboard import (
+    StoryboardShot,
+    load_storyboard,
+    save_storyboard,
+    storyboard_shot_image_path,
+)
+
+log = logging.getLogger("video.storyboard_renderer")
+
+# ---------------------------------------------------------------------------
+# Output Path Helpers
+# ---------------------------------------------------------------------------
+
+
+def storyboard_video_path(novel_dir: Path, chapter_num: int) -> Path:
+    """章节漫剧成片 MP4 落盘路径。"""
+    return Path(novel_dir) / "storyboards" / f"chapter_{chapter_num:03d}_drama.mp4"
+
+
+def storyboard_subtitle_path(novel_dir: Path, chapter_num: int) -> Path:
+    """章节漫剧 SRT 字幕落盘路径。"""
+    return Path(novel_dir) / "storyboards" / f"chapter_{chapter_num:03d}_drama.srt"
+
+
+# ---------------------------------------------------------------------------
+# FFmpeg & Media Helpers
+# ---------------------------------------------------------------------------
+
+
+def _run_ffmpeg(args: list[str], *, timeout: int = 300) -> None:
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        raise RuntimeError(f"FFmpeg 执行失败 ({proc.returncode}): {err}")
+
+
+def _probe_duration(media_path: Path) -> float:
+    """用 ffprobe 读取音视频真实时长（秒）；失败时返回 0.0。"""
+    if shutil.which("ffprobe") is None or not Path(media_path).is_file():
+        return 0.0
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(media_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+        if proc.returncode == 0 and proc.stdout.strip():
+            val = float(proc.stdout.strip())
+            return val if val > 0 else 0.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def _escape_concat_path(path: Path) -> str:
+    return str(path.resolve()).replace("'", "'\\''")
+
+
+def _generate_silence_wav(output_wav: Path, duration_sec: float) -> None:
+    dur = max(0.1, float(duration_sec))
+    _run_ffmpeg(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=stereo",
+            "-t",
+            f"{dur:.3f}",
+            "-c:a",
+            "pcm_s16le",
+            str(output_wav),
+        ]
+    )
+
+
+def _normalize_audio_to_duration(
+    src_audio: Path,
+    output_wav: Path,
+    target_duration: float,
+) -> None:
+    """将输入音频规整为 44.1kHz stereo WAV，并尾部补静音/裁切至精确 target_duration。"""
+    dur = max(0.1, float(target_duration))
+    _run_ffmpeg(
+        [
+            "-i",
+            str(src_audio),
+            "-af",
+            "aresample=44100,aformat=channel_layouts=stereo,apad",
+            "-t",
+            f"{dur:.3f}",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            str(output_wav),
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Subtitle (SRT) Formatting
+# ---------------------------------------------------------------------------
+
+
+def _format_srt_timestamp(seconds: float) -> str:
+    ms_total = max(0, int(round(float(seconds) * 1000)))
+    hours = ms_total // 3_600_000
+    rem = ms_total % 3_600_000
+    minutes = rem // 60_000
+    rem %= 60_000
+    secs = rem // 1000
+    millis = rem % 1000
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _build_srt_content(entries: list[tuple[float, float, str]]) -> str:
+    blocks: list[str] = []
+    idx = 1
+    for start_sec, end_sec, raw_text in entries:
+        text = " ".join((raw_text or "").strip().split())
+        if not text:
+            continue
+        if end_sec <= start_sec:
+            end_sec = start_sec + 0.5
+        blocks.append(
+            f"{idx}\n"
+            f"{_format_srt_timestamp(start_sec)} --> {_format_srt_timestamp(end_sec)}\n"
+            f"{text}\n"
+        )
+        idx += 1
+    return "\n".join(blocks)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+# ---------------------------------------------------------------------------
+# High-Quality Cinematic Placeholder Card (PIL)
+# ---------------------------------------------------------------------------
+
+_CJK_FONT_CANDIDATES: tuple[str, ...] = (
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+)
+
+
+def _load_cjk_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for font_path in _CJK_FONT_CANDIDATES:
+        if os.path.isfile(font_path):
+            try:
+                return ImageFont.truetype(font_path, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _wrap_text_lines(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+    max_lines: int = 8,
+) -> list[str]:
+    """按像素宽度对中英文混排文本做自然折行，超出 max_lines 时末尾省略。"""
+    cleaned = " ".join((text or "").strip().split())
+    if not cleaned:
+        return []
+
+    lines: list[str] = []
+    buf = ""
+    for ch in cleaned:
+        candidate = buf + ch
+        bbox = draw.textbbox((0, 0), candidate, font=font)
+        w = bbox[2] - bbox[0]
+        if w <= max_width or not buf:
+            buf = candidate
+        else:
+            lines.append(buf)
+            buf = ch
+            if len(lines) >= max_lines:
+                break
+    if buf and len(lines) < max_lines:
+        lines.append(buf)
+    elif buf and lines:
+        last = lines[-1]
+        lines[-1] = (last[:-1] + "…") if len(last) > 1 else "…"
+    return lines
+
+
+def _render_placeholder_card(
+    shot: StoryboardShot,
+    output_png: Path | str,
+    resolution: tuple[int, int] = (720, 1280),
+) -> Path:
+    """用 PIL 生成暗色渐变电影风竖屏分镜卡（无生图 API Key 时的零成本高质感兜底）。"""
+    width = max(160, int(resolution[0]))
+    height = max(160, int(resolution[1]))
+    # 确保偶数尺寸，兼容 H.264 yuv420p
+    width -= width % 2
+    height -= height % 2
+
+    out_path = Path(output_png)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. 深蓝黑纵向平滑渐变背景（随镜号微调色温，避免连镜单调）
+    is_odd = (int(shot.shot_id) % 2) == 1
+    top_rgb = (12, 18, 38) if is_odd else (18, 16, 40)
+    mid_rgb = (20, 30, 62) if is_odd else (28, 24, 58)
+    bot_rgb = (7, 10, 20)
+
+    grad_strip = Image.new("RGB", (1, height))
+    strip_px = grad_strip.load()
+    mid_y = int(height * 0.42)
+    for y in range(height):
+        if y <= mid_y:
+            t = y / max(1, mid_y)
+            r = int(top_rgb[0] + (mid_rgb[0] - top_rgb[0]) * t)
+            g = int(top_rgb[1] + (mid_rgb[1] - top_rgb[1]) * t)
+            b = int(top_rgb[2] + (mid_rgb[2] - top_rgb[2]) * t)
+        else:
+            t = (y - mid_y) / max(1, height - mid_y - 1)
+            r = int(mid_rgb[0] + (bot_rgb[0] - mid_rgb[0]) * t)
+            g = int(mid_rgb[1] + (bot_rgb[1] - mid_rgb[1]) * t)
+            b = int(mid_rgb[2] + (bot_rgb[2] - mid_rgb[2]) * t)
+        strip_px[0, y] = (r, g, b)
+
+    img = grad_strip.resize((width, height), Image.Resampling.BILINEAR)
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    # 2. 氛围光晕与装饰性影院细线
+    gold = (212, 175, 92, 230)
+    gold_soft = (212, 175, 92, 95)
+    ivory = (244, 240, 230, 255)
+    muted = (176, 188, 212, 220)
+
+    cx, cy = width // 2, int(height * 0.34)
+    for step in range(5, 0, -1):
+        rad = int(min(width, height) * 0.08 * step)
+        alpha = int(14 * (6 - step))
+        glow_color = (72, 108, 180, alpha) if is_odd else (112, 82, 168, alpha)
+        draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=glow_color)
+
+    # 双层金色细边框
+    m_outer = max(18, int(width * 0.036))
+    m_inner = m_outer + max(6, int(width * 0.012))
+    draw.rectangle(
+        (m_outer, m_outer, width - m_outer, height - m_outer),
+        outline=gold,
+        width=2,
+    )
+    draw.rectangle(
+        (m_inner, m_inner, width - m_inner, height - m_inner),
+        outline=gold_soft,
+        width=1,
+    )
+
+    # 字体尺寸按画布比例自适应
+    scale = width / 720.0
+    font_badge = _load_cjk_font(max(14, int(22 * scale)))
+    font_title = _load_cjk_font(max(18, int(36 * scale)))
+    font_body = _load_cjk_font(max(16, int(30 * scale)))
+    font_meta = _load_cjk_font(max(13, int(20 * scale)))
+
+    # 3. 顶部镜号与景别徽章
+    badge_y = m_inner + int(28 * scale)
+    badge_x = m_inner + int(24 * scale)
+    camera_label = (shot.camera or "中景推进").strip()
+    mode_label = "AI 动态" if shot.asset_mode == "ai_video" else "Ken Burns"
+    badge_text = f"SHOT {int(shot.shot_id):02d}  ·  {camera_label}"
+
+    tb = draw.textbbox((0, 0), badge_text, font=font_badge)
+    pad_x = int(18 * scale)
+    pad_y = int(10 * scale)
+    pill_w = (tb[2] - tb[0]) + pad_x * 2
+    pill_h = (tb[3] - tb[1]) + pad_y * 2
+    draw.rounded_rectangle(
+        (badge_x, badge_y, badge_x + pill_w, badge_y + pill_h),
+        radius=max(6, int(12 * scale)),
+        fill=(14, 20, 42, 210),
+        outline=gold,
+        width=1,
+    )
+    draw.text((badge_x + pad_x, badge_y + pad_y - 2), badge_text, font=font_badge, fill=gold)
+
+    # 右上角动静路由标签
+    mb = draw.textbbox((0, 0), mode_label, font=font_meta)
+    mode_w = (mb[2] - mb[0]) + int(22 * scale)
+    mode_h = (mb[3] - mb[1]) + int(14 * scale)
+    mode_x = width - m_inner - int(24 * scale) - mode_w
+    mode_y = badge_y + max(0, (pill_h - mode_h) // 2)
+    draw.rounded_rectangle(
+        (mode_x, mode_y, mode_x + mode_w, mode_y + mode_h),
+        radius=max(5, int(10 * scale)),
+        fill=(32, 42, 74, 190),
+        outline=gold_soft,
+        width=1,
+    )
+    draw.text((mode_x + int(11 * scale), mode_y + int(6 * scale)), mode_label, font=font_meta, fill=muted)
+
+    # 4. 中部视觉构图提示卡片（画面意境 + 出场角色标签）
+    center_box_top = int(height * 0.22)
+    center_box_bot = int(height * 0.56)
+    box_margin = m_inner + int(28 * scale)
+    draw.rounded_rectangle(
+        (box_margin, center_box_top, width - box_margin, center_box_bot),
+        radius=max(10, int(18 * scale)),
+        fill=(10, 15, 32, 145),
+        outline=gold_soft,
+        width=1,
+    )
+
+    # 中心装饰徽标与分镜画面提示
+    header_text = f"第 {int(shot.shot_id):02d} 镜 · 电影分镜"
+    hb = draw.textbbox((0, 0), header_text, font=font_title)
+    hx = (width - (hb[2] - hb[0])) // 2
+    hy = center_box_top + int(34 * scale)
+    draw.text((hx, hy), header_text, font=font_title, fill=gold)
+
+    # 分隔金线
+    line_y = hy + (hb[3] - hb[1]) + int(22 * scale)
+    draw.line(
+        (width // 2 - int(80 * scale), line_y, width // 2 + int(80 * scale), line_y),
+        fill=gold,
+        width=2,
+    )
+
+    # 画面提示摘要
+    vp_text = (shot.visual_prompt or "").strip()
+    if vp_text:
+        vp_lines = _wrap_text_lines(
+            draw,
+            vp_text,
+            font_meta,
+            max_width=width - 2 * (box_margin + int(28 * scale)),
+            max_lines=5,
+        )
+        cur_y = line_y + int(24 * scale)
+        line_step = int(32 * scale)
+        for ln in vp_lines:
+            lb = draw.textbbox((0, 0), ln, font=font_meta)
+            lx = (width - (lb[2] - lb[0])) // 2
+            draw.text((lx, cur_y), ln, font=font_meta, fill=muted)
+            cur_y += line_step
+
+    # 出场角色徽章
+    if shot.characters_in_shot:
+        chars_line = "出场角色：" + " / ".join(shot.characters_in_shot[:4])
+        cb = draw.textbbox((0, 0), chars_line, font=font_meta)
+        cx_text = (width - (cb[2] - cb[0])) // 2
+        cy_text = center_box_bot - int(46 * scale)
+        draw.text((cx_text, cy_text), chars_line, font=font_meta, fill=gold)
+
+    # 5. 底部磨砂旁白面板（自动换行中文旁白）
+    panel_top = int(height * 0.62)
+    panel_bot = height - m_inner - int(32 * scale)
+    draw.rounded_rectangle(
+        (box_margin, panel_top, width - box_margin, panel_bot),
+        radius=max(10, int(18 * scale)),
+        fill=(6, 10, 22, 215),
+        outline=gold,
+        width=1,
+    )
+
+    narration_text = (shot.narration or "（无旁白）").strip()
+    text_max_w = width - 2 * (box_margin + int(30 * scale))
+    nar_lines = _wrap_text_lines(
+        draw,
+        narration_text,
+        font_body,
+        max_width=text_max_w,
+        max_lines=7,
+    )
+    line_height = int(44 * scale)
+    total_text_h = len(nar_lines) * line_height
+    start_y = panel_top + max(int(24 * scale), (panel_bot - panel_top - total_text_h) // 2)
+    for idx, ln in enumerate(nar_lines):
+        lb = draw.textbbox((0, 0), ln, font=font_body)
+        lx = (width - (lb[2] - lb[0])) // 2
+        ly = start_y + idx * line_height
+        # 轻阴影提升可读性
+        draw.text((lx + 2, ly + 2), ln, font=font_body, fill=(0, 0, 0, 180))
+        draw.text((lx, ly), ln, font=font_body, fill=ivory)
+
+    img.convert("RGB").save(out_path, format="PNG")
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Shot Audio & Video Segment Builders
+# ---------------------------------------------------------------------------
+
+
+def _synthesize_shot_audio(
+    shot: StoryboardShot,
+    characters: list[dict[str, Any]],
+    *,
+    novel_id: str,
+    chapter_num: int,
+    title: str,
+    use_multi_role_audio: bool,
+    decision_gate: Any | None,
+    tts_fn: Callable | None,
+    tmp_dir: Path,
+    shot_idx: int,
+) -> tuple[Path, float]:
+    """为单个分镜生成规整 WAV 音轨，并返回 ``(wav_path, clip_duration_sec)``。"""
+    narration = (shot.narration or "").strip()
+    norm_wav = tmp_dir / f"shot_{shot_idx:03d}_audio.wav"
+    fallback_dur = max(2.5, float(shot.duration_sec or 2.5))
+
+    if narration:
+        raw_audio = tmp_dir / f"shot_{shot_idx:03d}_raw.mp3"
+        try:
+            if use_multi_role_audio:
+                mini_script = parse_chapter_to_script(
+                    narration,
+                    characters,
+                    novel_id=novel_id,
+                    chapter_number=chapter_num,
+                    title=title,
+                    decision_gate=decision_gate,
+                )
+            else:
+                prosody = EMOTION_PROSODY["calm"]
+                mini_script = AudioDramaScript(
+                    novel_id=novel_id,
+                    chapter_number=chapter_num,
+                    title=title,
+                    cast=[
+                        VoiceCastEntry(
+                            character=NARRATOR_SPEAKER,
+                            gender="male",
+                            voice=DEFAULT_NARRATOR_VOICE,
+                            role_hint="旁白叙述",
+                        )
+                    ],
+                    lines=[
+                        DramaLine(
+                            index=0,
+                            kind="narration",
+                            speaker=NARRATOR_SPEAKER,
+                            text=narration,
+                            emotion="calm",
+                            voice=DEFAULT_NARRATOR_VOICE,
+                            rate=prosody["rate"],
+                            pitch=prosody["pitch"],
+                            confidence=1.0,
+                        )
+                    ],
+                    used_decision_gate=False,
+                )
+
+            if mini_script.lines:
+                res = render_audio_drama(
+                    mini_script,
+                    raw_audio,
+                    tts_fn=tts_fn,
+                )
+                audio_dur = _probe_duration(raw_audio)
+                if audio_dur <= 0:
+                    audio_dur = float(res.get("duration_sec") or 0.0)
+                if audio_dur > 0 and raw_audio.is_file() and raw_audio.stat().st_size > 0:
+                    clip_dur = max(2.0, audio_dur + 0.35)
+                    _normalize_audio_to_duration(raw_audio, norm_wav, clip_dur)
+                    return norm_wav, clip_dur
+        except Exception as exc:
+            log.warning(
+                "分镜 shot_id=%d 语音合成失败，自动降级为静音轨兜底: %s",
+                shot.shot_id,
+                exc,
+            )
+
+    # 旁白为空或合成失败：生成 max(2.5, shot.duration_sec) 秒静音轨兜底
+    clip_dur = max(2.0, fallback_dur + 0.35)
+    _generate_silence_wav(norm_wav, clip_dur)
+    return norm_wav, clip_dur
+
+
+def _render_ken_burns_clip(
+    image_path: Path,
+    audio_wav: Path,
+    output_mp4: Path,
+    *,
+    shot_id: int,
+    duration_sec: float,
+    resolution: tuple[int, int],
+    fps: int,
+) -> None:
+    """使用 FFmpeg scale + zoompan 将静图转为流畅 Ken Burns 动态 H.264 片段并与音轨合流。"""
+    width = int(resolution[0]) - (int(resolution[0]) % 2)
+    height = int(resolution[1]) - (int(resolution[1]) % 2)
+    fps_int = max(1, int(fps))
+    total_frames = max(2, int(round(duration_sec * fps_int)))
+    denom = max(1, total_frames - 1)
+
+    # 预放大 1.5x 居中裁切，保证 1.12x 推拉时不出现边缘黑边和像素抖动
+    sw = int(round(width * 1.5))
+    sh = int(round(height * 1.5))
+    sw -= sw % 2
+    sh -= sh % 2
+
+    if int(shot_id) % 2 == 1:
+        # 奇数镜：缓慢推近 1.0 -> 1.12
+        z_expr = f"min(1.12,1.0+0.12*on/{denom})"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    else:
+        # 偶数镜：缓慢拉远 1.12 -> 1.0 + 轻微横向平移
+        z_expr = f"max(1.0,1.12-0.12*on/{denom})"
+        x_expr = f"max(0,min(iw-iw/zoom,iw/2-(iw/zoom/2)+(iw*0.03)*(on/{denom}-0.5)))"
+        y_expr = "ih/2-(ih/zoom/2)"
+
+    vf = (
+        f"[0:v]scale={sw}:{sh}:force_original_aspect_ratio=increase,"
+        f"crop={sw}:{sh},"
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
+        f"d={total_frames}:s={width}x{height}:fps={fps_int},"
+        f"format=yuv420p[v]"
+    )
+
+    _run_ffmpeg(
+        [
+            "-i",
+            str(image_path),
+            "-i",
+            str(audio_wav),
+            "-filter_complex",
+            vf,
+            "-map",
+            "[v]",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(fps_int),
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-t",
+            f"{duration_sec:.3f}",
+            str(output_mp4),
+        ]
+    )
+
+
+def _call_video_generator(
+    video_gen: Any,
+    prompt: str,
+    image_path: Path,
+    duration_sec: float,
+) -> Path | None:
+    """兼容标准 VideoGenerator.generate(prompt, image_path=..., duration=...) 与简化桩对象。"""
+    fn = video_gen.generate
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        kwargs: dict[str, Any] = {}
+        if "image_path" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs["image_path"] = image_path
+        if "duration" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs["duration"] = duration_sec
+        res = fn(prompt, **kwargs)
+    except (ValueError, TypeError):
+        res = fn(prompt)
+
+    if res is None:
+        return None
+    if hasattr(res, "video_path"):
+        return Path(res.video_path)
+    if isinstance(res, (str, Path)):
+        return Path(res)
+    if isinstance(res, dict) and res.get("video_path"):
+        return Path(res["video_path"])
+    return None
+
+
+def _render_ai_video_clip(
+    raw_video_path: Path,
+    audio_wav: Path,
+    output_mp4: Path,
+    *,
+    duration_sec: float,
+    resolution: tuple[int, int],
+    fps: int,
+) -> None:
+    """将 AI 生成视频规整至目标分辨率/帧率/时长并与该镜多角色音轨合流。"""
+    width = int(resolution[0]) - (int(resolution[0]) % 2)
+    height = int(resolution[1]) - (int(resolution[1]) % 2)
+    fps_int = max(1, int(fps))
+
+    vf = (
+        f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},fps={fps_int},format=yuv420p[v]"
+    )
+
+    _run_ffmpeg(
+        [
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(raw_video_path),
+            "-i",
+            str(audio_wav),
+            "-filter_complex",
+            vf,
+            "-map",
+            "[v]",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(fps_int),
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-t",
+            f"{duration_sec:.3f}",
+            str(output_mp4),
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main Public Entry Point
+# ---------------------------------------------------------------------------
+
+
+def render_storyboard_to_video(
+    novel_dir: Path,
+    chapter_num: int,
+    *,
+    use_multi_role_audio: bool = True,
+    use_ai_video: bool = False,
+    decision_gate: Any | None = None,
+    tts_fn: Callable | None = None,
+    image_gen: Any | None = None,
+    video_gen: Any | None = None,
+    bgm_path: str | None = None,
+    bgm_volume: float = 0.12,
+    resolution: tuple[int, int] = (720, 1280),
+    fps: int = 24,
+    progress_callback: Callable[[float, str], None] | None = None,
+) -> dict[str, Any]:
+    """将已确认的章节漫剧分镜表所见即所得地合成为 9:16 H.264/AAC MP4 + UTF-8 SRT 字幕。"""
+    novel_dir = Path(novel_dir)
+
+    def _report(pct: float, msg: str) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0.0, min(1.0, float(pct))), msg)
+            except Exception:
+                pass
+
+    # 1. 加载分镜表与角色表
+    storyboard = load_storyboard(novel_dir, chapter_num)
+    if storyboard is None:
+        raise FileNotFoundError(f"第 {chapter_num} 章分镜表尚未生成，请先生成分镜")
+    if not storyboard.shots:
+        raise ValueError(f"第 {chapter_num} 章分镜表为空，无法合成视频")
+
+    characters: list[dict[str, Any]] = []
+    novel_json = novel_dir / "novel.json"
+    if novel_json.is_file():
+        try:
+            novel_data = json.loads(novel_json.read_text(encoding="utf-8"))
+            raw_chars = novel_data.get("characters")
+            if isinstance(raw_chars, list):
+                characters = [c for c in raw_chars if isinstance(c, dict)]
+        except Exception as exc:
+            log.warning("读取 novel.json 角色表失败（回退空角色列表）: %s", exc)
+
+    # 2. 检查 FFmpeg 可用性
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError("未检测到 FFmpeg，请先安装 FFmpeg 后再合成视频")
+
+    _report(0.05, f"开始合成第 {chapter_num} 章有声漫剧（共 {len(storyboard.shots)} 镜）...")
+
+    out_video = storyboard_video_path(novel_dir, chapter_num)
+    out_srt = storyboard_subtitle_path(novel_dir, chapter_num)
+    out_video.parent.mkdir(parents=True, exist_ok=True)
+
+    clip_paths: list[Path] = []
+    srt_entries: list[tuple[float, float, str]] = []
+    cursor_sec = 0.0
+    ai_video_shots = 0
+    static_shots = 0
+    total_shots = len(storyboard.shots)
+
+    with tempfile.TemporaryDirectory(prefix="storyboard_render_") as tmp:
+        tmp_dir = Path(tmp)
+
+        # 3. 逐镜处理（所见即所得，绝不丢弃已有分镜图）
+        for idx, shot in enumerate(storyboard.shots):
+            _report(
+                0.08 + 0.72 * (idx / max(1, total_shots)),
+                f"正在处理第 {idx + 1}/{total_shots} 镜（shot_id={shot.shot_id}）...",
+            )
+
+            # 3a. 画面准备
+            shot_img_path: Path | None = None
+            if shot.image_path:
+                cand = Path(shot.image_path)
+                if cand.is_file():
+                    shot_img_path = cand
+
+            if shot_img_path is None and image_gen is not None:
+                try:
+                    gen_img = image_gen.generate(shot.visual_prompt)
+                    if isinstance(gen_img, Image.Image):
+                        saved_img = storyboard_shot_image_path(
+                            novel_dir, chapter_num, shot.shot_id
+                        )
+                        saved_img.parent.mkdir(parents=True, exist_ok=True)
+                        gen_img.convert("RGB").save(saved_img, format="PNG")
+                        shot.image_path = str(saved_img)
+                        shot_img_path = saved_img
+                    elif isinstance(gen_img, (str, Path)) and Path(gen_img).is_file():
+                        shot.image_path = str(gen_img)
+                        shot_img_path = Path(gen_img)
+                except Exception as exc:
+                    log.warning(
+                        "分镜 shot_id=%d 自动补图失败，降级使用内置电影分镜卡: %s",
+                        shot.shot_id,
+                        exc,
+                    )
+
+            if shot_img_path is None:
+                card_path = tmp_dir / f"placeholder_shot_{shot.shot_id:02d}.png"
+                shot_img_path = _render_placeholder_card(
+                    shot,
+                    card_path,
+                    resolution=resolution,
+                )
+
+            # 3b. 逐镜配音（音画严格同步）
+            shot_audio_wav, clip_dur = _synthesize_shot_audio(
+                shot,
+                characters,
+                novel_id=storyboard.novel_id,
+                chapter_num=chapter_num,
+                title=storyboard.title,
+                use_multi_role_audio=use_multi_role_audio,
+                decision_gate=decision_gate,
+                tts_fn=tts_fn,
+                tmp_dir=tmp_dir,
+                shot_idx=idx,
+            )
+
+            # 3c. 单镜视频片段（动静路由）
+            clip_mp4 = tmp_dir / f"clip_{idx:03d}.mp4"
+            rendered_as_ai = False
+            if shot.asset_mode == "ai_video" and use_ai_video and video_gen is not None:
+                try:
+                    raw_ai_video = _call_video_generator(
+                        video_gen,
+                        shot.visual_prompt,
+                        shot_img_path,
+                        clip_dur,
+                    )
+                    if raw_ai_video is not None and raw_ai_video.is_file():
+                        _render_ai_video_clip(
+                            raw_ai_video,
+                            shot_audio_wav,
+                            clip_mp4,
+                            duration_sec=clip_dur,
+                            resolution=resolution,
+                            fps=fps,
+                        )
+                        rendered_as_ai = True
+                        ai_video_shots += 1
+                except Exception as exc:
+                    log.warning(
+                        "分镜 shot_id=%d AI 视频生成失败，自动降级为 Ken Burns 运镜: %s",
+                        shot.shot_id,
+                        exc,
+                    )
+
+            if not rendered_as_ai:
+                _render_ken_burns_clip(
+                    shot_img_path,
+                    shot_audio_wav,
+                    clip_mp4,
+                    shot_id=shot.shot_id,
+                    duration_sec=clip_dur,
+                    resolution=resolution,
+                    fps=fps,
+                )
+                static_shots += 1
+
+            clip_paths.append(clip_mp4)
+            srt_entries.append((cursor_sec, cursor_sec + clip_dur, shot.narration))
+            cursor_sec += clip_dur
+
+        # 4. 整章拼接 + SRT 字幕生成 + 可选 BGM 混音
+        _report(0.85, "正在拼接全章漫剧成片与生成字幕...")
+        srt_content = _build_srt_content(srt_entries)
+        _atomic_write_text(out_srt, srt_content)
+
+        concat_list = tmp_dir / "concat_clips.txt"
+        concat_list.write_text(
+            "\n".join(f"file '{_escape_concat_path(p)}'" for p in clip_paths) + "\n",
+            encoding="utf-8",
+        )
+
+        tmp_final_mp4 = out_video.with_suffix(".tmp.mp4")
+        valid_bgm = Path(bgm_path) if bgm_path else None
+        if valid_bgm is not None and valid_bgm.is_file():
+            vol = max(0.0, min(1.0, float(bgm_volume)))
+            _run_ffmpeg(
+                [
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_list),
+                    "-stream_loop",
+                    "-1",
+                    "-i",
+                    str(valid_bgm),
+                    "-filter_complex",
+                    (
+                        f"[1:a]volume={vol:.3f},aresample=44100,aformat=channel_layouts=stereo[bgm];"
+                        "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+                    ),
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "[aout]",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-b:a",
+                    "128k",
+                    "-movflags",
+                    "+faststart",
+                    str(tmp_final_mp4),
+                ]
+            )
+        else:
+            _run_ffmpeg(
+                [
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_list),
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    str(tmp_final_mp4),
+                ]
+            )
+
+        os.replace(tmp_final_mp4, out_video)
+
+    final_dur = _probe_duration(out_video)
+    if final_dur <= 0:
+        final_dur = cursor_sec
+    size_bytes = out_video.stat().st_size if out_video.exists() else 0
+
+    # 更新分镜 JSON 的 video_path 并落盘
+    storyboard.video_path = str(out_video)
+    save_storyboard(novel_dir, storyboard)
+    _report(1.0, "有声漫剧成片合成完成")
+
+    return {
+        "video_path": str(out_video),
+        "srt_path": str(out_srt),
+        "shot_count": total_shots,
+        "duration_sec": round(final_dur, 2),
+        "size_bytes": size_bytes,
+        "used_multi_role_audio": bool(use_multi_role_audio),
+        "ai_video_shots": ai_video_shots,
+        "static_shots": static_shots,
+    }
+
+
+__all__ = [
+    "_render_placeholder_card",
+    "render_storyboard_to_video",
+    "storyboard_subtitle_path",
+    "storyboard_video_path",
+]

@@ -22,6 +22,12 @@ import {
   Lock,
   ExternalLink,
   Wand2,
+  Download,
+  FileText,
+  Clock,
+  HardDrive,
+  Film as FilmIcon,
+  PlayCircle,
 } from "lucide-react";
 
 const API_BASE =
@@ -86,6 +92,13 @@ interface StoryboardApiResponse {
   character_anchors?: StoryboardData["character_anchors"];
   style?: string;
   art_style?: string;
+  has_video?: boolean;
+  video_url?: string | null;
+  has_subtitle?: boolean;
+  subtitle_url?: string | null;
+  shot_count?: number;
+  duration_sec?: number;
+  size_bytes?: number;
   [key: string]: unknown;
 }
 
@@ -93,7 +106,49 @@ interface RenderTaskResponse {
   task_id?: string;
   status?: string;
   message?: string;
+  video_url?: string | null;
+  subtitle_url?: string | null;
+  shot_count?: number;
+  duration_sec?: number;
+  size_bytes?: number;
   [key: string]: unknown;
+}
+
+interface RenderedVideoMeta {
+  shotCount?: number;
+  durationSec?: number;
+  sizeBytes?: number;
+}
+
+const RENDER_TIMEOUT_MS = 180_000;
+
+function resolveMediaUrl(url: string | null | undefined, ts?: number): string {
+  if (!url) return "";
+  const full = /^https?:\/\//i.test(url) ? url : `${API_BASE}${url}`;
+  if (!ts) return full;
+  const sep = full.includes("?") ? "&" : "?";
+  return `${full}${sep}t=${ts}`;
+}
+
+function formatDurationSec(sec?: number): string {
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return "--";
+  if (sec < 60) return `${sec.toFixed(1)} 秒`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${mins} 分 ${rem} 秒`;
+}
+
+function formatFileSize(bytes?: number): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+    return "--";
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
 }
 
 const SHOT_COUNT_OPTIONS = [6, 8, 10, 12] as const;
@@ -263,10 +318,18 @@ export function StoryboardStudioDrawer({
   const [imgErrorMap, setImgErrorMap] = useState<Record<string, boolean>>({});
 
   const [renderTaskId, setRenderTaskId] = useState<string | null>(null);
+  const [useMultiRoleAudio, setUseMultiRoleAudio] = useState<boolean>(true);
+  const [useAiVideo, setUseAiVideo] = useState<boolean>(false);
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [subtitleUrl, setSubtitleUrl] = useState<string | null>(null);
+  const [videoTs, setVideoTs] = useState<number>(() => Date.now());
+  const [videoMeta, setVideoMeta] = useState<RenderedVideoMeta>({});
+
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const renderAbortRef = useRef<AbortController | null>(null);
 
   const safeId = useMemo(() => encodeURIComponent(novelId), [novelId]);
   const basePath = useMemo(
@@ -291,6 +354,9 @@ export function StoryboardStudioDrawer({
       if (res.status === 404) {
         if (!controller.signal.aborted) {
           setStoryboard(null);
+          setVideoUrl(null);
+          setSubtitleUrl(null);
+          setVideoMeta({});
           setDirty(false);
         }
         return;
@@ -304,6 +370,32 @@ export function StoryboardStudioDrawer({
         setStoryboard(sb);
         setDirty(false);
         setImgErrorMap({});
+        if (json.has_video && json.video_url) {
+          setVideoUrl(json.video_url);
+          setVideoTs(Date.now());
+        } else if (json.video_url) {
+          setVideoUrl(json.video_url);
+          setVideoTs(Date.now());
+        } else {
+          setVideoUrl(null);
+        }
+        if (json.has_subtitle && json.subtitle_url) {
+          setSubtitleUrl(json.subtitle_url);
+        } else if (json.subtitle_url) {
+          setSubtitleUrl(json.subtitle_url);
+        } else {
+          setSubtitleUrl(null);
+        }
+        setVideoMeta({
+          shotCount:
+            typeof json.shot_count === "number" ? json.shot_count : undefined,
+          durationSec:
+            typeof json.duration_sec === "number"
+              ? json.duration_sec
+              : undefined,
+          sizeBytes:
+            typeof json.size_bytes === "number" ? json.size_bytes : undefined,
+        });
         if (sb?.style || sb?.art_style) {
           setArtStyle(String(sb.style ?? sb.art_style));
         }
@@ -339,6 +431,7 @@ export function StoryboardStudioDrawer({
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       abortRef.current?.abort();
+      renderAbortRef.current?.abort();
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [open, loadStoryboard, onClose]);
@@ -436,36 +529,79 @@ export function StoryboardStudioDrawer({
     setRendering(true);
     setError(null);
     setNotice(null);
+    setRenderTaskId(null);
+
+    renderAbortRef.current?.abort();
+    const controller = new AbortController();
+    renderAbortRef.current = controller;
+    const timeoutId = window.setTimeout(() => {
+      controller.abort();
+    }, RENDER_TIMEOUT_MS);
+
     try {
       // Auto-save unsaved edits before submitting render task
       if (dirty) {
         const savedOk = await handleSaveStoryboard();
         if (!savedOk) {
-          setRendering(false);
           return;
         }
       }
       const res = await fetch(`${basePath}/render`, {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
           ...getStoredApiKeysHeader(),
         },
         body: JSON.stringify({
-          storyboard,
-          style: artStyle.trim() || storyboard.style || "国风仙侠电影感",
+          use_multi_role_audio: useMultiRoleAudio,
+          use_ai_video: useAiVideo,
+          async_mode: false,
         }),
       });
       if (!res.ok) {
         throw new Error(await extractErrorDetail(res));
       }
       const json = (await res.json()) as RenderTaskResponse;
-      const taskId = json.task_id ? String(json.task_id) : "已加入队列";
-      setRenderTaskId(taskId);
-      setNotice(`竖屏漫剧 MP4 合成任务已提交（任务 ID：${taskId}）。`);
+      if (json.video_url) {
+        setVideoUrl(json.video_url);
+        setSubtitleUrl(json.subtitle_url ?? null);
+        setVideoMeta({
+          shotCount:
+            typeof json.shot_count === "number"
+              ? json.shot_count
+              : storyboard.shots.length,
+          durationSec:
+            typeof json.duration_sec === "number"
+              ? json.duration_sec
+              : undefined,
+          sizeBytes:
+            typeof json.size_bytes === "number" ? json.size_bytes : undefined,
+        });
+        setVideoTs(Date.now());
+        setRenderTaskId(null);
+        setNotice(
+          `竖屏漫剧 MP4 合成完成（共 ${json.shot_count ?? storyboard.shots.length} 镜${
+            typeof json.duration_sec === "number"
+              ? ` · ${formatDurationSec(json.duration_sec)}`
+              : ""
+          }），已在顶部播放器就绪！`
+        );
+      } else if (json.status === "queued" || json.task_id) {
+        const taskId = json.task_id ? String(json.task_id) : "已加入队列";
+        setRenderTaskId(taskId);
+        setNotice(`竖屏漫剧 MP4 合成任务已排队（任务 ID：${taskId}）。`);
+      } else {
+        setNotice(json.message || "竖屏漫剧 MP4 合成请求已完成。");
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "提交竖屏漫剧合成任务失败");
+      if (e instanceof DOMException && e.name === "AbortError") {
+        setError("视频合成等待超时（180s），请稍后刷新查看或重试。");
+      } else {
+        setError(e instanceof Error ? e.message : "提交竖屏漫剧合成任务失败");
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setRendering(false);
     }
   };
@@ -768,8 +904,41 @@ export function StoryboardStudioDrawer({
               ) : (
                 <Film className="h-3.5 w-3.5" />
               )}
-              {rendering ? "正在提交合成任务..." : "一键合成竖屏漫剧 MP4"}
+              {rendering ? "正在合成竖屏 MP4..." : "一键合成竖屏漫剧 MP4"}
             </button>
+          </div>
+
+          {/* Render Options Strip */}
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-slate-200/80 bg-white/80 px-3 py-2 text-xs">
+            <span className="text-[11px] font-semibold text-slate-500">
+              合成选项
+            </span>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink select-none">
+              <input
+                type="checkbox"
+                checked={useMultiRoleAudio}
+                onChange={(e) => setUseMultiRoleAudio(e.target.checked)}
+                disabled={rendering}
+                className="h-3.5 w-3.5 rounded border-slate-300 accent-accent"
+              />
+              <span className="font-medium">🎙️ 融合多角色情绪配音</span>
+              <span className="hidden text-[11px] text-slate-400 sm:inline">
+                （复用广播剧引擎）
+              </span>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink select-none">
+              <input
+                type="checkbox"
+                checked={useAiVideo}
+                onChange={(e) => setUseAiVideo(e.target.checked)}
+                disabled={rendering}
+                className="h-3.5 w-3.5 rounded border-slate-300 accent-highlight"
+              />
+              <span className="font-medium">🎬 高燃镜调 AI 视频</span>
+              <span className="hidden text-[11px] text-slate-400 sm:inline">
+                （未勾选走免费 Ken Burns）
+              </span>
+            </label>
           </div>
 
           {/* Render Task Submitted Callout */}
@@ -811,6 +980,106 @@ export function StoryboardStudioDrawer({
               <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
               <div className="flex-1 leading-relaxed">{notice}</div>
             </div>
+          )}
+
+          {/* Rendered Vertical Comic Video Preview Bar */}
+          {videoUrl && (
+            <section className="rounded-2xl border border-accent/25 bg-gradient-to-br from-paper/70 via-white to-shell/60 p-4 shadow-sm">
+              <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+                <div className="flex shrink-0 justify-center sm:justify-start">
+                  <video
+                    key={`${videoUrl}-${videoTs}`}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    src={resolveMediaUrl(videoUrl, videoTs)}
+                    className="max-h-72 rounded-xl bg-black shadow-md ring-1 ring-slate-200"
+                  />
+                </div>
+
+                <div className="flex min-w-0 flex-1 flex-col justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                        <PlayCircle className="h-3.5 w-3.5" />
+                        成品有声漫剧已就绪
+                      </span>
+                      <span className="rounded-full bg-shell px-2 py-0.5 text-[11px] text-slate-600">
+                        9:16 竖屏 MP4
+                      </span>
+                    </div>
+                    <h3 className="mt-2 text-sm font-semibold text-ink">
+                      第 {chapterNum} 章成片预览
+                      {chapterTitle ? ` · ${chapterTitle}` : ""}
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      所见即所得直接试看当前分镜成片，支持修改分镜后重新一键覆盖合成。
+                    </p>
+                  </div>
+
+                  {/* Metadata Chips */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="rounded-xl border border-slate-200/80 bg-white px-3 py-2">
+                      <div className="flex items-center gap-1 text-[11px] text-slate-500">
+                        <Clock className="h-3 w-3 text-accent" />
+                        <span>成片时长</span>
+                      </div>
+                      <p className="mt-0.5 text-xs font-semibold text-ink">
+                        {formatDurationSec(videoMeta.durationSec)}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-200/80 bg-white px-3 py-2">
+                      <div className="flex items-center gap-1 text-[11px] text-slate-500">
+                        <FilmIcon className="h-3 w-3 text-accent" />
+                        <span>合成镜数</span>
+                      </div>
+                      <p className="mt-0.5 text-xs font-semibold text-ink">
+                        {videoMeta.shotCount != null
+                          ? `${videoMeta.shotCount} 镜`
+                          : shots.length > 0
+                            ? `${shots.length} 镜`
+                            : "--"}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-200/80 bg-white px-3 py-2">
+                      <div className="flex items-center gap-1 text-[11px] text-slate-500">
+                        <HardDrive className="h-3 w-3 text-accent" />
+                        <span>文件大小</span>
+                      </div>
+                      <p className="mt-0.5 text-xs font-semibold text-ink">
+                        {formatFileSize(videoMeta.sizeBytes)}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Download Actions */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <a
+                      href={resolveMediaUrl(videoUrl)}
+                      download={`chapter_${chapterNum}_comic.mp4`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-accent/90"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      下载 MP4
+                    </a>
+                    {subtitleUrl && (
+                      <a
+                        href={resolveMediaUrl(subtitleUrl)}
+                        download={`chapter_${chapterNum}_comic.srt`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-ink transition hover:bg-shell"
+                      >
+                        <FileText className="h-3.5 w-3.5 text-accent" />
+                        下载 SRT 字幕
+                      </a>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </section>
           )}
 
           {/* Initial Loading State */}

@@ -85,6 +85,8 @@ def _dispatch(task_type: TaskType, params: dict, progress_cb) -> dict:
         return _run_director_generate(params, progress_cb)
     elif task_type == TaskType.video_generate:
         return _run_video_generate(params, progress_cb)
+    elif task_type == TaskType.storyboard_render:
+        return _run_storyboard_render(params, progress_cb)
     elif task_type == TaskType.ppt_generate:
         return _run_ppt_generate(params, progress_cb)
     elif task_type == TaskType.ppt_outline:
@@ -255,6 +257,47 @@ def _run_video_generate(params: dict, progress_cb) -> dict:
     if isinstance(output, dict):
         return output
     return {"output": str(output)} if output else {}
+
+
+def _run_storyboard_render(params: dict, progress_cb) -> dict:
+    """Worker: 所见即所得合成章节有声漫剧 MP4 + SRT。"""
+    from src.video.d1_vision_qc import load_default_decision_gate
+    from src.video.storyboard_renderer import render_storyboard_to_video
+
+    novel_id = params["novel_id"]
+    chapter_num = int(params["chapter_number"])
+    workspace = params.get("workspace", "workspace")
+    novel_dir = Path(params.get("novel_dir") or (Path(workspace) / "novels" / novel_id))
+
+    use_ai_video = bool(params.get("use_ai_video", False))
+    video_gen = None
+    if use_ai_video:
+        try:
+            from src.config_manager import load_config
+            from src.videogen.video_generator import create_video_generator
+
+            cfg = load_config()
+            vg_cfg = cfg.get("videogen") or {}
+            if vg_cfg:
+                video_gen = create_video_generator(vg_cfg)
+        except Exception as exc:
+            log.warning("初始化 AI 视频后端失败，将自动降级为 Ken Burns: %s", exc)
+
+    gate = load_default_decision_gate()
+    result = render_storyboard_to_video(
+        novel_dir,
+        chapter_num,
+        use_multi_role_audio=bool(params.get("use_multi_role_audio", True)),
+        use_ai_video=use_ai_video,
+        decision_gate=gate,
+        video_gen=video_gen,
+        bgm_path=params.get("bgm_path"),
+        bgm_volume=float(params.get("bgm_volume", 0.12)),
+        progress_callback=progress_cb,
+    )
+    result["video_url"] = f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/video"
+    result["subtitle_url"] = f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/subtitle"
+    return result
 
 
 def _run_ppt_generate(params: dict, progress_cb) -> dict:

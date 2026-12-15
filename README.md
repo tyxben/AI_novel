@@ -41,8 +41,8 @@
 - **小说章节一键转广播剧（`src/tts/audio_drama.py`）** — 自动将章节切分为旁白与对白句，调用 `LiquidAI/d1-2B` 并发标注每句的**说话人归属 + 6 种情绪语气**（暴怒/嘲讽/恐惧/悲伤/兴奋/平静；离线时平滑降级中文规则）
 - **多音色自动配音 & FFmpeg 混音** — 按角色画像自动分配 8 组微软中文神经音色（`edge-tts`）与情绪语速/音调韵律，支持前端可视化微调台本与配音表，换人自动插静音并支持 BGM 混音导出 MP3
 
-### 小说 → 推文漫剧一键联动 & `d1-2B` 免费视觉质检 `NEW`
-- **角色定妆锚定 + 交互式分镜台（`src/video/novel_to_storyboard.py`）** — 直接从 `novel.json` 抽取本章出场角色的外貌设定生成**跨镜定妆锚点**，结合 `ChapterHandoff` 高能钩子生成可编辑 9:16 分镜表；支持单镜重绘、改词、动静切换并一键提交竖屏 MP4 渲染
+### 小说 → 推文漫剧一键联动 & 有声漫剧直出成片 `NEW`
+- **所见即所得有声漫剧闭环（`src/video/novel_to_storyboard.py` + `src/video/storyboard_renderer.py`）** — 直接从 `novel.json` 抽取本章出场角色外貌生成**跨镜定妆锚点**，生成可编辑 9:16 分镜表；渲染时直接复用分镜图（无图自动生成电影风暗色分镜卡）+ `static_ken_burns`/`ai_video` 动静路由 + **多角色情绪配音** + 自动时间轴 SRT 字幕，一键合成 H.264/AAC 竖屏 MP4 并在前端抽屉内置 `<video>` 试看与下载
 - **本地 `d1-2B` 免费视觉质检 + 动静成本路由（`src/video/d1_vision_qc.py`）** — 利用 `LiquidAI/d1-2B`（`LFM3-VL-2B` 原生视觉能力）单次前向审查分镜图的人物崩坏/图文一致/乱码文字/构图质感，替代昂贵的云端 Vision API；并按镜头动态自动决策免费 `static_ken_burns` 还是 `ai_video`
 
 ### 短视频制作
@@ -54,9 +54,11 @@
 - **Agent 智能模式** — LangGraph 5 Agent 编排（导演/内容分析/美术总监/配音导演/剪辑师），自动质量评估与重试
 - **省钱模式** — 规则替代 LLM，跳过质量检查，成本降低约 40%
 
-### AI PPT 生成 `NEW`
+### AI PPT 生成 & 小说 IP 路演 Deck `NEW`
 - **9 阶段演示文稿管线（`src/ppt/`）** — 支持从主题或长文档出发，自动完成文档分析 → 内容提取与扩充 → 演示策略与叙事设计 → 可编辑大纲 → 逐页内容创作 → 视觉编排与 AI 配图 → HTML 实时预览 → `.pptx` 导出与质量检查
-- **独立 Web 工作台** — 在 `/ppt` 页面支持交互式编辑大纲、主题切换、HTML 预览与一键导出
+- **小说一键生成 IP 路演提案 PPT（`src/ppt/novel_ip_deck.py`）** — 直接读取 `novel.json` 与样章正文，1 秒内零额外 LLM 成本生成 10 页影视/出版商业提案 `.pptx`（4 套商业配色主题，与 `/ppt` 工作台无缝打通）
+- **`d1-2B` 视觉排版质检 & 反 AI 空话精修（`src/ppt/d1_layout_qc.py`）** — 0.1ms 检测中文 PPT 高频 AI 废话与单页字数/要点溢出，并支持用本地 `LiquidAI/d1-2B` 直看幻灯片截图审查文字溢出、留白失衡与层级清晰度
+- **独立 Web 工作台** — 在小说页「📊 IP 提案 PPT」抽屉与 `/ppt` 详情页支持一键生成、质检、HTML 预览与 `.pptx` 下载
 
 ### 平台能力
 - **Web UI** — Next.js + FastAPI 创作平台（小说工作台 + 编剧室监控抽屉 / 视频工作台 / PPT 工作台 / Prompt 管理 / 任务中心 / 设置中心）
@@ -845,7 +847,9 @@ elif backend == "xxx":
 
 ## 更新计划
 
-**已完成（v3.1 / v3.0 — 2026-12）：**
+**已完成（v3.2 / v3.1 / v3.0 — 2026-12）：**
+- [x] **所见即所得有声漫剧成片闭环** — `src/video/storyboard_renderer.py` 直接消费分镜图 + 动静路由 + 多角色情绪配音 + SRT 字幕合成 9:16 H.264/AAC MP4，前端分镜台内置 `<video>` 试看与 MP4/SRT 下载
+- [x] **PPT 工坊 `d1-2B` 视觉排版质检 + 小说 IP 路演提案 Deck** — `src/ppt/d1_layout_qc.py` 反 AI 空话/溢出与原生多模态视觉审查 + `src/ppt/novel_ip_deck.py` 一键出 10 页商业提案 `.pptx` + 小说页「📊 IP 提案 PPT」抽屉与 `/ppt/[id]` 质检面板
 - [x] **多角色广播剧工坊 + `d1-2B` 小说深度接线** — `src/tts/audio_drama.py` 多角色台本解析/音色分配/情绪韵律/FFmpeg 混音 + 小说工作台「🎧 广播剧」抽屉；`agent_chat` 百毫秒意图路由 + `state_writeback` 角色生死/立场/伤势交叉核验
 - [x] **小说 → 推文漫剧一键联动 + `d1-2B` 免费视觉质检** — `src/video/novel_to_storyboard.py` 跨镜角色定妆锚点与交互式分镜台 + `src/video/d1_vision_qc.py` 原生多模态免费画质审查与动静成本路由 + 小说工作台「🎬 漫剧分镜」抽屉
 - [x] **自然活人语感与反 AI 味精修** — 整治 AI 极简否定排比与五字冷硬金句体，内置 0.1ms `detect_ai_minimalist_tics` 嗅探器并重平衡体裁预设
@@ -858,8 +862,7 @@ elif backend == "xxx":
 - [x] **短视频 & AI 导演 & Web UI** — 经典/Agent/AI 导演三模式 + 可灵/即梦/MiniMax/Sora 动态视频 + Next.js/FastAPI 一站式创作平台 + FastMCP Server
 
 **计划中：**
-- [ ] **PPT 工坊接入 `d1-2B` 视觉排版质检 & 小说 IP 提案 Deck** — 用本地多模态小模型自动审查每页 HTML 渲染图溢出/留白，并支持从 `novel.json` 一键生成影视/出版路演 PPT
-- [ ] **短剧剧本 / 深度自媒体长文 / 播客逐字稿模式** — 横向复用 Writers' Room 反 AI 味底座
+- [ ] **短剧剧本 / 深度自媒体长文 / 播客逐字稿模式** — 横向复用 Writers' Room 反 AI 味底座与多角色音频/漫剧引擎
 - [ ] **互动式文字冒险 / 视觉小说（AVG）导出** — 将小说世界观、角色状态与知识图谱一键导出为可玩的分支互动剧
 - [ ] **Web UI 三段式立项适配** — 在 Web 端补齐与 MCP/CLI 对齐的 `propose / accept / regenerate` 交互体验
 

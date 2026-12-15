@@ -13,6 +13,7 @@ class TaskType(str, enum.Enum):
     novel_polish = "novel_polish"
     novel_feedback = "novel_feedback"
     video_generate = "video_generate"
+    storyboard_render = "storyboard_render"
     director_generate = "director_generate"
     ppt_generate = "ppt_generate"
     ppt_outline = "ppt_outline"

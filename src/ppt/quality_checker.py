@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 from copy import deepcopy
+from pathlib import Path
+from typing import Any, Sequence
 
 from src.ppt.models import (
     LayoutType,
@@ -98,6 +100,27 @@ class QualityChecker:
             issues=issues,
             score=round(score, 1),
             summary=summary,
+        )
+
+    def check_with_d1_layout(
+        self,
+        slides: Sequence[SlideSpec | dict[str, Any]],
+        slide_images: Sequence[str | Path] | None = None,
+        decision_gate: Any | None = None,
+        *,
+        pass_threshold: float = 6.8,
+    ) -> dict[str, Any]:
+        """委托 ``run_ppt_layout_qc`` 执行反 AI 空话规则与可选 ``d1-2B`` 视觉排版质检。
+
+        保持现有 ``check()`` 与 ``fix()`` 签名及返回值 100% 向后兼容。
+        """
+        from src.ppt.d1_layout_qc import run_ppt_layout_qc
+
+        return run_ppt_layout_qc(
+            slides,  # type: ignore[arg-type]
+            slide_images=slide_images,
+            decision_gate=decision_gate,
+            pass_threshold=pass_threshold,
         )
 
     def fix(
