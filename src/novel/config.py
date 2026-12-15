@@ -202,55 +202,78 @@ class ImportConfig(BaseModel):
 
 
 class DecisionGateConfig(BaseModel):
-    """System One 轻量决策模型（Jev 范式）配置"""
+    """System One 原生决策模型（Jev 范式，如 LiquidAI/d1-2B 或 /v1/systemone）配置"""
 
-    enabled: bool = Field(False, description="是否启用本地/轻量 System One 决策门控")
-    backend: Literal["local_hf", "openai_logprobs"] = Field(
-        "local_hf",
-        description="决策后端：local_hf（进程内 PyTorch/MPS）或 openai_logprobs（Ollama/vLLM）",
+    enabled: bool = Field(False, description="是否启用原生 System One 决策模型")
+    backend: Literal["local_d1", "system_one_http"] = Field(
+        "local_d1",
+        description=(
+            "决策后端：local_d1（本机原生 LiquidAI/d1-2B，单次前向多问并发）"
+            "或 system_one_http（标准 /v1/systemone 协议，如 Ollama clef-flash / Jev API）"
+        ),
     )
     model: str = Field(
-        "Qwen/Qwen3-4B",
-        description="开源决策小模型名称或本地目录（效果优先推荐 Qwen/Qwen3-4B，极轻量备选 Qwen/Qwen3-1.7B）",
+        "LiquidAI/d1-2B",
+        description="原生开源决策模型名称或本地目录（推荐 LiquidAI/d1-2B 或 Ollama clef-flash）",
     )
-    device: str = Field("auto", description="local_hf 推理设备：auto / mps / cuda / cpu")
+    device: str = Field("auto", description="local_d1 推理设备：auto / mps / cuda / cpu")
     base_url: str = Field(
-        "http://localhost:11434/v1",
-        description="openai_logprobs 后端地址",
+        "http://localhost:11434/v1/systemone",
+        description="system_one_http 后端完整地址（默认 Ollama /v1/systemone）",
     )
-    api_key: str = Field("ollama", description="openai_logprobs 后端密钥")
+    api_key: str = Field("", description="system_one_http 后端密钥（本地 Ollama 留空即可）")
     pass_threshold: float = Field(
-        0.85, ge=0.5, le=0.99, description="高置信放行阈值（效果优先默认 0.85，极严放行杜绝漏判）"
+        0.75,
+        ge=0.5,
+        le=0.99,
+        description="原生校准概率放行阈值（d1-2B 校准概率平滑，推荐 0.75）",
     )
     fail_threshold: float = Field(
-        0.40, ge=0.01, le=0.5, description="高置信拦截阈值（≤ 此值判定不合格）"
+        0.40,
+        ge=0.01,
+        le=0.5,
+        description="高置信拦截阈值（≤ 此值判定不合格）",
     )
     allow_fast_skip_review: bool = Field(
         False,
         description=(
-            "是否允许 System One 全项高置信时直接免调 System Two 终审。"
-            "效果优先默认 False：System One 始终充当副主编雷达，向大模型注入重点深查区，不跳过终审。"
+            "是否允许 System One 全项高置信通过时跳过 System Two 大模型终审。"
+            "效果优先默认 False：System One 负责客观事实/结构雷达 + 重点核查区注入，不跳过终审。"
         ),
     )
-    reranker_model: str | None = Field(
-        None,
-        description="可选专职判别小模型（如 Qwen/Qwen3-Reranker-0.6B），用于里程碑/任务书/事实核对",
-    )
-    debiased: bool = Field(
-        True, description="是否启用正反选项对称去偏（Order-Swap Calibration）"
-    )
     max_context_chars: int = Field(
-        4000, ge=500, le=16000, description="前缀上下文最大字符数"
+        8000,
+        ge=500,
+        le=64000,
+        description="单次前向传入的最大文本字符数（d1-2B 支持 128K 上下文，可直吞整章）",
     )
     enable_line_edit_gate: bool = Field(
-        True, description="是否启用 LineEditor 前置门控（初稿达标时跳过精修）"
+        True, description="是否启用 LineEditor 前置门控（0.1ms AI 味嗅探 + 原生口语/电报体探针）"
     )
     enable_reviewer_prescreen: bool = Field(
-        True, description="是否启用 Reviewer 11 项 Checklist 两级联审"
+        True, description="是否启用 Reviewer 整章单次前向并发预筛"
     )
     enable_milestone_gate: bool = Field(
         True, description="是否启用 MilestoneTracker 语义完成度核对"
     )
+
+    @classmethod
+    def _normalize_legacy_backend(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in {"local_hf", "local"}:
+                return "local_d1"
+            if low in {"openai_logprobs", "http", "ollama"}:
+                return "system_one_http"
+        return value
+
+    model_config = {"extra": "ignore"}
+
+    def __init__(self, **data: Any) -> None:
+        if "backend" in data:
+            data = dict(data)
+            data["backend"] = self._normalize_legacy_backend(data["backend"])
+        super().__init__(**data)
 
 
 class NovelConfig(BaseModel):

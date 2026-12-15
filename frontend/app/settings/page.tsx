@@ -277,11 +277,11 @@ export default function SettingsPage() {
   const [videoBackend, setVideoBackend] = useState("none");
   const [workers, setWorkers] = useState(1);
 
-  // System One DecisionGate (Jev micro-slice radar)
+  // System One DecisionGate (Native Jev / LiquidAI d1-2B)
   const [dgEnabled, setDgEnabled] = useState(false);
-  const [dgBackend, setDgBackend] = useState<"local_hf" | "openai_logprobs">("local_hf");
-  const [dgModel, setDgModel] = useState("Qwen/Qwen3-4B");
-  const [dgBaseUrl, setDgBaseUrl] = useState("http://localhost:11434/v1");
+  const [dgBackend, setDgBackend] = useState<"local_d1" | "system_one_http">("local_d1");
+  const [dgModel, setDgModel] = useState("LiquidAI/d1-2B");
+  const [dgBaseUrl, setDgBaseUrl] = useState("http://localhost:11434/v1/systemone");
   const [dgPolicy, setDgPolicy] = useState<"quality_first" | "fast_skip">("quality_first");
   const [dgProbe, setDgProbe] = useState<DecisionGateProbe | null>(null);
   const [dgProbing, setDgProbing] = useState(false);
@@ -507,16 +507,18 @@ export default function SettingsPage() {
       const cur = data.current_config;
       if (cur && typeof cur.enabled === "boolean") {
         setDgEnabled(cur.enabled);
-        if (cur.backend === "openai_logprobs" || cur.backend === "local_hf") {
-          setDgBackend(cur.backend);
+        if (cur.backend === "system_one_http" || cur.backend === "openai_logprobs") {
+          setDgBackend("system_one_http");
+        } else if (cur.backend === "local_d1" || cur.backend === "local_hf") {
+          setDgBackend("local_d1");
         }
         if (cur.model) setDgModel(cur.model);
         if (cur.base_url) setDgBaseUrl(cur.base_url);
         setDgPolicy(cur.allow_fast_skip_review ? "fast_skip" : "quality_first");
       } else if (data.recommendation) {
         if (
-          data.recommendation.backend === "openai_logprobs" ||
-          data.recommendation.backend === "local_hf"
+          data.recommendation.backend === "system_one_http" ||
+          data.recommendation.backend === "local_d1"
         ) {
           setDgBackend(data.recommendation.backend);
         }
@@ -535,9 +537,9 @@ export default function SettingsPage() {
       const dgPayload = {
         enabled: dgEnabled,
         backend: dgBackend,
-        model: dgModel.trim() || "Qwen/Qwen3-4B",
-        base_url: dgBaseUrl.trim() || "http://localhost:11434/v1",
-        pass_threshold: dgPolicy === "quality_first" ? 0.85 : 0.78,
+        model: dgModel.trim() || "LiquidAI/d1-2B",
+        base_url: dgBaseUrl.trim() || "http://localhost:11434/v1/systemone",
+        pass_threshold: dgPolicy === "quality_first" ? 0.75 : 0.70,
         fail_threshold: 0.4,
         allow_fast_skip_review: dgPolicy === "fast_skip",
       };
@@ -568,9 +570,9 @@ export default function SettingsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           backend: dgBackend,
-          model: dgModel.trim() || "Qwen/Qwen3-4B",
-          base_url: dgBaseUrl.trim() || "http://localhost:11434/v1",
-          pass_threshold: dgPolicy === "quality_first" ? 0.85 : 0.78,
+          model: dgModel.trim() || "LiquidAI/d1-2B",
+          base_url: dgBaseUrl.trim() || "http://localhost:11434/v1/systemone",
+          pass_threshold: dgPolicy === "quality_first" ? 0.75 : 0.70,
           allow_fast_skip_review: dgPolicy === "fast_skip",
         }),
         signal: AbortSignal.timeout(45000),
@@ -616,10 +618,10 @@ export default function SettingsPage() {
           </div>
         </Panel>
 
-        {/* System One DecisionGate (Jev Micro-Slice Radar) */}
+        {/* System One DecisionGate (Native Jev / LiquidAI d1-2B) */}
         <Panel
-          title="System One 副主编小模型（真·Jev 微切片雷达）"
-          description="用本地或轻量开源小模型（如 Qwen3-4B）在百毫秒内完成开写前防撞梗、精准段落定位、人设 OOC 初筛与否定陷阱里程碑核对；未启用或离线时自动无感降级。"
+          title="System One 原生决策模型（真·Jev 范式 · LiquidAI/d1-2B）"
+          description="原生非自回归决策模型（默认 LiquidAI/d1-2B，3.6GB），单次前向并行输出校准概率（零输出 token，60–90ms 短判定 / 1.4s 整章 10 问并发），负责防撞梗、否定陷阱里程碑核对、角色状态体检与审稿路由；未启用或离线时自动无感降级。"
         >
           <div className="space-y-4">
             {/* Hardware & Environment Probe Banner */}
@@ -676,7 +678,7 @@ export default function SettingsPage() {
                         key={m.path}
                         type="button"
                         onClick={() => {
-                          setDgBackend("local_hf");
+                          setDgBackend("local_d1");
                           setDgModel(m.model_id);
                           setDgEnabled(true);
                         }}
@@ -690,8 +692,8 @@ export default function SettingsPage() {
                       key={om}
                       type="button"
                       onClick={() => {
-                        setDgBackend("openai_logprobs");
-                        setDgBaseUrl(dgProbe.ollama?.base_url || "http://localhost:11434/v1");
+                        setDgBackend("system_one_http");
+                        setDgBaseUrl(dgProbe.ollama?.base_url || "http://localhost:11434/v1/systemone");
                         setDgModel(om);
                         setDgEnabled(true);
                       }}
@@ -705,11 +707,15 @@ export default function SettingsPage() {
 
               {dgProbe && !dgProbe.ollama?.running && (dgProbe.local_models?.filter((m) => m.complete).length ?? 0) === 0 && (
                 <p className="mt-2 text-[11px] text-slate-500">
-                  零门槛快速上手：安装 Ollama 后在终端执行{" "}
+                  快速上手：将{" "}
                   <code className="rounded bg-white px-1.5 py-0.5 text-ink ring-1 ring-slate-200">
-                    ollama pull qwen3:4b
+                    LiquidAI/d1-2B
                   </code>{" "}
-                  即可自动 4-bit 轻量运行（~2.5GB，免装 PyTorch）。
+                  缓存至 <code className="rounded bg-white px-1.5 py-0.5 text-ink ring-1 ring-slate-200">~/.cache/decision_models/d1-2B</code>，或在 Ollama 0.35+ 执行{" "}
+                  <code className="rounded bg-white px-1.5 py-0.5 text-ink ring-1 ring-slate-200">
+                    ollama pull clef-flash
+                  </code>{" "}
+                  走 <code className="rounded bg-white px-1.5 py-0.5 text-ink ring-1 ring-slate-200">/v1/systemone</code> 直连。
                 </p>
               )}
             </div>
@@ -759,36 +765,36 @@ export default function SettingsPage() {
                 <select
                   value={dgBackend}
                   onChange={(e) =>
-                    setDgBackend(e.target.value as "local_hf" | "openai_logprobs")
+                    setDgBackend(e.target.value as "local_d1" | "system_one_http")
                   }
                   className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
                 >
-                  <option value="local_hf">本机 PyTorch/MPS（local_hf）</option>
-                  <option value="openai_logprobs">Ollama / LM Studio / 云端 API</option>
+                  <option value="local_d1">本机原生决策模型（local_d1 · LiquidAI/d1-2B）</option>
+                  <option value="system_one_http">标准 /v1/systemone 接口（Ollama clef-flash / Jev API）</option>
                 </select>
               </div>
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-600">
-                  小模型名称或本地路径
+                  决策模型名称或本地路径
                 </label>
                 <input
                   type="text"
                   value={dgModel}
                   onChange={(e) => setDgModel(e.target.value)}
-                  placeholder="Qwen/Qwen3-4B 或 qwen3:4b"
+                  placeholder="LiquidAI/d1-2B 或 clef-flash"
                   className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
                 />
               </div>
-              {dgBackend === "openai_logprobs" && (
+              {dgBackend === "system_one_http" && (
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600">
-                    兼容服务地址 (Base URL)
+                    System One 接口地址
                   </label>
                   <input
                     type="text"
                     value={dgBaseUrl}
                     onChange={(e) => setDgBaseUrl(e.target.value)}
-                    placeholder="http://localhost:11434/v1"
+                    placeholder="http://localhost:11434/v1/systemone"
                     className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
                   />
                 </div>
