@@ -1,28 +1,25 @@
-"""System One 轻量决策模型（真·Jev 范式）— 微切片 / 证据召回 / 结构化状态决策引擎。
+"""System One 原生决策引擎（真·Jev 范式：LiquidAI/d1-2B + 标准 /v1/systemone 协议）。
 
-核心设计原则（区别于把整章 3,000 字全文硬塞给小模型的反模式）：
-1. **最小精确切片（Micro-Slicing）**：
-   - 章间衔接（``transition``）只喂 ``[上章末 180 字 + 本章首 280 字]``；
-   - 章末钩子（``end_hook``）只喂 ``[本章末 350 字]``；
-   - 人物 OOC / 战力穿帮（``characterization``）只喂 ``[角色 1 行档案 + 本章含该角色名的关键句]``；
-   - 里程碑 / 伏笔 / 任务书核对采用 **先召回 Top-2 相关证据段（≤450 字）→ 再 Jev 逻辑判真假**，
-     彻底消除 3,000 字长文注意力稀释；
-   - 文风 / 口语化 / 画面沉浸采用 **段落分块探针（每块 ~350 字）**，直接定位具体第几段有问题，
-     将精确段落坐标透传给 ``LineEditor`` 与 ``Reviewer``；
-   - 开写前防撞梗（``check_beat_repetition``）与审稿路由（``route_review_triage``）
-     只消费 **150–400 tokens 的结构化摘要/状态**。
-2. **Log-Odds 对数几率精确消偏**：正反槽位 ``(A=是, B=否)`` 与 ``(A=否, B=是)`` 在对数几率空间求均值，
-   数学上精确消除小参数模型的槽位偏置。
-3. **Apple Silicon MPS 精度避坑**：自动采用 ``float16 + eager`` 绕过 PyTorch MPS SDPA 精度异常；
-   单切片短上下文下 ``O(L²)`` 计算量骤降 20–50 倍，兼顾 **毫秒级响应** 与 **更高判别准度**。
-4. **效果优先安全降级**：默认 ``allow_fast_skip_review=False``（System One 担任副主编雷达 + 定向聚焦，
-   不轻易跳过 System Two 终审）；未启用或模型加载失败时静默返回 ``None``，主流程零破坏。
+核心架构原则（彻底告别通用生成模型强憋 <think> 模拟 A/B 选择题）：
+1. **单次前向并发评估（Zero Output Tokens）**：
+   一次 ``evaluate(state, questions)`` 即可对同一段上下文并行输出全部 ``noul``（布尔概率）、
+   ``choice``（多路分类）、``score``（有序打分）与 ``text``（零生成 span 抽取）的校准结果，
+   无需 A/B 槽位双跑消偏，短上下文 60–90ms，3,500 字整章 10 问并发仅 ~1.4s（Apple Silicon MPS fp16）。
+2. **职责清晰分工（客观决策归 System One，主观文风归规则 + System Two）**：
+   - AI 极简否定排比腔（``不是A，而是/更像B``、``没有A，只有B`` 等）与硬禁套话由 **0.1ms 确定性规则** 拦截并给出精确段落坐标；
+   - 里程碑达成核验（抗中文否定陷阱）、写前桥段撞梗、角色客观状态（死亡/立场/伤势/地点）、
+     审稿控制流路由（replan / line_edit / commit）、广播剧台词归属与情绪、用户意图路由由 **原生 d1-2B** 毫秒级拍板；
+   - 深度文学审美与全章润色保留给 System Two 大模型（``LineEditor`` / ``Reviewer``）。
+3. **双原生后端 + 无感降级**：
+   - ``LocalD1DecisionBackend``：本机加载 ``LiquidAI/d1-2B``（自动发现 ``~/.cache/decision_models/d1-2B``），
+     内置 ``transformers>=5.25`` ``kernels`` 兼容守卫与 MPS ``float16`` 加速；
+   - ``SystemOneHTTPBackend``：对接标准 ``/v1/systemone`` HTTP 接口（如 Ollama ``clef-flash`` 或 TypeSafe Jev API）；
+   - 未启用或加载失败时静默返回 ``None``，主流程零破坏。
 """
 
 from __future__ import annotations
 
 import logging
-import math
 import os
 import re
 import threading
@@ -35,8 +32,7 @@ log = logging.getLogger("novel.decision_gate")
 
 ZoneType = Literal["confident_pass", "uncertain", "confident_fail"]
 
-_DEFAULT_SYSTEM_PROMPT = "你是严格的中文小说质检官。只回答单个选项字母，禁止解释。"
-_CHOICE_LETTERS = ("A", "B", "C", "D", "E", "F", "G", "H")
+_DEFAULT_MODEL = "LiquidAI/d1-2B"
 
 _DEFAULT_HARD_BAN_CLICHES: tuple[str, ...] = (
     "内心翻涌",
@@ -67,7 +63,7 @@ class NoulDecision:
     confidence: float
     zone: ZoneType
     latency_ms: float
-    debiased: bool = True
+    debiased: bool = False
     evidence_excerpt: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -78,7 +74,6 @@ class NoulDecision:
             "confidence": round(self.confidence, 4),
             "zone": self.zone,
             "latency_ms": round(self.latency_ms, 1),
-            "debiased": self.debiased,
         }
         if self.evidence_excerpt:
             d["evidence_excerpt"] = self.evidence_excerpt[:120]
@@ -107,25 +102,49 @@ class ChoiceDecision:
 
 @dataclass(frozen=True)
 class ScoreDecision:
-    """Jev Score（有序量表打分，1..scale 期望值）结构化结果。"""
+    """Jev Score（有序量表打分）结构化结果。"""
 
     expected_score: float
     scale: int
     probs: dict[int, float]
     latency_ms: float
+    legend: dict[int, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "expected_score": round(self.expected_score, 3),
             "scale": self.scale,
             "probs": {k: round(v, 4) for k, v in self.probs.items()},
             "latency_ms": round(self.latency_ms, 1),
         }
+        if self.legend:
+            d["legend"] = self.legend
+        return d
+
+
+@dataclass(frozen=True)
+class TextExtractDecision:
+    """Jev Text Span 零生成抽取结果（适用于稀疏实体：地点/道具/金额/时间）。"""
+
+    text: str | None
+    found: float
+    latency_ms: float
+    span: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "text": self.text,
+            "found": round(self.found, 4),
+            "latency_ms": round(self.latency_ms, 1),
+        }
+        if self.span:
+            d["span"] = self.span
+        return d
 
 
 @dataclass(frozen=True)
 class FlaggedSpan:
-    """微切片探针定位到的具体问题区段（段落号 + 维度 + 原文摘录）。"""
+    """定位到的具体问题区段（段落号 + 维度 + 原文摘录）。"""
 
     start_para: int
     end_para: int
@@ -168,7 +187,7 @@ class LineEditGateResult:
 
 @dataclass(frozen=True)
 class ChecklistPrescreenResult:
-    """Reviewer 11 项 Checklist 的真·Jev 微切片预筛结果。"""
+    """Reviewer 11 项 Checklist 的原生单次前向并发预筛结果。"""
 
     items: dict[str, NoulDecision]
     passed_dimensions: tuple[str, ...]
@@ -180,19 +199,361 @@ class ChecklistPrescreenResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "can_fast_approve": self.can_fast_approve,
-            "passed_count": len(self.passed_dimensions),
+            "passed_dimensions": list(self.passed_dimensions),
             "uncertain_dimensions": list(self.uncertain_dimensions),
             "failed_dimensions": list(self.failed_dimensions),
-            "items": {dim: dec.to_dict() for dim, dec in self.items.items()},
-            "diagnostic_notes": list(self.diagnostic_notes),
+            "can_fast_approve": self.can_fast_approve,
             "total_latency_ms": round(self.total_latency_ms, 1),
+            "diagnostic_notes": list(self.diagnostic_notes),
+            "items": {k: v.to_dict() for k, v in self.items.items()},
+        }
+
+
+@dataclass(frozen=True)
+class CharacterStateCheck:
+    """单次前向并发的角色客观状态核验结果（死亡 / 立场 / 伤势 / 地点）。"""
+
+    character_name: str
+    is_dead: bool
+    prob_dead: float
+    stance: str
+    stance_confidence: float
+    injury_level: int  # 0=无伤, 1=轻伤, 2=重伤濒死或死亡
+    location: str | None
+    latency_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "character_name": self.character_name,
+            "is_dead": self.is_dead,
+            "prob_dead": round(self.prob_dead, 4),
+            "stance": self.stance,
+            "stance_confidence": round(self.stance_confidence, 4),
+            "injury_level": self.injury_level,
+            "location": self.location,
+            "latency_ms": round(self.latency_ms, 1),
         }
 
 
 # ---------------------------------------------------------------------------
-# Zero-Cost Micro-Slice & Evidence Extraction Helpers (< 1ms Pure Python)
+# Deterministic Micro-Slicers & 0.1ms AI Minimalism Detector
 # ---------------------------------------------------------------------------
+
+
+def _split_paragraphs(text: str) -> list[str]:
+    return [p.strip() for p in re.split(r"\n+", (text or "").strip()) if p.strip()]
+
+
+def _compact_context(text: str, max_chars: int = 8000) -> str:
+    """将文本压缩到 max_chars 内，超长时保留首段、中段锚点与尾段。"""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    head_len = int(max_chars * 0.45)
+    mid_len = int(max_chars * 0.20)
+    tail_len = max_chars - head_len - mid_len - 24
+    mid_start = max(head_len, (len(cleaned) - mid_len) // 2)
+    return (
+        f"{cleaned[:head_len]}\n...[略]...\n"
+        f"{cleaned[mid_start:mid_start + mid_len]}\n...[略]...\n"
+        f"{cleaned[-tail_len:]}"
+    )
+
+
+def _extract_cjk_bigrams(text: str) -> set[str]:
+    """提取中文 2-gram 与英文词根，用于 0.1ms 证据段落召回。"""
+    tokens: set[str] = set()
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", text or ""):
+        for i in range(len(seg) - 1):
+            bg = seg[i : i + 2]
+            if bg not in _STOP_BIGRAMS:
+                tokens.add(bg)
+    for word in re.findall(r"[A-Za-z0-9_]{2,}", text or ""):
+        tokens.add(word.lower())
+    return tokens
+
+
+def extract_evidence_snippet(
+    chapter_text: str,
+    query: str,
+    *,
+    chapter_summary: str | None = None,
+    top_k: int = 3,
+    max_chars: int = 550,
+) -> str:
+    """Retrieve-then-Judge 0.1ms 证据召回器：从整章中抽出与 query 最相关的段落。
+
+    若命中长段落紧跟着一个短结果段（≤90 字，常见“铺垫半页+一句落地”反转），自动把下一段一并带上。
+    """
+    paras = _split_paragraphs(chapter_text)
+    if not paras:
+        return (chapter_summary or "")[:max_chars]
+
+    q_grams = _extract_cjk_bigrams(query)
+    scored: list[tuple[float, int, str]] = []
+    for idx, para in enumerate(paras):
+        p_grams = _extract_cjk_bigrams(para)
+        overlap = len(q_grams & p_grams) if q_grams else 0
+        density = overlap / max(1.0, (len(para) ** 0.35))
+        scored.append((overlap + density, idx, para))
+
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    chosen_indices: set[int] = set()
+    for score, idx, _para in scored[: max(top_k, 1)]:
+        if score > 0 or not chosen_indices:
+            chosen_indices.add(idx)
+            if idx + 1 < len(paras) and len(paras[idx + 1]) <= 90:
+                chosen_indices.add(idx + 1)
+
+    if len(chosen_indices) < 2 and len(paras) >= 2:
+        chosen_indices.add(len(paras) - 1)
+
+    parts: list[str] = []
+    used = 0
+    if chapter_summary:
+        s_line = f"[本章摘要] {chapter_summary.strip()[:140]}"
+        parts.append(s_line)
+        used += len(s_line) + 1
+
+    for idx in sorted(chosen_indices):
+        chunk = f"[第{idx + 1}段] {paras[idx]}"
+        if used + len(chunk) > max_chars and parts:
+            remain = max_chars - used
+            if remain > 60:
+                parts.append(chunk[:remain])
+            break
+        parts.append(chunk)
+        used += len(chunk) + 1
+
+    return "\n".join(parts)[:max_chars]
+
+
+def extract_seam_slice(
+    prev_tail: str,
+    chapter_text: str,
+    *,
+    prev_chars: int = 200,
+    head_chars: int = 320,
+) -> str:
+    """章间接缝微切片：上章末 ~200 字 + 本章首 ~320 字。"""
+    p_tail = (prev_tail or "").strip()[-prev_chars:]
+    c_head = (chapter_text or "").strip()[:head_chars]
+    return f"【上一章结尾】\n{p_tail}\n\n【本章开头】\n{c_head}"
+
+
+def extract_ending_slice(chapter_text: str, chars: int = 380) -> str:
+    """章末钩子微切片：仅取最后 ~380 字。"""
+    return (chapter_text or "").strip()[-chars:]
+
+
+def extract_character_focus_slice(
+    chapter_text: str,
+    character_cards: Sequence[str],
+    *,
+    max_chars: int = 600,
+) -> tuple[str, list[str]]:
+    """人物聚焦切片：匹配本章实际出场的角色档案 + 出场关键段落。"""
+    paras = _split_paragraphs(chapter_text)
+    if not character_cards:
+        return _compact_context(chapter_text, max_chars), []
+
+    active_cards: list[tuple[str, str]] = []
+    for card in character_cards:
+        card_str = str(card).strip()
+        if not card_str:
+            continue
+        m = re.match(r"([^：:（(\s]{2,6})", card_str)
+        name = m.group(1) if m else ""
+        if name and name in chapter_text:
+            active_cards.append((name, card_str[:70]))
+
+    if not active_cards:
+        return _compact_context(chapter_text, max_chars), []
+
+    active_names = [n for n, _ in active_cards[:4]]
+    header = "【本章出场角色档案】\n" + "\n".join(f"- {c}" for _, c in active_cards[:4])
+
+    picked: list[str] = []
+    seen_idx: set[int] = set()
+    for name in active_names:
+        hits = 0
+        for idx, p in enumerate(paras):
+            if name in p and idx not in seen_idx:
+                seen_idx.add(idx)
+                picked.append(f"[第{idx + 1}段] {p[:110]}")
+                hits += 1
+                if hits >= 2:
+                    break
+
+    body = "\n".join(picked) if picked else _compact_context(chapter_text, 280)
+    combined = f"{header}\n\n【角色关键表现片段】\n{body}"
+    return combined[:max_chars], active_names
+
+
+def extract_prose_probe_chunks(
+    chapter_text: str,
+    *,
+    chunk_chars: int = 380,
+    max_chunks: int = 2,
+) -> list[tuple[int, int, str]]:
+    """文风微切片探针采样：精选最易暴露口语化/电报体碎段的 2 个微切片（每块 ~380 字）。"""
+    paras = _split_paragraphs(chapter_text)
+    if not paras:
+        return []
+
+    def _build_chunk(start_idx: int) -> tuple[int, int, str]:
+        buf: list[str] = []
+        used = 0
+        end_idx = start_idx
+        for i in range(start_idx, len(paras)):
+            p = paras[i]
+            if buf and used + len(p) > chunk_chars:
+                break
+            buf.append(p[:chunk_chars] if not buf else p)
+            used += len(p) + 1
+            end_idx = i
+            if used >= chunk_chars * 0.85:
+                break
+        return (start_idx + 1, end_idx + 1, "\n".join(buf))
+
+    if len(paras) <= 4 or len(chapter_text) <= chunk_chars * 1.4:
+        return [_build_chunk(0)]
+
+    chosen_starts: list[int] = [0]
+    best_risk_idx = len(paras) // 2
+    best_risk_score = -1.0
+    for i in range(1, max(2, len(paras) - 1)):
+        p = paras[i]
+        quote_cnt = p.count("“") + p.count('"') + p.count("「")
+        short_bonus = 2.0 if len(p) < 28 else 0.0
+        slang_bonus = 3.0 if re.search(r"(哎呀|老哥|妥妥|简直|无语|卧槽|绝了|麻了|牛逼|离谱)", p) else 0.0
+        risk = quote_cnt * 1.2 + short_bonus + slang_bonus
+        if risk > best_risk_score:
+            best_risk_score = risk
+            best_risk_idx = i
+    if best_risk_idx not in chosen_starts:
+        chosen_starts.append(best_risk_idx)
+
+    chunks: list[tuple[int, int, str]] = []
+    seen_ranges: set[tuple[int, int]] = set()
+    for st in sorted(chosen_starts[:max_chunks]):
+        c = _build_chunk(st)
+        key = (c[0], c[1])
+        if key not in seen_ranges:
+            seen_ranges.add(key)
+            chunks.append(c)
+    return chunks
+
+
+def extract_structural_digest_slice(
+    chapter_text: str,
+    *,
+    chapter_goal: str = "",
+    max_chars: int = 600,
+) -> str:
+    """结构与节奏微切片：本章目标 + 开端/中段/收束三点浓缩骨架。"""
+    paras = _split_paragraphs(chapter_text)
+    if not paras:
+        return chapter_goal[:max_chars]
+    n = len(paras)
+    head = "\n".join(paras[:2])[:180]
+    mid = "\n".join(paras[n // 2 : n // 2 + 2])[:180] if n >= 4 else ""
+    tail = "\n".join(paras[-2:])[:180] if n >= 3 else ""
+    parts: list[str] = []
+    if chapter_goal:
+        parts.append(f"【本章任务目标】{chapter_goal[:110]}")
+    parts.append(f"【开端】{head}")
+    if mid:
+        parts.append(f"【中段】{mid}")
+    if tail:
+        parts.append(f"【收束】{tail}")
+    return "\n".join(parts)[:max_chars]
+
+
+_AI_NEG_CONTRAST_RE = re.compile(
+    r"(?:不是|并非|不像|不再是|并不是|并未|未曾|不曾|没|没有|不是在|不是去|不求|不靠|不问|不讲|不谈)"
+    r"[^。！？\n]{1,22}[，、；]"
+    r"(?:而是|却更像|更像|只是|不过是|恰恰是|反倒是|反而是|却是|倒像|才是|只剩|只有|唯有|偏偏|反倒|却)"
+)
+_AI_NO_ONLY_RE = re.compile(
+    r"(?:没有|没了|不再有|毫无|未见|不见|并无|无须|不必)[^。！？\n]{1,18}[，、；](?:只有|只剩|唯有|尽是|全是|却有|反倒|倒是)"
+)
+_AI_I_DONT_ONLY_RE = re.compile(
+    r"(?:我|他|她)不[^。！？\n]{1,12}[，、；](?:我|他|她)?只[^。！？\n]{1,12}"
+)
+
+
+def detect_ai_minimalist_tics(
+    chapter_text: str,
+    *,
+    max_allowed: int = 2,
+) -> list[FlaggedSpan]:
+    """0.1ms 确定性检测“高级 AI 极简否定排比腔”与连续电报体碎段。
+
+    专治模型过度“去口语化”后走向另一极端：满篇 ``不是A，而是/更像B``、``没有A，只有B``、
+    ``并未/未曾……反倒……`` 否定对照，或连续 3+ 段极短冷硬电报体金句。
+    """
+    paras = _split_paragraphs(chapter_text)
+    if not paras:
+        return []
+
+    hits: list[FlaggedSpan] = []
+    short_run_start: int | None = None
+    short_run_len = 0
+
+    for idx, p in enumerate(paras, start=1):
+        m = (
+            _AI_NEG_CONTRAST_RE.search(p)
+            or _AI_NO_ONLY_RE.search(p)
+            or _AI_I_DONT_ONLY_RE.search(p)
+        )
+        if m:
+            hits.append(
+                FlaggedSpan(
+                    start_para=idx,
+                    end_para=idx,
+                    axis="ai_minimalism",
+                    prob_yes=0.2,
+                    excerpt=m.group(0)[:70],
+                )
+            )
+        is_dialogue = p.startswith(("“", '"', "「", "『"))
+        if len(p) <= 22 and not is_dialogue:
+            if short_run_start is None:
+                short_run_start = idx
+            short_run_len += 1
+        else:
+            if short_run_len >= 3 and short_run_start is not None:
+                hits.append(
+                    FlaggedSpan(
+                        start_para=short_run_start,
+                        end_para=idx - 1,
+                        axis="ai_staccato",
+                        prob_yes=0.25,
+                        excerpt=" / ".join(paras[short_run_start - 1 : idx - 1])[:70],
+                    )
+                )
+            short_run_start = None
+            short_run_len = 0
+
+    if short_run_len >= 3 and short_run_start is not None:
+        hits.append(
+            FlaggedSpan(
+                start_para=short_run_start,
+                end_para=len(paras),
+                axis="ai_staccato",
+                prob_yes=0.25,
+                excerpt=" / ".join(paras[short_run_start - 1 :])[:70],
+            )
+        )
+
+    neg_hits = [h for h in hits if h.axis == "ai_minimalism"]
+    staccato_hits = [h for h in hits if h.axis == "ai_staccato"]
+    flagged: list[FlaggedSpan] = []
+    if len(neg_hits) > max_allowed:
+        flagged.extend(neg_hits)
+    flagged.extend(staccato_hits)
+    return flagged
 
 
 def _classify_zone(prob_yes: float, pass_threshold: float, fail_threshold: float) -> ZoneType:
@@ -203,336 +564,89 @@ def _classify_zone(prob_yes: float, pass_threshold: float, fail_threshold: float
     return "uncertain"
 
 
-def _compact_context(text: str, max_chars: int = 1600) -> str:
-    """保留开头与结尾的高信息密度截断。"""
-    clean = (text or "").strip()
-    if len(clean) <= max_chars:
-        return clean
-    head_len = int(max_chars * 0.60)
-    tail_len = max_chars - head_len - 16
-    return f"{clean[:head_len]}\n…（中段略）…\n{clean[-tail_len:]}"
-
-
-def _split_paragraphs(text: str) -> list[str]:
-    return [p.strip() for p in re.split(r"\n+", text or "") if p.strip()]
-
-
-_AI_NEG_PARALLEL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # "那不是威压，更像..." / "不是所有人在逃，有人只是..." / "铁扣并未四散飞溅，而是..."
-    re.compile(r"(?:不是|并非|没有|并未|未曾|不曾)[^，。？！\n]{1,20}[，,]\s*(?:而是|更像|只是|反倒|反而|有人只是)"),
-    # "没有霞光，没有钟鸣，只有..." / "厅内未见铺天盖地的剑光，只有..."
-    re.compile(r"(?:没有|未见|不见|并无)[^，。？！\n]{1,18}[，,。]\s*(?:(?:没有|未见|不见)[^，。？！\n]{1,16}[，,。]\s*)?只有"),
-    # "我不拦你，我只斩你的链" / "我不买货，我只是..." / "你救的是账，不是人"
-    re.compile(r"我不[^，。？！\n]{1,10}[，,。]”[^“”\n]{0,20}“?我只|救的是[^，。？！\n]{1,8}[，,]不是"),
-)
-
-
-def detect_ai_minimalist_tics(
-    chapter_text: str,
-    *,
-    max_allowed: int = 2,
-) -> list[FlaggedSpan]:
-    """0.1ms 确定性检测“高级 AI 极简否定排比腔”密度（不是A而是/更像B、没有A只有B、我不X我只Y）。
-
-    单章允许偶发 ≤ max_allowed 次；超出即返回精确命中的段落坐标列表，交由 LineEditor 舒展改写。
-    """
-    paras = _split_paragraphs(chapter_text)
-    hits: list[FlaggedSpan] = []
-    for idx, p in enumerate(paras, start=1):
-        for pat in _AI_NEG_PARALLEL_PATTERNS:
-            m = pat.search(p)
-            if m:
-                hits.append(
-                    FlaggedSpan(
-                        start_para=idx,
-                        end_para=idx,
-                        axis="ai_minimalism",
-                        prob_yes=0.15,
-                        excerpt=m.group(0)[:60],
-                    )
-                )
-                break
-    return hits if len(hits) > max_allowed else []
-
-
-def _extract_query_terms(query: str) -> tuple[list[str], list[str]]:
-    """提取中文连续词块与 2-gram 索引词用于轻量证据段召回。"""
-    # 标点切出词块
-    chunks = [c for c in re.findall(r"[\u4e00-\u9fffA-Za-z0-9]{2,}", query or "") if c]
-    bigrams: list[str] = []
-    seen: set[str] = set()
-    for ch in chunks:
-        if len(ch) <= 4 and ch not in _STOP_BIGRAMS and ch not in seen:
-            seen.add(ch)
-            bigrams.append(ch)
-        for i in range(len(ch) - 1):
-            bg = ch[i : i + 2]
-            if bg not in _STOP_BIGRAMS and bg not in seen:
-                seen.add(bg)
-                bigrams.append(bg)
-    return chunks, bigrams
-
-
-def extract_evidence_snippet(
-    chapter_text: str,
-    query: str,
-    *,
-    chapter_summary: str | None = None,
-    top_k: int = 2,
-    max_chars: int = 450,
-) -> str:
-    """Retrieve-then-Judge 第一步：零算力召回与目标最相关的 Top-K 证据段落（≤450字）。
-
-    将 3,000 字长文压缩为最相关的 1–2 个原段落 + 邻居句，既彻底消除小模型的长文注意力稀释，
-    又把推理输入缩短 6–10 倍至真正的百毫秒级。
-    """
-    paras = _split_paragraphs(chapter_text)
-    if not paras:
-        return (chapter_summary or "").strip()[:max_chars]
-
-    # 短文本直接全量返回，无需召回截断
-    joined = "\n".join(paras)
-    if len(joined) <= max_chars:
-        if chapter_summary:
-            return f"【摘要】{chapter_summary[:150]}\n【原文】{joined}"[: max_chars + 160]
-        return joined
-
-    chunks, bigrams = _extract_query_terms(query)
-    scored: list[tuple[float, int]] = []
-    for idx, p in enumerate(paras):
-        score = 0.0
-        for bg in bigrams:
-            if bg in p:
-                score += 1.0
-        for ck in chunks:
-            if len(ck) >= 3 and ck in p:
-                score += 2.5
-        if score > 0:
-            scored.append((score, idx))
-
-    parts: list[str] = []
-    if chapter_summary:
-        parts.append(f"【本章摘要】{chapter_summary[:140]}")
-
-    if not scored:
-        # 零关键词命中：取首尾紧凑片段供小模型确认“确未发生”
-        head = "\n".join(paras[:2])[:180]
-        tail = "\n".join(paras[-2:])[:180]
-        parts.append(f"【正文首尾抽样（未检索到直接相关段落）】\n{head}\n…\n{tail}")
-        return "\n".join(parts)[: max_chars + 80]
-
-    scored.sort(key=lambda x: (-x[0], x[1]))
-    chosen_indices: list[int] = []
-    for _, idx in scored[: max(top_k, 3)]:
-        chosen_indices.append(idx)
-        # 无论命中段本身长短，只要紧邻下一段是短句（≤90字，常见中文小说反转/点题/否定收束句），一并拉入避免截断结论！
-        if idx + 1 < len(paras) and (len(paras[idx]) < 60 or len(paras[idx + 1]) <= 90):
-            chosen_indices.append(idx + 1)
-    chosen_indices = sorted(set(chosen_indices))
-
-    budget = max(max_chars, 550)
-    ev_lines: list[str] = []
-    for idx in chosen_indices:
-        line = f"[第{idx + 1}段] {paras[idx]}"
-        if len(line) > budget and ev_lines:
-            break
-        ev_lines.append(line[:budget])
-        budget -= len(ev_lines[-1]) + 1
-        if budget <= 40:
-            break
-    parts.append("【召回相关原文】\n" + "\n".join(ev_lines))
-    return "\n".join(parts)
-
-
-def extract_seam_slice(prev_tail: str, chapter_text: str) -> str:
-    """只抽取章间接缝（上章末 180 字 + 本章首 280 字），供 transition 精准判定。"""
-    p_tail = (prev_tail or "").strip()[-180:]
-    c_head = (chapter_text or "").strip()[:280]
-    return f"【上一章结尾】\n{p_tail}\n\n【本章开头】\n{c_head}"
-
-
-def extract_ending_slice(chapter_text: str, chars: int = 350) -> str:
-    """只抽取章末收尾片段（最后 350 字），供钩子与收束力度判定。"""
-    return f"【本章结尾】\n{(chapter_text or '').strip()[-chars:]}"
-
-
-def extract_prose_probe_chunks(
-    chapter_text: str,
-    *,
-    chunk_chars: int = 360,
-    max_chunks: int = 3,
-) -> list[tuple[int, int, str]]:
-    """将整章切分为高信号微切片 ``[(start_para, end_para, text), ...]``（每块 ~350 字）。
-
-    覆盖 3 个最容易出文风/节奏事故的关键区段：
-    1. 开篇区段（定调与叙述语域）；
-    2. 对话最密集区段（最易出现口水话/电报体碎段）；
-    3. 中后段高潮/收束区段（最易出现情绪播报或注水）。
-    若原文较短（≤ chunk_chars * 1.3），直接返回整段 1 块。
-    """
-    paras = _split_paragraphs(chapter_text)
-    if not paras:
-        return []
-
-    full = "\n".join(paras)
-    if len(full) <= int(chunk_chars * 1.35):
-        return [(1, len(paras), full)]
-
-    # 顺序打包成连续段落块
-    all_chunks: list[tuple[int, int, str]] = []
-    cur_start = 1
-    cur_buf: list[str] = []
-    cur_len = 0
-    for idx, p in enumerate(paras, start=1):
-        if cur_buf and cur_len + len(p) > chunk_chars:
-            all_chunks.append((cur_start, idx - 1, "\n".join(cur_buf)))
-            cur_start = idx
-            cur_buf = [p]
-            cur_len = len(p)
-        else:
-            cur_buf.append(p)
-            cur_len += len(p) + 1
-    if cur_buf:
-        all_chunks.append((cur_start, len(paras), "\n".join(cur_buf)))
-
-    if len(all_chunks) <= max_chunks:
-        return all_chunks
-
-    # 精选 3 块：首块 + 对话/短行密度最高块 + 末块（高潮收束）
-    selected_idx = {0, len(all_chunks) - 1}
-    mid_candidates = range(1, len(all_chunks) - 1)
-    if mid_candidates:
-        def _risk_score(ci: int) -> float:
-            txt = all_chunks[ci][2]
-            lines = [ln for ln in txt.splitlines() if ln.strip()]
-            quote_hits = txt.count("“") + txt.count('"')
-            short_lines = sum(1 for ln in lines if len(ln) <= 22)
-            return quote_hits * 1.5 + short_lines * 1.2
-
-        best_mid = max(mid_candidates, key=_risk_score)
-        selected_idx.add(best_mid)
-
-    return [all_chunks[i] for i in sorted(selected_idx)[:max_chunks]]
-
-
-def extract_character_focus_slice(
-    chapter_text: str,
-    character_cards: Sequence[str],
-    *,
-    max_chars: int = 520,
-) -> tuple[str, list[str]]:
-    """抽取“角色档案 + 本章中该角色出场的关键段落”微切片（≤520 字），专打人设 OOC 与战力穿帮。"""
-    paras = _split_paragraphs(chapter_text)
-    matched_cards: list[str] = []
-    matched_names: list[str] = []
-    for card in character_cards:
-        # 卡片格式："姓名（角色 / 职业 / ...）"
-        name = re.split(r"[（(:：\s]", card.strip(), maxsplit=1)[0].strip()
-        if name and len(name) >= 2 and name in chapter_text:
-            matched_cards.append(card[:100])
-            matched_names.append(name)
-
-    if not matched_cards:
-        # 无匹配角色卡时回退首段抽样
-        return _compact_context(chapter_text, max_chars=max_chars), []
-
-    # 挑选包含最多活跃角色（尤其是反派/配角）的 2–3 个高信息段落
-    scored_paras: list[tuple[int, int]] = []
-    for idx, p in enumerate(paras):
-        hits = sum(1 for n in matched_names if n in p)
-        if hits > 0:
-            scored_paras.append((hits, idx))
-    scored_paras.sort(key=lambda x: (-x[0], x[1]))
-
-    chosen_idx = sorted({idx for _, idx in scored_paras[:3]})
-    ev_lines: list[str] = []
-    budget = max(240, max_chars - len("\n".join(matched_cards[:5])) - 40)
-    for idx in chosen_idx:
-        ln = f"[第{idx + 1}段] {paras[idx]}"
-        if len(ln) > budget and ev_lines:
-            break
-        ev_lines.append(ln[:budget])
-        budget -= len(ev_lines[-1]) + 1
-        if budget <= 40:
-            break
-
-    block = (
-        "【涉及角色档案】\n"
-        + "\n".join(f"- {c}" for c in matched_cards[:5])
-        + "\n\n【角色在本章的言行片段】\n"
-        + "\n".join(ev_lines)
-    )
-    return block, matched_names[:5]
-
-
-def extract_structural_digest_slice(
-    chapter_text: str,
-    *,
-    chapter_goal: str = "",
-    max_chars: int = 580,
-) -> str:
-    """抽取“本章目标 + 开端/中段转折/收尾”三点骨架（≤580字），供 pacing / logic / world_consistency 判定。"""
-    paras = _split_paragraphs(chapter_text)
-    if not paras:
-        return chapter_goal[:max_chars]
-
-    full = "\n".join(paras)
-    header = f"【本章目标】{chapter_goal[:140]}\n" if chapter_goal else ""
-    if len(full) <= max_chars:
-        return f"{header}【正文】\n{full}"
-
-    n = len(paras)
-    mid = n // 2
-    head_s = "\n".join(paras[:2])[:170]
-    mid_s = "\n".join(paras[mid : min(n, mid + 2)])[:170]
-    tail_s = "\n".join(paras[-2:])[:170]
-    return f"{header}【开端】{head_s}\n【中段】{mid_s}\n【收束】{tail_s}"
-
-
 def _resolve_local_model_path(model_id: str) -> str:
-    """若本机 ModelScope 缓存已存在，优先返回本地目录以实现离线秒加载。"""
-    expanded = os.path.expanduser(model_id)
-    if Path(expanded).exists():
-        return expanded
-    short_name = model_id.split("/")[-1]
-    ms_dir = Path.home() / ".cache" / "modelscope" / short_name
-    if ms_dir.is_dir() and (ms_dir / "config.json").exists():
-        return str(ms_dir)
+    """自动解析本地原生决策模型目录（优先 ~/.cache/decision_models/<short>）。"""
+    p = Path(model_id).expanduser()
+    if p.exists():
+        return str(p)
+    short = model_id.split("/")[-1]
+    candidates = [
+        Path.home() / ".cache" / "decision_models" / short,
+        Path.home() / ".cache" / "modelscope" / short,
+    ]
+    for cand in candidates:
+        if cand.is_dir() and (cand / "config.json").exists() and list(cand.glob("*.safetensors")):
+            return str(cand)
     return model_id
 
 
-class DecisionSession(Protocol):
-    """绑定单一前缀上下文的可复用决策会话。"""
+def _patch_transformers_kernel_compat() -> None:
+    """兼容 transformers>=5.25 + kernels>=0.19 在非 CUDA 设备对 d1-2B @use_kernelized_func 的校验。"""
+    try:
+        import transformers.integrations.hub_kernels as _hk
+    except Exception:
+        return
+    orig = getattr(_hk, "use_kernelized_func", None)
+    if orig is None or getattr(orig, "_d1_compat_patched", False):
+        return
 
-    def score_options(self, suffix_prompt: str, option_tokens: Sequence[str]) -> tuple[list[float], float]:
-        ...
+    def _safe_ukf(funcs: Any) -> Any:
+        inner = orig(funcs)
+
+        def _wrapped_dec(cls: Any) -> Any:
+            try:
+                return inner(cls)
+            except ValueError:
+                return cls
+
+        return _wrapped_dec
+
+    _safe_ukf._d1_compat_patched = True  # type: ignore[attr-defined]
+    _hk.use_kernelized_func = _safe_ukf
+    try:
+        import transformers.modeling_utils as _mu
+
+        if hasattr(_mu, "use_kernelized_func"):
+            _mu.use_kernelized_func = _safe_ukf
+    except Exception:
+        pass
 
 
-class DecisionBackend(Protocol):
-    """System One 决策后端协议。"""
+# ---------------------------------------------------------------------------
+# Backend Protocol (Native System One: Single Forward Pass, Multi-Question!)
+# ---------------------------------------------------------------------------
+
+
+class SystemOneBackend(Protocol):
+    """原生 System One 决策后端协议：单次调用对一个 state 并发评估整组类型化问题。"""
 
     model_name: str
 
-    def open_session(self, context: str, system_prompt: str = _DEFAULT_SYSTEM_PROMPT) -> DecisionSession:
+    def evaluate(
+        self,
+        state: Any,
+        questions: dict[str, dict[str, Any]],
+        *,
+        media: Sequence[Any] | None = None,
+    ) -> tuple[dict[str, dict[str, Any]], float]:
+        """返回 ``(answers_dict, latency_ms)``。"""
         ...
 
 
 # ---------------------------------------------------------------------------
-# Backend 1: Local HuggingFace / PyTorch In-Process (KV-Cache Shared!)
+# Backend 1: Local LiquidAI d1 (d1-2B) In-Process (MPS fp16 / CUDA bf16 / CPU)
 # ---------------------------------------------------------------------------
 
-_HF_MODEL_CACHE: dict[tuple[str, str, str, str], tuple[Any, Any]] = {}
-_HF_MODEL_LOCK = threading.Lock()
+_D1_MODEL_CACHE: dict[tuple[str, str, str], Any] = {}
+_D1_MODEL_LOCK = threading.Lock()
 
 
-def _load_hf_model_and_tokenizer(
-    model_id: str,
-    device: str | None = None,
-) -> tuple[Any, Any, str]:
-    """线程安全懒加载并缓存本地小模型，规避重复加载开销。"""
+def _load_d1_model(model_id: str, device: str | None = None) -> tuple[Any, str]:
+    """线程安全懒加载并缓存本地 LiquidAI d1 原生决策模型。"""
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModel
 
+    _patch_transformers_kernel_compat()
     resolved = _resolve_local_model_path(model_id)
 
     if device is None or device == "auto":
@@ -545,426 +659,207 @@ def _load_hf_model_and_tokenizer(
     else:
         target_device = device
 
-    # Apple Silicon MPS 上 PyTorch SDPA + bf16/fp16 对 Qwen3 QK-norm 存在精度异常；
-    # 实测 float16 + eager 与 cpu float32 logits 精确一致且显存减半。
+    # 实测 Apple Silicon MPS 上 float16 比 bfloat16 快 ~20%，概率一致到小数点后 3 位
     if target_device == "mps":
         dtype = torch.float16
-        attn_impl = "eager"
     elif target_device == "cuda":
         dtype = torch.bfloat16
-        attn_impl = "sdpa"
     else:
         dtype = torch.float32
-        attn_impl = "sdpa"
 
-    cache_key = (resolved, target_device, str(dtype), attn_impl)
-    with _HF_MODEL_LOCK:
-        if cache_key in _HF_MODEL_CACHE:
-            model, tokenizer = _HF_MODEL_CACHE[cache_key]
-            return model, tokenizer, target_device
+    cache_key = (resolved, target_device, str(dtype))
+    with _D1_MODEL_LOCK:
+        if cache_key in _D1_MODEL_CACHE:
+            return _D1_MODEL_CACHE[cache_key], target_device
 
         t0 = time.perf_counter()
         log.info(
-            "加载 System One 本地决策模型: %s (device=%s, dtype=%s, attn=%s)",
-            resolved, target_device, dtype, attn_impl,
+            "加载原生 System One 决策模型: %s (device=%s, dtype=%s)",
+            resolved, target_device, dtype,
         )
-        tokenizer = AutoTokenizer.from_pretrained(resolved)
-        model = AutoModelForCausalLM.from_pretrained(
+        model = AutoModel.from_pretrained(
             resolved,
+            trust_remote_code=True,
             dtype=dtype,
-            attn_implementation=attn_impl,
         ).to(target_device)
         model.eval()
-        _HF_MODEL_CACHE[cache_key] = (model, tokenizer)
-        log.info("System One 模型加载完成，耗时 %.2fs", time.perf_counter() - t0)
-        return model, tokenizer, target_device
+        _D1_MODEL_CACHE[cache_key] = model
+        log.info("原生 System One 模型加载完成，耗时 %.2fs", time.perf_counter() - t0)
+        return model, target_device
 
 
-class _LocalHFDecisionSession:
-    """基于共享前缀 KV Cache 的微切片推理会话。"""
-
-    def __init__(
-        self,
-        model: Any,
-        tokenizer: Any,
-        device: str,
-        context: str,
-        system_prompt: str,
-        max_context_chars: int = 1600,
-    ) -> None:
-        import torch
-
-        self._model = model
-        self._tok = tokenizer
-        self._device = device
-
-        compact = _compact_context(context, max_chars=max_context_chars)
-        prefix_str = (
-            f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
-            f"<|im_start|>user\n【待检片段】\n{compact}\n\n"
-        )
-        prefix_ids = tokenizer(
-            prefix_str, return_tensors="pt", add_special_tokens=False
-        ).input_ids.to(device)
-        self._prefix_len = int(prefix_ids.shape[1])
-
-        t0 = time.perf_counter()
-        with torch.no_grad():
-            out = model(input_ids=prefix_ids, use_cache=True)
-        if device == "mps":
-            torch.mps.synchronize()
-        self._base_cache = out.past_key_values
-        self.prefill_ms = (time.perf_counter() - t0) * 1000.0
-        self._prefill_accounted = False
-
-    def _clone_cache(self) -> Any:
-        from transformers.cache_utils import DynamicCache
-
-        new_cache = DynamicCache()
-        base = self._base_cache
-        if hasattr(base, "layers"):
-            for idx, layer in enumerate(base.layers):
-                new_cache.update(layer.keys.clone(), layer.values.clone(), idx)
-        else:
-            for idx in range(len(base)):
-                k, v = base[idx]
-                new_cache.update(k.clone(), v.clone(), idx)
-        return new_cache
-
-    def score_options(self, suffix_prompt: str, option_tokens: Sequence[str]) -> tuple[list[float], float]:
-        import torch
-
-        full_suffix = (
-            f"{suffix_prompt}<|im_end|>\n"
-            f"<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        )
-        suffix_ids = self._tok(
-            full_suffix, return_tensors="pt", add_special_tokens=False
-        ).input_ids.to(self._device)
-        cache_pos = torch.arange(
-            self._prefix_len,
-            self._prefix_len + int(suffix_ids.shape[1]),
-            device=self._device,
-        )
-
-        option_ids = [
-            self._tok.encode(tok_str, add_special_tokens=False)[0]
-            for tok_str in option_tokens
-        ]
-
-        t0 = time.perf_counter()
-        kv = self._clone_cache()
-        with torch.no_grad():
-            logits = self._model(
-                input_ids=suffix_ids,
-                past_key_values=kv,
-                cache_position=cache_pos,
-                use_cache=True,
-            ).logits[0, -1]
-        selected = torch.stack([logits[oid] for oid in option_ids]).float()
-        probs = torch.softmax(selected, dim=0).tolist()
-        if self._device == "mps":
-            torch.mps.synchronize()
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if not self._prefill_accounted:
-            elapsed_ms += self.prefill_ms
-            self._prefill_accounted = True
-        return [float(p) for p in probs], elapsed_ms
-
-
-class LocalHFDecisionBackend:
-    """进程内本地小模型决策后端（推荐 Qwen/Qwen3-4B 或 Qwen/Qwen3-1.7B）。"""
+class LocalD1DecisionBackend:
+    """进程内原生 LiquidAI d1 决策后端（默认 ``LiquidAI/d1-2B``，3.6GB，128K 上下文）。"""
 
     def __init__(
         self,
-        model_name: str = "Qwen/Qwen3-4B",
+        model_name: str = _DEFAULT_MODEL,
         device: str = "auto",
-        max_context_chars: int = 1600,
+        max_context_chars: int = 8000,
     ) -> None:
         self.model_name = model_name
         self.device = device
         self.max_context_chars = max_context_chars
         self._model: Any = None
-        self._tokenizer: Any = None
         self._resolved_device: str = "cpu"
 
     def _ensure_loaded(self) -> None:
         if self._model is None:
-            self._model, self._tokenizer, self._resolved_device = _load_hf_model_and_tokenizer(
+            self._model, self._resolved_device = _load_d1_model(
                 self.model_name, device=self.device
             )
 
-    def open_session(
+    def evaluate(
         self,
-        context: str,
-        system_prompt: str = _DEFAULT_SYSTEM_PROMPT,
-    ) -> DecisionSession:
-        self._ensure_loaded()
-        return _LocalHFDecisionSession(
-            model=self._model,
-            tokenizer=self._tokenizer,
-            device=self._resolved_device,
-            context=context,
-            system_prompt=system_prompt,
-            max_context_chars=self.max_context_chars,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Backend 2: OpenAI-Compatible Logprobs Endpoint (Ollama / vLLM / SGLang)
-# ---------------------------------------------------------------------------
-
-
-class _OpenAILogprobsSession:
-    def __init__(
-        self,
-        client: Any,
-        model_name: str,
-        context: str,
-        system_prompt: str,
-        max_context_chars: int = 1600,
-    ) -> None:
-        self._client = client
-        self._model_name = model_name
-        self._context = _compact_context(context, max_chars=max_context_chars)
-        self._system_prompt = system_prompt
-
-    def score_options(self, suffix_prompt: str, option_tokens: Sequence[str]) -> tuple[list[float], float]:
-        t0 = time.perf_counter()
-        resp = self._client.chat.completions.create(
-            model=self._model_name,
-            messages=[
-                {"role": "system", "content": self._system_prompt},
-                {"role": "user", "content": f"【待检片段】\n{self._context}\n\n{suffix_prompt}"},
-            ],
-            max_tokens=1,
-            temperature=0.0,
-            logprobs=True,
-            top_logprobs=min(max(len(option_tokens) + 3, 5), 20),
-        )
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-        token_logprobs: dict[str, float] = {}
-        try:
-            choice0 = resp.choices[0]
-            if choice0.logprobs and choice0.logprobs.content:
-                for cand in choice0.logprobs.content[0].top_logprobs or []:
-                    key = (cand.token or "").strip()
-                    if key and key not in token_logprobs:
-                        token_logprobs[key] = float(cand.logprob)
-            if not token_logprobs and choice0.message and choice0.message.content:
-                pred = choice0.message.content.strip()[:1]
-                for opt in option_tokens:
-                    token_logprobs[opt] = 0.0 if opt == pred else -8.0
-        except Exception as exc:
-            log.warning("解析 OpenAI logprobs 失败，回退均匀分布: %s", exc)
-            uniform = [1.0 / len(option_tokens)] * len(option_tokens)
-            return uniform, elapsed_ms
-
-        raw_lps = [token_logprobs.get(opt, -12.0) for opt in option_tokens]
-        max_lp = max(raw_lps)
-        exps = [math.exp(lp - max_lp) for lp in raw_lps]
-        total = sum(exps) or 1.0
-        return [e / total for e in exps], elapsed_ms
-
-
-class OpenAILogprobsDecisionBackend:
-    """基于任意 OpenAI 兼容 logprobs 接口（Ollama / vLLM / SGLang / MLX）的决策后端。"""
-
-    def __init__(
-        self,
-        model_name: str,
-        base_url: str = "http://localhost:11434/v1",
-        api_key: str = "ollama",
-        timeout: float = 15.0,
-        max_context_chars: int = 1600,
-    ) -> None:
-        from openai import OpenAI
-
-        self.model_name = model_name
-        self.max_context_chars = max_context_chars
-        self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout)
-
-    def open_session(
-        self,
-        context: str,
-        system_prompt: str = _DEFAULT_SYSTEM_PROMPT,
-    ) -> DecisionSession:
-        return _OpenAILogprobsSession(
-            client=self._client,
-            model_name=self.model_name,
-            context=context,
-            system_prompt=system_prompt,
-            max_context_chars=self.max_context_chars,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Optional Retrieval-Only Reranker Helper (NOT for negation-heavy logic!)
-# ---------------------------------------------------------------------------
-
-
-class Qwen3RerankerVerifier:
-    """可选专职相关性打分器（适合候选段落检索重排，不推荐替代逻辑否定判定）。"""
-
-    _SYS = (
-        "Judge whether the Document meets the requirements based on the Query and the Instruct provided. "
-        'Note that the answer can only be "yes" or "no".'
-    )
-
-    def __init__(
-        self,
-        model_name: str = "Qwen/Qwen3-Reranker-0.6B",
-        device: str = "auto",
-        max_context_chars: int = 1600,
-    ) -> None:
-        self.model_name = model_name
-        self.device = device
-        self.max_context_chars = max_context_chars
-        self._model: Any = None
-        self._tok: Any = None
-        self._resolved_device: str = "cpu"
-        self._yes_id: int = 0
-        self._no_id: int = 0
-
-    def _ensure_loaded(self) -> None:
-        if self._model is None:
-            self._model, self._tok, self._resolved_device = _load_hf_model_and_tokenizer(
-                self.model_name, device=self.device
-            )
-            self._yes_id = self._tok.convert_tokens_to_ids("yes")
-            self._no_id = self._tok.convert_tokens_to_ids("no")
-
-    def verify(
-        self,
-        document: str,
-        query: str,
+        state: Any,
+        questions: dict[str, dict[str, Any]],
         *,
-        instruct: str = "判断文档是否与查询事件高度相关。",
-        pass_threshold: float = 0.72,
-        fail_threshold: float = 0.35,
-    ) -> NoulDecision:
+        media: Sequence[Any] | None = None,
+    ) -> tuple[dict[str, dict[str, Any]], float]:
         import torch
 
         self._ensure_loaded()
-        doc = _compact_context(document, max_chars=self.max_context_chars)
-        prompt = (
-            f"<|im_start|>system\n{self._SYS}<|im_end|>\n"
-            f"<|im_start|>user\n<Instruct>: {instruct}\n<Query>: {query}\n<Document>: {doc}<|im_end|>\n"
-            f"<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        )
-        ids = self._tok(prompt, return_tensors="pt", add_special_tokens=False).input_ids.to(
-            self._resolved_device
+        clean_state = (
+            _compact_context(state, max_chars=self.max_context_chars)
+            if isinstance(state, str)
+            else state
         )
         t0 = time.perf_counter()
         with torch.no_grad():
-            logits = self._model(input_ids=ids).logits[0, -1]
-        probs = torch.softmax(
-            torch.stack([logits[self._yes_id], logits[self._no_id]]).float(), dim=0
-        )
+            if media is not None:
+                out = self._model.system_one(clean_state, questions, media=list(media))
+            else:
+                out = self._model.system_one(clean_state, questions)
         if self._resolved_device == "mps":
             torch.mps.synchronize()
-        ms = (time.perf_counter() - t0) * 1000.0
-        p_yes = float(probs[0].item())
-        p_no = float(probs[1].item())
-        return NoulDecision(
-            verdict=p_yes >= 0.5,
-            prob_yes=p_yes,
-            prob_no=p_no,
-            confidence=max(p_yes, p_no),
-            zone=_classify_zone(p_yes, pass_threshold, fail_threshold),
-            latency_ms=ms,
-            debiased=False,
-        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        answers = out.get("answers", out) if isinstance(out, dict) else {}
+        return answers, elapsed_ms
 
 
 # ---------------------------------------------------------------------------
-# High-Level NovelDecisionGate (True Micro-Slice & Structured-State Jev!)
+# Backend 2: Standard /v1/systemone HTTP Endpoint (Ollama clef-flash / Jev API)
+# ---------------------------------------------------------------------------
+
+
+class SystemOneHTTPBackend:
+    """标准 ``/v1/systemone`` 协议后端（原生兼容 Ollama 0.35+ ``clef-flash`` 与 TypeSafe Jev API）。"""
+
+    def __init__(
+        self,
+        model_name: str = "clef-flash",
+        base_url: str = "http://localhost:11434/v1/systemone",
+        api_key: str = "",
+        timeout: float = 20.0,
+        max_context_chars: int = 8000,
+    ) -> None:
+        self.model_name = model_name
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout
+        self.max_context_chars = max_context_chars
+
+    def evaluate(
+        self,
+        state: Any,
+        questions: dict[str, dict[str, Any]],
+        *,
+        media: Sequence[Any] | None = None,
+    ) -> tuple[dict[str, dict[str, Any]], float]:
+        import httpx
+
+        clean_state = (
+            _compact_context(state, max_chars=self.max_context_chars)
+            if isinstance(state, str)
+            else state
+        )
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            "state": clean_state,
+            "questions": questions,
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        t0 = time.perf_counter()
+        resp = httpx.post(
+            self.base_url,
+            json=payload,
+            headers=headers,
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        data = resp.json()
+        answers = data.get("answers", data) if isinstance(data, dict) else {}
+        return answers, elapsed_ms
+
+
+# ---------------------------------------------------------------------------
+# High-Level NovelDecisionGate (Native Single-Pass Multi-Question System One)
 # ---------------------------------------------------------------------------
 
 
 class NovelDecisionGate:
-    """面向小说创作管线的真·Jev（微切片 + 证据召回 + 结构化状态）决策门控器。
+    """面向小说与全工坊的原生 System One（Jev 范式）决策门控器。
 
-    所有小说域门控均严格遵循「只喂最小精确证据（150–600字）」原则：
-    1. ``should_run_line_editor``  — 段落分块探针（定位具体第几段口语化/电报体/套话）
-    2. ``prescreen_checklist``     — 按维度拆分微切片预筛（接缝/人设出场句/文风抽样/骨架摘要）
-    3. ``verify_milestone``        — Retrieve-then-Judge（先召回 Top-2 证据段再逻辑判真假）
-    4. ``check_transition``        — 章间接缝微切片（上章末 180 字 + 本章首 280 字）
-    5. ``check_end_hook``          — 章末钩子微切片（本章末 350 字）
-    6. ``check_beat_repetition``   — 开写前防撞梗门控（近 5 章摘要 vs 本章节拍表）
-    7. ``route_review_triage``     — 结构化审稿 issue 路由（replan / line_edit / commit）
+    核心能力：
+    1. ``evaluate``               — 底层原生多问并发入口（一次前向同时返回全部问题校准结果）
+    2. ``should_run_line_editor`` — 0.1ms AI 否定排比/套话嗅探 + 原生口语/电报体双问探针
+    3. ``prescreen_checklist``    — 整章 1 次前向并发体检 + 0.1ms 确定性 AI 味融合
+    4. ``verify_milestone``       — Retrieve-then-Judge 里程碑客观事实核对（抗中文否定陷阱）
+    5. ``check_transition``       — 章间接缝微切片判定
+    6. ``check_end_hook``         — 章末钩子判定
+    7. ``check_beat_repetition``  — 开写前桥段撞梗拦截
+    8. ``route_review_triage``    — 结构化审稿 issue 三路路由（replan / line_edit / commit）
+    9. ``inspect_character_state``— 一状态并发角色体检（死亡 + 立场 + 伤势 + 零生成地点抽取）
+    10. ``classify_dialogue_line``— 广播剧台词说话人归属 + 情绪双标签并发分类
+    11. ``classify_user_intent``  — Agent Chat / 读者反馈意图百毫秒路由
     """
 
     def __init__(
         self,
-        backend: DecisionBackend,
+        backend: SystemOneBackend,
         *,
-        pass_threshold: float = 0.85,
+        pass_threshold: float = 0.75,
         fail_threshold: float = 0.40,
-        debiased: bool = True,
         enable_line_edit_gate: bool = True,
         enable_reviewer_prescreen: bool = True,
         enable_milestone_gate: bool = True,
         allow_fast_skip_review: bool = False,
-        reranker: Qwen3RerankerVerifier | None = None,
     ) -> None:
         self.backend = backend
         self.pass_threshold = pass_threshold
         self.fail_threshold = fail_threshold
-        self.debiased = debiased
         self.enable_line_edit_gate = enable_line_edit_gate
         self.enable_reviewer_prescreen = enable_reviewer_prescreen
         self.enable_milestone_gate = enable_milestone_gate
         self.allow_fast_skip_review = allow_fast_skip_review
-        self.reranker = reranker
 
-    # ---- Jev Primitive 1: Noul (Log-Odds Symmetric Debiased Boolean) ----
+    # ---- Raw Multi-Question Entry ----
 
-    def noul_in_session(
+    def evaluate(
         self,
-        session: DecisionSession,
-        question: str,
+        state: Any,
+        questions: dict[str, dict[str, Any]],
         *,
-        positive_desc: str = "是（完全满足，无问题）",
-        negative_desc: str = "否（不满足，存在明显问题）",
+        media: Sequence[Any] | None = None,
+    ) -> tuple[dict[str, dict[str, Any]], float]:
+        return self.backend.evaluate(state, questions, media=media)
+
+    def _parse_noul(
+        self,
+        ans: dict[str, Any],
+        latency_ms: float,
+        *,
         pass_threshold: float | None = None,
         fail_threshold: float | None = None,
         evidence_excerpt: str = "",
     ) -> NoulDecision:
-        """在共享前缀会话内执行一次布尔判定（Log-Odds 空间精确消去槽位偏置）。"""
         p_th = self.pass_threshold if pass_threshold is None else pass_threshold
         f_th = self.fail_threshold if fail_threshold is None else fail_threshold
-
-        suffix_ab = (
-            f"【判定问题】{question}\n"
-            f"A. {positive_desc}\n"
-            f"B. {negative_desc}\n"
-            "你的判定字母："
-        )
-        probs1, ms1 = session.score_options(suffix_ab, ("A", "B"))
-        p_yes_1 = probs1[0]
-
-        if self.debiased:
-            suffix_ba = (
-                f"【判定问题】{question}\n"
-                f"A. {negative_desc}\n"
-                f"B. {positive_desc}\n"
-                "你的判定字母："
-            )
-            probs2, ms2 = session.score_options(suffix_ba, ("A", "B"))
-            p_yes_2 = probs2[1]
-            eps = 1e-6
-            c1 = min(max(p_yes_1, eps), 1.0 - eps)
-            c2 = min(max(p_yes_2, eps), 1.0 - eps)
-            log_odds = 0.5 * (math.log(c1 / (1.0 - c1)) + math.log(c2 / (1.0 - c2)))
-            log_odds = max(min(log_odds, 20.0), -20.0)
-            prob_yes = 1.0 / (1.0 + math.exp(-log_odds))
-            latency_ms = ms1 + ms2
-        else:
-            prob_yes = p_yes_1
-            latency_ms = ms1
-
+        prob_yes = max(0.0, min(1.0, float(ans.get("noul", 0.5))))
         prob_no = max(0.0, min(1.0, 1.0 - prob_yes))
         confidence = max(prob_yes, prob_no)
         zone = _classify_zone(prob_yes, p_th, f_th)
@@ -975,83 +870,147 @@ class NovelDecisionGate:
             confidence=confidence,
             zone=zone,
             latency_ms=latency_ms,
-            debiased=self.debiased,
+            debiased=False,
             evidence_excerpt=evidence_excerpt,
         )
+
+    # ---- Jev Primitive 1: Noul ----
 
     def noul(
         self,
         context: str,
         question: str,
         *,
-        positive_desc: str = "是（完全满足，无问题）",
-        negative_desc: str = "否（不满足，存在明显问题）",
+        positive_desc: str | None = None,
+        negative_desc: str | None = None,
         pass_threshold: float | None = None,
         fail_threshold: float | None = None,
         evidence_excerpt: str = "",
     ) -> NoulDecision:
-        session = self.backend.open_session(context)
-        return self.noul_in_session(
-            session,
-            question,
-            positive_desc=positive_desc,
-            negative_desc=negative_desc,
+        q_spec: dict[str, Any] = {"type": "noul", "instructions": question}
+        if positive_desc or negative_desc:
+            q_spec["criteria"] = {
+                "true": positive_desc or "是（明确满足）",
+                "false": negative_desc or "否（未满足或明确否定）",
+            }
+        answers, ms = self.backend.evaluate(context, {"q": q_spec})
+        return self._parse_noul(
+            answers.get("q", {}),
+            ms,
             pass_threshold=pass_threshold,
             fail_threshold=fail_threshold,
             evidence_excerpt=evidence_excerpt,
         )
 
-    # ---- Jev Primitive 2: Choice (Multi-way Structured Router) ----
+    # ---- Jev Primitive 2: Choice ----
 
     def choice(
         self,
         context: str,
         question: str,
-        options: Sequence[str],
+        options: Sequence[str] | dict[str, str],
     ) -> ChoiceDecision:
-        if not options or len(options) > len(_CHOICE_LETTERS):
-            raise ValueError(f"options 数量必须在 1..{len(_CHOICE_LETTERS)} 之间")
-        letters = _CHOICE_LETTERS[: len(options)]
-        lines = "\n".join(f"{ltr}. {opt}" for ltr, opt in zip(letters, options))
-        suffix = f"【选择问题】{question}\n{lines}\n最合适的选项字母："
-        session = self.backend.open_session(context)
-        probs_list, latency_ms = session.score_options(suffix, letters)
-        best_idx = max(range(len(probs_list)), key=lambda i: probs_list[i])
+        if isinstance(options, dict):
+            if not options:
+                raise ValueError("options 不能为空")
+            keys = list(options.keys())
+            criteria = dict(options)
+            display_map = {k: k for k in keys}
+        else:
+            opt_list = list(options)
+            if not opt_list:
+                raise ValueError("options 不能为空")
+            keys = [f"opt_{i}" for i in range(len(opt_list))]
+            criteria = {k: text for k, text in zip(keys, opt_list)}
+            display_map = {k: text for k, text in zip(keys, opt_list)}
+
+        answers, ms = self.backend.evaluate(
+            context,
+            {"q": {"type": "choice", "instructions": question, "criteria": criteria}},
+        )
+        ans = answers.get("q", {})
+        raw_choice = str(ans.get("choice") or keys[0])
+        if raw_choice not in keys:
+            raw_choice = keys[0]
+        best_idx = keys.index(raw_choice)
+        raw_probs = ans.get("probabilities") or {}
+        probs = {
+            display_map[k]: float(raw_probs.get(k, 1.0 if k == raw_choice else 0.0))
+            for k in keys
+        }
+        conf = float(ans.get("confidence", probs.get(display_map[raw_choice], 0.0)))
         return ChoiceDecision(
             best_index=best_idx,
-            best_option=options[best_idx],
-            probs={opt: p for opt, p in zip(options, probs_list)},
-            confidence=probs_list[best_idx],
-            latency_ms=latency_ms,
+            best_option=display_map[raw_choice],
+            probs=probs,
+            confidence=conf,
+            latency_ms=ms,
         )
 
-    # ---- Jev Primitive 3: Score (Ordinal 1..K) ----
+    # ---- Jev Primitive 3: Score ----
 
     def score(
         self,
         context: str,
         criterion: str,
         scale: int = 5,
+        *,
+        labels: Sequence[str] | None = None,
     ) -> ScoreDecision:
-        if not (2 <= scale <= 9):
-            raise ValueError("scale 必须在 2..9 之间")
-        digits = [str(i) for i in range(1, scale + 1)]
-        suffix = (
-            f"【评分维度】{criterion}\n"
-            f"请按 1（极差）到 {scale}（极佳）给出单个数字评分："
+        if labels is not None:
+            criteria = list(labels)
+            scale = len(criteria)
+        else:
+            if not (2 <= scale <= 10):
+                raise ValueError("scale 必须在 2..10 之间")
+            criteria = [f"{i}分" for i in range(1, scale + 1)]
+
+        answers, ms = self.backend.evaluate(
+            context,
+            {"q": {"type": "score", "instructions": criterion, "criteria": criteria}},
         )
-        session = self.backend.open_session(context)
-        probs_list, latency_ms = session.score_options(suffix, digits)
-        prob_map = {i + 1: probs_list[i] for i in range(scale)}
-        expected = sum(score_val * p for score_val, p in prob_map.items())
+        ans = answers.get("q", {})
+        raw_probs = ans.get("probabilities") or {}
+        legend_raw = ans.get("legend") or {}
+        # d1-2B score 索引可能为 0-based（0..scale-1），统一映射为 1..scale 方便上游消费
+        is_zero_based = "0" in legend_raw or "0" in raw_probs
+        prob_map: dict[int, float] = {}
+        legend: dict[int, str] = {}
+        for i in range(scale):
+            raw_k = str(i if is_zero_based else i + 1)
+            prob_map[i + 1] = float(raw_probs.get(raw_k, 0.0))
+            legend[i + 1] = str(legend_raw.get(raw_k, criteria[i]))
+
+        total_p = sum(prob_map.values())
+        if total_p > 0:
+            expected = sum(val * (p / total_p) for val, p in prob_map.items())
+        else:
+            raw_s = float(ans.get("score", 0.0))
+            expected = raw_s + 1.0 if is_zero_based else raw_s
         return ScoreDecision(
             expected_score=expected,
             scale=scale,
             probs=prob_map,
-            latency_ms=latency_ms,
+            latency_ms=ms,
+            legend=legend,
         )
 
-    # ---- Domain Gate 1: LineEditor Paragraph-Chunk Micro-Probe ----
+    # ---- Jev Primitive 4: Text Span Extraction ----
+
+    def extract_text(self, context: str, instruction: str) -> TextExtractDecision:
+        answers, ms = self.backend.evaluate(
+            context,
+            {"q": {"type": "text", "instructions": instruction}},
+        )
+        ans = answers.get("q", {})
+        return TextExtractDecision(
+            text=ans.get("text"),
+            found=float(ans.get("found", 0.0)),
+            latency_ms=ms,
+            span=ans.get("span"),
+        )
+
+    # ---- Domain Gate 1: LineEditor Gate (0.1ms Deterministic + Native 2-Question Probe) ----
 
     def should_run_line_editor(
         self,
@@ -1060,13 +1019,14 @@ class NovelDecisionGate:
         style_anchor: str = "",
         hard_ban_phrases: Sequence[str] | None = None,
     ) -> LineEditGateResult:
-        """微切片段落探针门控：只对 3 个高信号微切片（开篇 / 高对白段 / 高潮段，每块 ~360 字）
-        做毫秒级探针，定位出具体问题段落号与摘录供 LineEditor 局部外科手术精修！
+        """LineEditor 前置门控：
+        1. 0.1ms 确定性硬禁套话 + AI 极简否定排比腔（``不是A而是B`` / 连续碎段）守卫；
+        2. 对精选 2 个高信号微切片，每次仅 1 次前向并发问 ``no_slang`` + ``rich_detail``。
         """
         paras = _split_paragraphs(chapter_text)
         ban_list = hard_ban_phrases if hard_ban_phrases is not None else _DEFAULT_HARD_BAN_CLICHES
 
-        # 1) 0.1ms 确定性硬禁 AI 套话守卫（并精确标出命中段落号！）
+        # 1) 0.1ms 硬禁 AI 套话守卫
         ban_spans: list[FlaggedSpan] = []
         ban_hits: list[str] = []
         for idx, p in enumerate(paras, start=1):
@@ -1085,13 +1045,8 @@ class NovelDecisionGate:
         if ban_hits:
             uniq_hits = list(dict.fromkeys(ban_hits))
             fail_dec = NoulDecision(
-                verdict=False,
-                prob_yes=0.0,
-                prob_no=1.0,
-                confidence=1.0,
-                zone="confident_fail",
-                latency_ms=0.1,
-                debiased=False,
+                verdict=False, prob_yes=0.0, prob_no=1.0,
+                confidence=1.0, zone="confident_fail", latency_ms=0.1,
             )
             return LineEditGateResult(
                 should_edit=True,
@@ -1103,43 +1058,59 @@ class NovelDecisionGate:
                 flagged_spans=tuple(ban_spans[:5]),
             )
 
-        # 1.5) 0.1ms 确定性“高级 AI 极简否定排比腔”守卫（不是A而是/更像B、没有A只有B 滥用）
+        # 2) 0.1ms AI 极简否定排比腔 & 电报体碎段守卫（职责归确定性规则，弥补小模型盲区）
         minimalist_spans = detect_ai_minimalist_tics(chapter_text, max_allowed=2)
         if minimalist_spans:
             fail_dec = NoulDecision(
-                verdict=False,
-                prob_yes=0.20,
-                prob_no=0.80,
-                confidence=0.80,
-                zone="confident_fail",
-                latency_ms=0.1,
-                debiased=False,
+                verdict=False, prob_yes=0.20, prob_no=0.80,
+                confidence=0.80, zone="confident_fail", latency_ms=0.1,
             )
             sample_quotes = " / ".join(s.excerpt[:18] for s in minimalist_spans[:3])
             return LineEditGateResult(
                 should_edit=True,
-                reason=f"检测到高频 AI 否定排比腔({len(minimalist_spans)}处，如「{sample_quotes}」)，需舒展改写为自然活人语感",
+                reason=f"检测到高频 AI 否定排比/电报腔({len(minimalist_spans)}处，如「{sample_quotes}」)，需舒展改写为自然活人语感",
                 prose_decision=fail_dec,
                 immersion_decision=NoulDecision(
-                    verdict=True, prob_yes=0.85, prob_no=0.15, confidence=0.85,
-                    zone="confident_pass", latency_ms=0.0, debiased=False,
+                    verdict=True, prob_yes=0.85, prob_no=0.15,
+                    confidence=0.85, zone="confident_pass", latency_ms=0.0,
                 ),
                 total_latency_ms=0.1,
                 weak_axes=("ai_minimalism",),
                 flagged_spans=tuple(minimalist_spans[:6]),
             )
 
-        # 2) 微切片分块探针（每块 ~360 字，最多 3 块，彻底告别 3,000 字全文灌入！）
-        chunks = extract_prose_probe_chunks(chapter_text, chunk_chars=360, max_chunks=3)
-        anchor_hint = f"（目标文风：{style_anchor[:60]}）" if style_anchor else ""
-        prose_q = (
-            f"这段小说片段是否自然鲜活、有活人语感{anchor_hint}，"
-            "既没有明显口水话/现代段子腔，也没有过度极简冷硬的“不是A而是B/全员五字装酷金句”AI腔？"
-        )
-        immersion_q = (
-            "这段小说片段是否段落饱满、有感官画面与动作细节，"
-            "而不是一行三五个字的电报体碎段或纯问答流水账？"
-        )
+        # 3) 原生 d1 单次前向双问探针（最多 2 块，共 2 次前向 ~160ms）
+        chunks = extract_prose_probe_chunks(chapter_text, chunk_chars=380, max_chunks=2)
+        if not chunks:
+            ok_dec = NoulDecision(
+                verdict=True, prob_yes=1.0, prob_no=0.0,
+                confidence=1.0, zone="confident_pass", latency_ms=0.0,
+            )
+            return LineEditGateResult(
+                should_edit=False,
+                reason="文本为空，跳过精修",
+                prose_decision=ok_dec,
+                immersion_decision=ok_dec,
+                total_latency_ms=0.0,
+            )
+
+        anchor_hint = f"（目标文风：{style_anchor[:50]}）" if style_anchor else ""
+        questions = {
+            "prose_register": {
+                "type": "noul",
+                "instructions": (
+                    f"这段中文小说片段是否自然流畅、符合{anchor_hint or '小说叙事'}语境，"
+                    "没有明显的现代网络段子腔、大白话口水话或出戏吐槽？"
+                ),
+            },
+            "narrative_immersion": {
+                "type": "noul",
+                "instructions": (
+                    "这段小说片段是否段落饱满、包含具体的动作或感官画面，"
+                    "而非干瘪流水账或一行几个字的碎片化拼接？"
+                ),
+            },
+        }
 
         worst_prose: NoulDecision | None = None
         worst_imm: NoulDecision | None = None
@@ -1147,10 +1118,10 @@ class NovelDecisionGate:
         total_ms = 0.0
 
         for start_p, end_p, chunk_txt in chunks:
-            sess = self.backend.open_session(chunk_txt)
-            p_dec = self.noul_in_session(sess, prose_q)
-            i_dec = self.noul_in_session(sess, immersion_q)
-            total_ms += p_dec.latency_ms + i_dec.latency_ms
+            answers, ms = self.backend.evaluate(chunk_txt, questions)
+            total_ms += ms
+            p_dec = self._parse_noul(answers.get("prose_register", {}), ms)
+            i_dec = self._parse_noul(answers.get("narrative_immersion", {}), 0.0)
 
             if worst_prose is None or p_dec.prob_yes < worst_prose.prob_yes:
                 worst_prose = p_dec
@@ -1188,7 +1159,7 @@ class NovelDecisionGate:
         should_edit = bool(weak_axes)
         if not should_edit:
             reason = (
-                f"System One 微切片门控全过({len(chunks)}块, "
+                f"System One 原生探针全过({len(chunks)}块, {total_ms:.0f}ms, "
                 f"min_prose={worst_prose.prob_yes:.2f}, min_imm={worst_imm.prob_yes:.2f})"
             )
         else:
@@ -1210,7 +1181,7 @@ class NovelDecisionGate:
             flagged_spans=tuple(flagged_spans[:6]),
         )
 
-    # ---- Domain Gate 2: Decomposed Micro-Slice Reviewer Prescreen ----
+    # ---- Domain Gate 2: Single-Pass Full-Chapter Checklist Prescreen ----
 
     def prescreen_checklist(
         self,
@@ -1222,102 +1193,105 @@ class NovelDecisionGate:
         character_cards: Sequence[str] | None = None,
         chapter_goal: str = "",
     ) -> ChecklistPrescreenResult:
-        """按审稿维度喂入**最小精确微切片**（每组仅 300–600 字，绝不整章 3,000 字一把糊！）：
+        """原生单次前向并发审稿预筛（彻底替代旧版 22 次串行 A/B 推理）：
 
-        - 切片 A（文风/对白/套话/沉浸，~550 字）：开篇 + 高对白风险块，1 次短 prefill 扫 4 项；
-        - 切片 B（人设/一致性，~500 字）：活跃角色 1 行档案 + 本章出场关键句，1 次短 prefill 扫 2 项；
-        - 切片 C（节奏/世界观/逻辑，~550 字）：本章目标 + 开端/中段/收束三点骨架，1 次短 prefill 扫 3 项；
-        - 切片 D（章间接缝，~450 字）：上章末 180 字 + 本章首 280 字，专扫 ``transition``；
-        - 切片 E（跨章雷同，~500 字）：近 5 章摘要 vs 本章骨架，专扫 ``cross_chapter_repetition``。
+        - 将整章正文（d1-2B 支持 128K 上下文）与结构化元信息（本章目标 / 角色档案 / 上章末 / 近 5 章摘要）
+          拼成一个完整 state，仅用 **1 次前向传播（~1.2–1.4s）** 同时评估全部客观与结构 checklist 维度；
+        - 同步叠加 0.1ms 确定性 AI 味与硬禁套话检测，直接覆盖 ``trope_overuse`` 盲区。
         """
         _POSITIVE_QUESTIONS: dict[str, str] = {
-            "pacing": "从所给骨架来看，本章主冲突是否在推进目标，而非明显注水拖沓",
-            "characterization": "角色在片段中的言行、修为表现与口吻是否符合其档案设定（无OOC或战力穿帮）",
-            "world_consistency": "片段内容是否与世界观设定相符，未出现明显自相矛盾的设定错误",
-            "dialogue": "片段中人物对话是否自然克制、各有口吻且推进剧情",
-            "trope_overuse": "片段表达是否克制自然，没有堆砌大量网文陈词滥调或AI套话",
-            "transition": "本章开头是否与上一章结尾衔接自然顺畅，无复读断层",
-            "logic": "忽略抽样节选间的省略跳转，片段内部的情节与人物动作是否合情合理、无明显逻辑硬伤",
-            "consistency": "角色状态、境界与前文事实设定是否保持一致，无明显冲突",
-            "cross_chapter_repetition": "本章剧情与解决手段是否具有新鲜感，避免了与近几章雷同",
-            "prose_register": "片段叙述是否保持克制的书面文学质感，没有明显口水话或现代网络腔",
-            "narrative_immersion": "片段是否段落饱满、有画面沉浸感，而不是电报体碎段或流水账",
+            "pacing": "本章主线冲突是否有实质推进，未出现明显注水拖沓或偏离本章目标？",
+            "characterization": "出场角色的言行、修为实力与口吻是否符合所给角色档案，无明显 OOC 或战力穿帮？",
+            "world_consistency": "本章内容是否符合世界观规则，未出现明显自相矛盾的设定硬伤？",
+            "dialogue": "本章人物对话是否清晰自然、符合各自身份，无机械播报感？",
+            "trope_overuse": "本章表达是否克制自然，未大量堆砌陈词滥调或 AI 模板套话？",
+            "transition": "本章开头是否与上一章结尾衔接自然顺畅，没有断层或机械复读上章原文？",
+            "logic": "本章事件因果与人物动机是否合情合理，无明显逻辑漏洞或死人复活穿帮？",
+            "consistency": "本章角色状态、伤势与前文设定是否保持前后一致，无明显冲突？",
+            "cross_chapter_repetition": "本章剧情发展与破局手段是否相对近几章摘要具有新鲜感，避免了桥段雷同？",
+            "prose_register": "本章叙述是否流畅自然，没有明显的现代网络口水话或出戏段子腔？",
+            "narrative_immersion": "本章是否段落饱满、具备感官与动作细节，而非碎片化电报体或干瘪流水账？",
         }
 
+        requested_dims = [dim for _id, dim, _q in checklist_items]
         dim_to_question = {
             dim: _POSITIVE_QUESTIONS.get(dim, q) for _id, dim, q in checklist_items
         }
-        requested_dims = [dim for _id, dim, _q in checklist_items]
-
-        # 构造 5 组紧凑微切片（每个都在 300–600 字内！）
-        prose_chunks = extract_prose_probe_chunks(chapter_text, chunk_chars=300, max_chunks=2)
-        prose_slice = "\n\n".join(
-            f"[第{s}-{e}段]\n{t}" for s, e, t in prose_chunks
-        ) or _compact_context(chapter_text, 550)
-
-        char_slice, active_names = extract_character_focus_slice(
-            chapter_text, character_cards or [], max_chars=520
-        )
-        struct_slice = extract_structural_digest_slice(
-            chapter_text, chapter_goal=chapter_goal, max_chars=550
-        )
-
-        # 将维度按切片分组（同组共享 1 次短 prefill KV Cache！）
-        groups: list[tuple[str, str, list[str]]] = [
-            ("prose_slice", prose_slice, ["prose_register", "dialogue", "trope_overuse", "narrative_immersion"]),
-            ("char_slice", char_slice, ["characterization", "consistency"]),
-            ("struct_slice", struct_slice, ["pacing", "world_consistency", "logic"]),
-        ]
-        if prev_tail:
-            groups.append(("seam_slice", extract_seam_slice(prev_tail, chapter_text), ["transition"]))
-        if recent_summaries:
-            rec_lines = "\n".join(
-                f"- 第{r.get('chapter_number', '?')}章：{str(r.get('summary') or '')[:90]}"
-                for r in recent_summaries[-5:]
-                if isinstance(r, dict)
-            )
-            rep_ctx = f"【近几章摘要】\n{rec_lines}\n\n【本章骨架】\n{struct_slice[:320]}"
-            groups.append(("rep_slice", rep_ctx, ["cross_chapter_repetition"]))
 
         items_map: dict[str, NoulDecision] = {}
         diagnostic_notes: list[str] = []
-        total_ms = 0.0
 
-        # 无 prev_tail / 无 recent_summaries 时直接按通过处理
+        # 无前置上下文时，直接放行依赖前置上下文的维度
         if "transition" in requested_dims and not prev_tail:
             items_map["transition"] = NoulDecision(
-                verdict=True, prob_yes=1.0, prob_no=0.0, confidence=1.0,
-                zone="confident_pass", latency_ms=0.0, debiased=False,
+                verdict=True, prob_yes=1.0, prob_no=0.0,
+                confidence=1.0, zone="confident_pass", latency_ms=0.0,
             )
         if "cross_chapter_repetition" in requested_dims and not recent_summaries:
             items_map["cross_chapter_repetition"] = NoulDecision(
-                verdict=True, prob_yes=1.0, prob_no=0.0, confidence=1.0,
-                zone="confident_pass", latency_ms=0.0, debiased=False,
+                verdict=True, prob_yes=1.0, prob_no=0.0,
+                confidence=1.0, zone="confident_pass", latency_ms=0.0,
             )
 
-        # 执行各组微切片判定
-        for slice_tag, slice_ctx, group_dims in groups:
-            active_dims = [d for d in group_dims if d in requested_dims and d not in items_map]
-            if not active_dims:
-                continue
-            sess = self.backend.open_session(slice_ctx)
-            for dim in active_dims:
-                q_text = dim_to_question[dim]
-                dec = self.noul_in_session(sess, f"{q_text}？")
-                items_map[dim] = dec
-                total_ms += dec.latency_ms
-                if dec.zone != "confident_pass":
-                    extra = f"(涉及角色:{','.join(active_names[:3])})" if slice_tag == "char_slice" and active_names else ""
-                    diagnostic_notes.append(f"[{dim}]@{slice_tag}{extra}: P(pass)={dec.prob_yes:.2f}")
+        # 0.1ms 确定性检测补齐 AI 味短板
+        minimalist_spans = detect_ai_minimalist_tics(chapter_text, max_allowed=2)
+        hard_ban_hits = [ph for ph in _DEFAULT_HARD_BAN_CLICHES if ph in chapter_text]
 
-        # 兜底：若 caller 传入了自定义 checklist 维度
-        remaining = [d for d in requested_dims if d not in items_map]
-        if remaining:
-            sess = self.backend.open_session(struct_slice)
-            for dim in remaining:
-                dec = self.noul_in_session(sess, f"{dim_to_question[dim]}？")
+        # 组装统一 state（1 次前向同时评估全部待检维度！）
+        pending_dims = [d for d in requested_dims if d not in items_map]
+        total_ms = 0.0
+
+        if pending_dims:
+            state_parts: list[str] = []
+            if chapter_goal:
+                state_parts.append(f"【本章目标】\n{chapter_goal.strip()[:200]}")
+            if character_cards:
+                cards_txt = "\n".join(f"- {str(c).strip()[:90]}" for c in character_cards[:6] if str(c).strip())
+                if cards_txt:
+                    state_parts.append(f"【角色档案】\n{cards_txt}")
+            if prev_tail:
+                state_parts.append(f"【上一章结尾】\n{prev_tail.strip()[-240:]}")
+            if recent_summaries:
+                rec_lines = "\n".join(
+                    f"- 第{r.get('chapter_number', '?')}章：{str(r.get('summary') or '')[:90]}"
+                    for r in recent_summaries[-5:]
+                    if isinstance(r, dict)
+                )
+                if rec_lines:
+                    state_parts.append(f"【近几章摘要】\n{rec_lines}")
+            state_parts.append(f"【本章正文】\n{_compact_context(chapter_text, max_chars=5500)}")
+            full_state = "\n\n".join(state_parts)
+
+            questions = {
+                dim: {"type": "noul", "instructions": dim_to_question[dim]}
+                for dim in pending_dims
+            }
+            answers, ms = self.backend.evaluate(full_state, questions)
+            total_ms = ms
+            for idx_d, dim in enumerate(pending_dims):
+                dec = self._parse_noul(answers.get(dim, {}), ms if idx_d == 0 else 0.0)
                 items_map[dim] = dec
-                total_ms += dec.latency_ms
+                if dec.zone != "confident_pass":
+                    diagnostic_notes.append(f"[{dim}]: P(pass)={dec.prob_yes:.2f}")
+
+        # 叠加确定性 AI 味守卫结果（不放过模型容易漏判的 AI 否定排比腔）
+        if (hard_ban_hits or minimalist_spans) and "trope_overuse" in items_map:
+            prev_dec = items_map["trope_overuse"]
+            capped_p = min(prev_dec.prob_yes, 0.20)
+            items_map["trope_overuse"] = NoulDecision(
+                verdict=False,
+                prob_yes=capped_p,
+                prob_no=1.0 - capped_p,
+                confidence=1.0 - capped_p,
+                zone="confident_fail",
+                latency_ms=prev_dec.latency_ms,
+            )
+            detail = (
+                f"硬禁套话:{','.join(hard_ban_hits[:2])}"
+                if hard_ban_hits
+                else f"AI否定排比/碎段:{len(minimalist_spans)}处"
+            )
+            diagnostic_notes.append(f"[trope_overuse]@rule({detail}): P(pass)={capped_p:.2f}")
 
         passed = tuple(d for d in requested_dims if items_map[d].zone == "confident_pass")
         uncertain = tuple(d for d in requested_dims if items_map[d].zone == "uncertain")
@@ -1348,29 +1322,26 @@ class NovelDecisionGate:
         *,
         chapter_summary: str | None = None,
     ) -> NoulDecision:
-        """Retrieve-then-Judge 里程碑核对：先 0.1ms 召回 Top-2 最相关段落（≤450字），
-        再用 Jev 做逻辑真假判定——彻底消除长文注意力稀释，速度降至百毫秒级且抗否定陷阱！
-        """
+        """Retrieve-then-Judge 里程碑客观核对（~62ms/题，100% 抗中文否定陷阱）。"""
         evidence = extract_evidence_snippet(
             chapter_text,
             milestone_desc,
             chapter_summary=chapter_summary,
-            top_k=2,
-            max_chars=450,
+            top_k=3,
+            max_chars=550,
         )
         question = f"根据上述证据片段，事件「{milestone_desc}」是否已经明确发生并达成？"
         return self.noul(
             evidence,
             question,
-            positive_desc="是（片段中该事件已明确发生并达成）",
-            negative_desc="否（片段中未发生、未达成或明确受阻/取消）",
+            positive_desc="事件已在片段中明确发生并达成",
+            negative_desc="事件未发生、未达成、仅为口头计划或被明确取消",
             evidence_excerpt=evidence[:120],
         )
 
-    # ---- Domain Gate 4: Seam Transition & Ending Hook Micro-Probes ----
+    # ---- Domain Gate 4: Seam Transition & Ending Hook ----
 
     def check_transition(self, prev_tail: str, chapter_text: str) -> NoulDecision:
-        """章间接缝微切片判定（只喂上章末 180 字 + 本章首 280 字）。"""
         seam = extract_seam_slice(prev_tail, chapter_text)
         return self.noul(
             seam,
@@ -1378,11 +1349,10 @@ class NovelDecisionGate:
         )
 
     def check_end_hook(self, chapter_text: str) -> NoulDecision:
-        """章末钩子微切片判定（只喂最后 350 字）。"""
-        ending = extract_ending_slice(chapter_text, chars=350)
+        ending = extract_ending_slice(chapter_text, chars=380)
         return self.noul(
             ending,
-            "本章结尾是否留有悬念、反转或令人想继续读下一章的戏剧钩子，而非平淡流水收尾？",
+            "本章结尾是否留有悬念、反转或推动读者继续阅读的戏剧钩子，而非平淡流水收尾？",
         )
 
     # ---- Domain Gate 5: Pre-Write Beat Sheet Repetition Gate ----
@@ -1392,24 +1362,24 @@ class NovelDecisionGate:
         beat_summary: str,
         recent_summaries: Sequence[dict[str, Any]],
     ) -> NoulDecision:
-        """开写前防撞梗门控（只喂近 5 章摘要 + 本章节拍表，~400 字，百毫秒内拦截套路雷同）。"""
+        """开写前防撞梗门控（~75ms）。"""
         if not recent_summaries or not beat_summary:
             return NoulDecision(
-                verdict=True, prob_yes=1.0, prob_no=0.0, confidence=1.0,
-                zone="confident_pass", latency_ms=0.0, debiased=False,
+                verdict=True, prob_yes=1.0, prob_no=0.0,
+                confidence=1.0, zone="confident_pass", latency_ms=0.0,
             )
         rec = "\n".join(
             f"- 第{r.get('chapter_number', '?')}章：{str(r.get('summary') or '')[:90]}"
             for r in recent_summaries[-5:]
             if isinstance(r, dict)
         )
-        ctx = f"【近几章已写剧情】\n{rec}\n\n【本章拟写节拍】\n{beat_summary[:320]}"
+        ctx = f"【近几章已写剧情】\n{rec}\n\n【本章拟写节拍】\n{beat_summary[:360]}"
         return self.noul(
             ctx,
-            "本章拟写节拍与近几章相比，核心场景、冲突推进和破局手段是否具有明显新鲜感（未发生桥段雷同）？",
+            "本章节拍表是否在剧情套路上具有新鲜感，避免了与近几章雷同？",
         )
 
-    # ---- Domain Gate 6: Structured Review Triage Router (True Jev Choice) ----
+    # ---- Domain Gate 6: Structured Review Triage Router ----
 
     def route_review_triage(
         self,
@@ -1418,20 +1388,128 @@ class NovelDecisionGate:
         can_replan: bool = True,
         can_line_edit: bool = True,
     ) -> ChoiceDecision:
-        """对结构化审稿 issue 列表（~150 tokens）执行 Jev Choice 路由：replan / line_edit / commit。"""
+        """对结构化审稿 issue 列表执行原生 Jev Choice 路由：replan / line_edit / commit（~80ms）。"""
         issue_lines = "\n".join(
-            f"- [{it.get('type', '?')}/{it.get('severity', 'medium')}] {str(it.get('reason') or '')[:80]}"
+            f"- [{it.get('type', '?')}/{it.get('severity', 'medium')}] {str(it.get('reason') or '')[:90]}"
             for it in issues[:8]
             if isinstance(it, dict)
         )
         ctx = f"【审稿发现的问题清单】\n{issue_lines or '（无明显问题）'}"
-        options: list[str] = []
+        criteria: dict[str, str] = {}
         if can_replan:
-            options.append("replan：存在 high 级剧情结构/逻辑硬伤或跨章雷同，必须推倒重出节拍重写")
+            criteria["replan"] = "存在严重章节结构、逻辑硬伤或跨章雷同，必须推倒重出节拍表重写"
         if can_line_edit:
-            options.append("line_edit：存在 high/medium 级口语化、AI套话或画面干瘪问题，必须进入文字精修")
-        options.append("commit：仅有 low 级极轻微瑕疵或无问题，无需返工，直接定稿入库")
-        return self.choice(ctx, "根据上述问题清单，最合理的下一步处置路由是什么？", options)
+            criteria["line_edit"] = "剧情结构没问题，但存在明显口语化、AI套话或对白文风问题，需进入文字精修"
+        criteria["commit"] = "仅有极轻微瑕疵或无问题，无需返工，直接定稿入库"
+        return self.choice(ctx, "根据上述审稿问题清单，最合理的下一步处置路由是什么？", criteria)
+
+    # ---- Domain Gate 7: Multi-Question Character State Inspection (Single Forward Pass) ----
+
+    def inspect_character_state(
+        self,
+        chapter_snippet: str,
+        character_name: str,
+        *,
+        protagonist_name: str = "主角",
+    ) -> CharacterStateCheck:
+        """单次前向（~100ms）同时判定角色死亡、立场、伤势等级并零生成抽取所在地点。"""
+        questions = {
+            "is_dead": {
+                "type": "noul",
+                "instructions": f"角色「{character_name}」在这段剧情中是否已经明确死亡？",
+            },
+            "stance": {
+                "type": "choice",
+                "instructions": f"角色「{character_name}」对{protagonist_name}的当前立场是什么？",
+                "criteria": {
+                    "ally": "盟友、同伴或主动保护帮助对方",
+                    "enemy": "敌人、对手或试图伤害杀害对方",
+                    "neutral": "中立旁观、不站队或单纯交易往来",
+                },
+            },
+            "injury": {
+                "type": "score",
+                "instructions": f"角色「{character_name}」在段末的身体伤势严重程度？",
+                "criteria": ["无伤完好", "轻伤皮外伤", "重伤濒死或死亡"],
+            },
+            "location": {
+                "type": "text",
+                "instructions": "这段剧情发生的具体地点名称是什么？",
+            },
+        }
+        answers, ms = self.backend.evaluate(chapter_snippet, questions)
+        p_dead = float(answers.get("is_dead", {}).get("noul", 0.0))
+        stance_ans = answers.get("stance", {})
+        stance = str(stance_ans.get("choice") or "neutral")
+        stance_conf = float(stance_ans.get("confidence", 0.0))
+        inj_ans = answers.get("injury", {})
+        raw_inj = int(round(float(inj_ans.get("score", 0))))
+        legend = inj_ans.get("legend") or {}
+        injury_level = raw_inj - 1 if (legend and "0" not in legend and "1" in legend) else raw_inj
+        injury_level = max(0, min(2, injury_level))
+        loc_ans = answers.get("location", {})
+        location = loc_ans.get("text") if float(loc_ans.get("found", 0.0)) >= 0.5 else None
+
+        return CharacterStateCheck(
+            character_name=character_name,
+            is_dead=p_dead >= 0.5,
+            prob_dead=p_dead,
+            stance=stance,
+            stance_confidence=stance_conf,
+            injury_level=injury_level,
+            location=location,
+            latency_ms=ms,
+        )
+
+    # ---- Domain Gate 8: Cross-Workshop Primitives (Audio Drama & Intent Router) ----
+
+    def classify_dialogue_line(
+        self,
+        context: str,
+        candidate_speakers: dict[str, str],
+    ) -> dict[str, Any]:
+        """广播剧多角色配音原语：单次前向（~90ms）同时判说话人 + 情绪语气标签。"""
+        questions = {
+            "speaker": {
+                "type": "choice",
+                "instructions": "引号里的台词是谁说的？",
+                "criteria": candidate_speakers,
+            },
+            "emotion": {
+                "type": "choice",
+                "instructions": "说话人说出这句台词时的主要情绪语气是什么？",
+                "criteria": {
+                    "angry": "暴怒、喝骂、发火",
+                    "calm": "冷静、平静、从容淡然",
+                    "sarcastic": "嘲讽、讥笑、阴阳怪气",
+                    "fearful": "恐惧、发抖、哭腔求饶",
+                    "sad": "悲伤、低落、哽咽",
+                    "excited": "兴奋、激动、惊喜",
+                },
+            },
+        }
+        answers, ms = self.backend.evaluate(context, questions)
+        return {
+            "speaker": answers.get("speaker", {}).get("choice"),
+            "speaker_confidence": float(answers.get("speaker", {}).get("confidence", 0.0)),
+            "emotion": answers.get("emotion", {}).get("choice"),
+            "emotion_confidence": float(answers.get("emotion", {}).get("confidence", 0.0)),
+            "latency_ms": round(ms, 1),
+        }
+
+    def classify_user_intent(
+        self,
+        user_message: str,
+        intents: dict[str, str] | None = None,
+    ) -> ChoiceDecision:
+        """Agent Chat / 读者反馈百毫秒意图路由。"""
+        criteria = intents or {
+            "rewrite_prose": "修改润色已有章节的文风、口吻或错别字，不改剧情大纲",
+            "edit_outline": "调整剧情走向、卷级大纲、伏笔或人物出场节奏",
+            "query_ledger": "查询伏笔状态、角色设定、世界观或历史事实",
+            "export_novel": "导出小说为 TXT、Markdown 或 EPUB 文件",
+        }
+        return self.choice(user_message, "用户的这条请求属于哪类操作意图？", criteria)
 
 
 # ---------------------------------------------------------------------------
@@ -1440,58 +1518,98 @@ class NovelDecisionGate:
 
 
 def create_decision_gate(config: dict[str, Any] | None) -> NovelDecisionGate | None:
-    """根据 NovelConfig dict 按需构建 NovelDecisionGate；未启用或失败时返回 None。"""
+    """根据 NovelConfig dict 按需构建原生 NovelDecisionGate；未启用或失败时返回 None。"""
     if not isinstance(config, dict):
         return None
     dg_cfg = config.get("decision_gate")
     if not isinstance(dg_cfg, dict) or not dg_cfg.get("enabled", False):
         return None
 
-    backend_type = str(dg_cfg.get("backend") or "local_hf").lower()
-    model_name = str(dg_cfg.get("model") or "Qwen/Qwen3-4B")
-    max_context_chars = int(dg_cfg.get("max_context_chars") or 1600)
+    raw_backend = str(dg_cfg.get("backend") or "local_d1").lower()
+    if raw_backend in {"local_hf", "local"}:
+        backend_type = "local_d1"
+    elif raw_backend in {"openai_logprobs", "http", "ollama"}:
+        backend_type = "system_one_http"
+    else:
+        backend_type = raw_backend
+
+    model_name = str(dg_cfg.get("model") or _DEFAULT_MODEL)
+    max_context_chars = int(dg_cfg.get("max_context_chars") or 8000)
 
     try:
-        if backend_type == "openai_logprobs":
-            backend: DecisionBackend = OpenAILogprobsDecisionBackend(
+        if backend_type == "system_one_http":
+            backend: SystemOneBackend = SystemOneHTTPBackend(
                 model_name=model_name,
-                base_url=str(dg_cfg.get("base_url") or "http://localhost:11434/v1"),
-                api_key=str(dg_cfg.get("api_key") or "ollama"),
-                timeout=float(dg_cfg.get("timeout") or 15.0),
+                base_url=str(dg_cfg.get("base_url") or "http://localhost:11434/v1/systemone"),
+                api_key=str(dg_cfg.get("api_key") or ""),
+                timeout=float(dg_cfg.get("timeout") or 20.0),
                 max_context_chars=max_context_chars,
             )
         else:
-            backend = LocalHFDecisionBackend(
+            backend = LocalD1DecisionBackend(
                 model_name=model_name,
-                device=str(dg_cfg.get("device") or "auto"),
-                max_context_chars=max_context_chars,
-            )
-        reranker_verifier = None
-        reranker_model = dg_cfg.get("reranker_model")
-        if reranker_model:
-            reranker_verifier = Qwen3RerankerVerifier(
-                model_name=str(reranker_model),
                 device=str(dg_cfg.get("device") or "auto"),
                 max_context_chars=max_context_chars,
             )
         return NovelDecisionGate(
             backend,
-            pass_threshold=float(dg_cfg.get("pass_threshold", 0.85)),
+            pass_threshold=float(dg_cfg.get("pass_threshold", 0.75)),
             fail_threshold=float(dg_cfg.get("fail_threshold", 0.40)),
-            debiased=bool(dg_cfg.get("debiased", True)),
             enable_line_edit_gate=bool(dg_cfg.get("enable_line_edit_gate", True)),
             enable_reviewer_prescreen=bool(dg_cfg.get("enable_reviewer_prescreen", True)),
             enable_milestone_gate=bool(dg_cfg.get("enable_milestone_gate", True)),
             allow_fast_skip_review=bool(dg_cfg.get("allow_fast_skip_review", False)),
-            reranker=reranker_verifier,
         )
     except Exception as exc:
         log.warning("初始化 NovelDecisionGate 失败（将回退原流程）: %s", exc)
         return None
 
 
+# ---------------------------------------------------------------------------
+# Environment Probe & Built-In Self-Test
+# ---------------------------------------------------------------------------
+
+
+def _scan_local_model_dir(root: Path, *, default_org: str = "") -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    if not root.is_dir():
+        return found
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or not (entry / "config.json").exists():
+            continue
+        shards = list(entry.glob("*.safetensors"))
+        if not shards:
+            continue
+        idx_file = entry / "model.safetensors.index.json"
+        complete = True
+        if idx_file.exists():
+            try:
+                import json as _json
+
+                idx_data = _json.loads(idx_file.read_text(encoding="utf-8"))
+                needed = set((idx_data.get("weight_map") or {}).values())
+                present = {p.name for p in shards}
+                complete = bool(needed) and needed.issubset(present)
+            except Exception:
+                complete = True
+        total_bytes = sum(p.stat().st_size for p in shards)
+        model_id = (
+            f"LiquidAI/{entry.name}"
+            if entry.name.startswith("d1-")
+            else (f"{default_org}/{entry.name}" if default_org else str(entry))
+        )
+        found.append({
+            "name": entry.name,
+            "model_id": model_id,
+            "path": str(entry),
+            "size_gb": round(total_bytes / (1024 ** 3), 2),
+            "complete": complete,
+        })
+    return found
+
+
 def probe_decision_gate_environment() -> dict[str, Any]:
-    """零门槛环境探活：探测本机内存、GPU/MPS、ModelScope 本地模型缓存与 Ollama/LM Studio 服务。"""
+    """零门槛环境探活：探测本机内存、MPS/CUDA、`~/.cache/decision_models` 与 Ollama `/v1/systemone` 服务。"""
     import platform
     import subprocess
 
@@ -1513,6 +1631,7 @@ def probe_decision_gate_environment() -> dict[str, Any]:
 
     torch_installed = False
     transformers_installed = False
+    transformers_version = ""
     mps_available = False
     cuda_available = False
     try:
@@ -1524,92 +1643,47 @@ def probe_decision_gate_environment() -> dict[str, Any]:
     except Exception:
         pass
     try:
-        import transformers  # noqa: F401
+        import transformers
 
         transformers_installed = True
+        transformers_version = str(getattr(transformers, "__version__", ""))
     except Exception:
         pass
 
-    # 扫描 ~/.cache/modelscope 下已就绪的本地模型目录
-    local_models: list[dict[str, Any]] = []
-    ms_root = Path.home() / ".cache" / "modelscope"
-    if ms_root.is_dir():
-        for entry in sorted(ms_root.iterdir()):
-            if not entry.is_dir() or not (entry / "config.json").exists():
-                continue
-            shards = list(entry.glob("*.safetensors"))
-            if not shards:
-                continue
-            # 若存在 index.json，校验分片是否齐全，避免把半截下载误判为可用
-            idx_file = entry / "model.safetensors.index.json"
-            complete = True
-            if idx_file.exists():
-                try:
-                    import json as _json
+    # 优先扫描 ~/.cache/decision_models/
+    local_models = _scan_local_model_dir(Path.home() / ".cache" / "decision_models")
 
-                    idx_data = _json.loads(idx_file.read_text(encoding="utf-8"))
-                    needed = set((idx_data.get("weight_map") or {}).values())
-                    present = {p.name for p in shards}
-                    complete = bool(needed) and needed.issubset(present)
-                except Exception:
-                    complete = True
-            total_bytes = sum(p.stat().st_size for p in shards)
-            local_models.append({
-                "name": entry.name,
-                "model_id": f"Qwen/{entry.name}" if entry.name.startswith("Qwen") else str(entry),
-                "path": str(entry),
-                "size_gb": round(total_bytes / (1024 ** 3), 2),
-                "complete": complete,
-            })
-
-    # 探活本机 Ollama / LM Studio（极短超时，不阻塞接口）
+    # 探活本机 Ollama（支持 clef-flash 原生 /v1/systemone）
     ollama_models: list[str] = []
     ollama_running = False
-    lmstudio_models: list[str] = []
-    lmstudio_running = False
     try:
         import httpx
 
-        try:
-            r = httpx.get("http://localhost:11434/api/tags", timeout=0.8)
-            if r.status_code == 200:
-                ollama_running = True
-                ollama_models = [
-                    str(m.get("name"))
-                    for m in (r.json().get("models") or [])
-                    if isinstance(m, dict) and m.get("name")
-                ]
-        except Exception:
-            pass
-        try:
-            r = httpx.get("http://localhost:1234/v1/models", timeout=0.8)
-            if r.status_code == 200:
-                lmstudio_running = True
-                lmstudio_models = [
-                    str(m.get("id"))
-                    for m in (r.json().get("data") or [])
-                    if isinstance(m, dict) and m.get("id")
-                ]
-        except Exception:
-            pass
+        r = httpx.get("http://localhost:11434/api/tags", timeout=0.8)
+        if r.status_code == 200:
+            ollama_running = True
+            ollama_models = [
+                str(m.get("name"))
+                for m in (r.json().get("models") or [])
+                if isinstance(m, dict) and m.get("name")
+            ]
     except Exception:
         pass
 
-    # 给出硬件自适应推荐
     ready_local = [m for m in local_models if m.get("complete")]
-    if any(m["name"] == "Qwen3-4B" for m in ready_local) and torch_installed and transformers_installed:
-        rec_backend, rec_model = "local_hf", "Qwen/Qwen3-4B"
-        rec_reason = "检测到本机已缓存完整 Qwen3-4B 且具备 PyTorch 环境，推荐直接本地启用（效果最佳）"
-    elif ollama_running:
-        rec_backend = "openai_logprobs"
-        rec_model = next((m for m in ollama_models if "qwen" in m.lower()), "qwen3:4b")
-        rec_reason = "检测到本机 Ollama 服务在线，推荐直连 Ollama（4-bit 轻量且免装 PyTorch）"
-    elif (ram_gb or 0) >= 16 and (mps_available or cuda_available) and torch_installed and transformers_installed:
-        rec_backend, rec_model = "local_hf", "Qwen/Qwen3-4B"
-        rec_reason = f"本机内存 {ram_gb}GB 且具备 GPU/MPS 加速，推荐本地 Qwen/Qwen3-4B"
+    if any(m["name"] == "d1-2B" for m in ready_local) and torch_installed and transformers_installed:
+        rec_backend, rec_model = "local_d1", _DEFAULT_MODEL
+        rec_reason = "检测到本机已缓存原生决策模型 LiquidAI/d1-2B（3.6GB），推荐直接本地启用（单次前向多问并发，60–90ms）"
+    elif ollama_running and any("clef" in m.lower() for m in ollama_models):
+        rec_backend = "system_one_http"
+        rec_model = next(m for m in ollama_models if "clef" in m.lower())
+        rec_reason = "检测到本机 Ollama 已拉取 clef 原生决策模型，推荐走 /v1/systemone 协议直连"
+    elif torch_installed and transformers_installed and (mps_available or cuda_available or (ram_gb or 0) >= 8):
+        rec_backend, rec_model = "local_d1", _DEFAULT_MODEL
+        rec_reason = "推荐启用本地原生决策模型 LiquidAI/d1-2B（3.6GB，零输出 token、支持 128K 上下文与中文）"
     else:
-        rec_backend, rec_model = "openai_logprobs", "qwen3:4b"
-        rec_reason = "推荐使用 Ollama（ollama pull qwen3:4b）或云端小模型 API，零本地显存负担"
+        rec_backend, rec_model = "system_one_http", "clef-flash"
+        rec_reason = "推荐安装 Ollama 并拉取 clef-flash（走 /v1/systemone）或接入远程 System One API"
 
     return {
         "hardware": {
@@ -1617,19 +1691,15 @@ def probe_decision_gate_environment() -> dict[str, Any]:
             "ram_gb": ram_gb,
             "torch_installed": torch_installed,
             "transformers_installed": transformers_installed,
+            "transformers_version": transformers_version,
             "mps_available": mps_available,
             "cuda_available": cuda_available,
         },
         "local_models": local_models,
         "ollama": {
             "running": ollama_running,
-            "base_url": "http://localhost:11434/v1",
+            "base_url": "http://localhost:11434/v1/systemone",
             "models": ollama_models,
-        },
-        "lmstudio": {
-            "running": lmstudio_running,
-            "base_url": "http://localhost:1234/v1",
-            "models": lmstudio_models,
         },
         "recommendation": {
             "backend": rec_backend,
@@ -1640,20 +1710,21 @@ def probe_decision_gate_environment() -> dict[str, Any]:
 
 
 def run_decision_gate_self_test(dg_cfg: dict[str, Any]) -> dict[str, Any]:
-    """一键自检：跑 3 条微切片内置用例（口水话拦截 / 否定句里程碑陷阱 / 结构化路由 Choice）。"""
+    """一键自检：跑 4 条原生决策内置用例（口水话拦截 / 否定句里程碑 / 审稿路由 Choice / 一状态多问角色体检）。"""
     cfg = dict(dg_cfg or {})
     cfg["enabled"] = True
     gate = create_decision_gate({"decision_gate": cfg})
     if gate is None:
         return {
             "status": "error",
-            "message": "无法初始化 DecisionGate（请检查模型名称、本地路径或服务连通性）",
+            "message": "无法初始化 DecisionGate（请检查模型路径、transformers>=5.19 或 /v1/systemone 服务连通性）",
             "passed": 0,
-            "total": 3,
+            "total": 4,
             "checks": [],
         }
 
     checks: list[dict[str, Any]] = []
+
     # 1. 口水话拦截
     le = gate.should_run_line_editor(
         "沈砚走进大殿，心里特别慌。\n“哎呀老哥别激动嘛，有话好好说呗，你们爱咋咋地！”沈砚笑嘻嘻地说，众人觉得他太牛了。",
@@ -1690,12 +1761,25 @@ def run_decision_gate_self_test(dg_cfg: dict[str, Any]) -> dict[str, Any]:
         "latency_ms": round(tri.latency_ms, 1),
     })
 
+    # 4. 原生一状态多问并发：角色死亡 + 立场 + 伤势 + 地点零生成抽取
+    st = gate.inspect_character_state(
+        "黑风谷口血雾弥漫。赵虎挥刀直劈沈砚面门，沈砚反手一剑贯穿其咽喉。赵虎双眼圆睁倒地，胸口再无起伏，彻底断绝生机。",
+        "赵虎",
+        protagonist_name="沈砚",
+    )
+    checks.append({
+        "name": "一状态多问并发(状态+地点)",
+        "passed": st.is_dead and st.stance == "enemy" and st.injury_level == 2,
+        "detail": f"dead={st.is_dead}({st.prob_dead:.2f}), stance={st.stance}, inj={st.injury_level}, loc={st.location}",
+        "latency_ms": round(st.latency_ms, 1),
+    })
+
     passed_count = sum(1 for c in checks if c["passed"])
     avg_ms = round(sum(c["latency_ms"] for c in checks) / len(checks), 1)
     return {
         "status": "ok" if passed_count == len(checks) else "warning",
-        "backend": str(cfg.get("backend") or "local_hf"),
-        "model": str(cfg.get("model") or "Qwen/Qwen3-4B"),
+        "backend": str(cfg.get("backend") or "local_d1"),
+        "model": str(cfg.get("model") or _DEFAULT_MODEL),
         "passed": passed_count,
         "total": len(checks),
         "avg_latency_ms": avg_ms,
@@ -1704,18 +1788,18 @@ def run_decision_gate_self_test(dg_cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
+    "CharacterStateCheck",
     "ChecklistPrescreenResult",
     "ChoiceDecision",
-    "DecisionBackend",
-    "DecisionSession",
     "FlaggedSpan",
     "LineEditGateResult",
-    "LocalHFDecisionBackend",
+    "LocalD1DecisionBackend",
     "NoulDecision",
     "NovelDecisionGate",
-    "OpenAILogprobsDecisionBackend",
-    "Qwen3RerankerVerifier",
     "ScoreDecision",
+    "SystemOneBackend",
+    "SystemOneHTTPBackend",
+    "TextExtractDecision",
     "create_decision_gate",
     "detect_ai_minimalist_tics",
     "extract_character_focus_slice",

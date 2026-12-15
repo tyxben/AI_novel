@@ -41,12 +41,12 @@ class TestKeyRequest(BaseModel):
 
 
 class DecisionGateTestRequest(BaseModel):
-    """Test System One DecisionGate configuration."""
-    backend: str = "local_hf"
-    model: str = "Qwen/Qwen3-4B"
-    base_url: str = "http://localhost:11434/v1"
-    api_key: str = "ollama"
-    pass_threshold: float = 0.85
+    """Test native System One DecisionGate configuration."""
+    backend: str = "local_d1"
+    model: str = "LiquidAI/d1-2B"
+    base_url: str = "http://localhost:11434/v1/systemone"
+    api_key: str = ""
+    pass_threshold: float = 0.75
     fail_threshold: float = 0.40
     allow_fast_skip_review: bool = False
 
@@ -356,7 +356,7 @@ def probe_decision_gate():
 
 @router.post("/decision-gate/test")
 def test_decision_gate(req: DecisionGateTestRequest):
-    """对 System One 决策小模型执行 3 题极速内置自检（口水话 / 否定陷阱 / 审稿路由）。"""
+    """对原生 System One 决策模型执行 4 题极速内置自检（口水话 / 否定陷阱 / 审稿路由 / 多问并发角色体检）。"""
     from src.novel.services.decision_gate import run_decision_gate_self_test
 
     try:
@@ -366,6 +366,6 @@ def test_decision_gate(req: DecisionGateTestRequest):
             "status": "error",
             "message": f"自检失败: {exc}",
             "passed": 0,
-            "total": 3,
+            "total": 4,
             "checks": [],
         }

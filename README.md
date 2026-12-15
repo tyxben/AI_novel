@@ -1,76 +1,62 @@
 # 🎬 AI 创意工坊
 
-> AI 驱动的一站式内容创作平台 — 短视频自动制作 + AI 长篇小说创作，支持 CLI / Next.js Web UI / MCP 三种使用方式。
+> AI 驱动的一站式中文内容创作平台 — **AI 长篇小说创作** + **短视频自动制作** + **AI PPT 生成**，支持 Next.js Web UI / CLI / MCP 三种使用方式。
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v2.0-orange)](https://github.com/tyxben/AI_novel/releases)
-[![Arch](https://img.shields.io/badge/arch-2026--04%20Phase%200--5-blue)](specs/architecture-rework-2026/)
+[![Version](https://img.shields.io/badge/version-v3.0-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
 
 ## 功能亮点
 
+### AI 长篇小说（核心模块，v3.0 Writers' Room + System One 引擎）
+
+> v3.0 全面升级：**真 LangGraph 条件状态图（Writers' Room）** + **System One 本地小模型副主编（Micro-Slice Jev）** + **自然活人语感与反 AI 味全链路精修** + **原子事务提交**。
+
+**Writers' Room 条件图编排（`src/novel/agents/graph.py`）**
+- **5+2 专职流水线** — `ProjectArchitect`（立项骨架三段式）/ `VolumeDirector`（单卷细纲与卷结算）/ `ChapterPlanner`（单章节拍表与写前防雷同）/ `Writer`（整章一气呵成生成）/ `LineEditor`（专职去口语化与反 AI 味文学精修）/ `Reviewer`（11 项二元 checklist 联合审稿）/ `StateWriteback`（单次合并提取场记板与账本增量，`ProjectUnitOfWork` 单点原子提交）
+- **图内条件路由（零废稿污染）** — `ReviewTriage` 按问题级别自动分流：`chapter_structure` 高危问题回流 `ChapterPlanner` 重排节拍表（失败自动恢复 `best_draft_snapshot`）；文风/AI 味/对话高危问题回流 `LineEditor` 定向修文字不改剧情；终审通过后才统一落盘
+
+**System One 原生决策引擎（真·Jev 范式 · `LiquidAI/d1-2B`）** `NEW`
+- **非自回归单次前向多问并发（Zero Output Tokens）** — 告别通用生成模型套 A/B 选择题，原生接入 **`LiquidAI/d1-2B`**（1.92B，3.6GB，128K 上下文，原生支持中文与图像/视频）或标准 **`/v1/systemone`** 接口（Ollama 0.35+ `clef-flash` / TypeSafe Jev API）。一次前向传播并行输出全部 `noul` / `choice` / `score` / `text` 校准概率，短上下文 **60–90ms**，3,500 字整章 10 问并发仅 **~1.4s**（Apple Silicon MPS `float16`）：
+  1. **写前桥段查重**（`ChapterPlanner`）— 75ms 拦截连续重复套路
+  2. **0.1ms AI 味嗅探 + 原生双问精修门控**（`LineEditor`）— 确定性拦截 AI 否定排比腔与硬禁套话 + 原生口语/电报体定位
+  3. **整章 1 次前向并发预检**（`Reviewer`）— 一次吞入整章与角色档案，输出 `【System One 预审重点核查区】` 辅助大模型终审
+  4. **中等缺陷联合升级路由**（`ReviewTriage`）— 存在多个中等隐患时由原生 `Choice` 判定 `replan / line_edit / commit`
+  5. **语义里程碑与角色状态核验**（`MilestoneTracker` + `inspect_character_state`）— 100% 抗中文否定陷阱，一次前向同时判定死亡/立场/伤势并零生成抽取核心地点；并预置广播剧台词说话人+情绪、Agent Chat 意图路由原语
+- **双原生后端 + Web UI 一键自检** — 支持本机 `LocalD1DecisionBackend`（自动发现 `~/.cache/decision_models/d1-2B`）及标准 `SystemOneHTTPBackend`（`/v1/systemone`）；在 Web UI「设置 → System One 原生决策模型」中一键探测硬件、扫描模型、跑 4 项自检并切换「质量优先 / 极速跳过」策略
+
+**自然活人语感 & 反 AI 味精修** `NEW`
+- **双极防线** — 既杜绝口语水文，也整治 AI 常见的"极简否定排比 + 连续五字冷硬金句体"（`不是A，而是B` / `没有A，只有B` / `并未/未曾/不曾` 高频套话）
+- **0.1ms 确定性嗅探器** — `detect_ai_minimalist_tics` 实时定位 AI 句式堆砌段落并送入 `LineEditor` 定向润色，同时平衡全题材风格预设的句长与生活气息
+
+**长篇一致性与叙事控制**
+- **Phase 4 三段式工具层** — `propose / accept / regenerate` 覆盖 9 类实体，MCP / CLI / `agent_chat` 三层共享 `NovelToolFacade`
+- **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
+- **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
+
 ### 短视频制作
 - **三种生成模式** — 经典流水线 / Agent 智能质控 / AI 导演（灵感一键出片）
-- **AI 导演模式** `NEW` — 输入一句灵感，AI 自动生成脚本 → 分镜 → 画面 → 配音 → 成片
-- **多 LLM 后端** — Gemini（免费）/ DeepSeek / OpenAI / Ollama（本地离线），自动检测可用 Key
+- **AI 导演模式** — 输入一句灵感，AI 自动生成脚本 → 分镜 → 画面 → 配音 → 成片
+- **多 LLM 后端** — 支持 Gemini / DeepSeek / SiliconFlow / OpenAI / Kimi / Kimi Coding / MiniMax / 智谱 / Ollama 9 个 Provider，支持分阶段快慢模型分层配置
 - **多图片生成后端** — SiliconFlow（免费）/ 阿里云万相 / Together.ai / 本地 Stable Diffusion
 - **AI 视频片段生成** — 可灵 Kling / 即梦 Seedance / MiniMax 海螺 / OpenAI Sora
 - **Agent 智能模式** — LangGraph 5 Agent 编排（导演/内容分析/美术总监/配音导演/剪辑师），自动质量评估与重试
 - **省钱模式** — 规则替代 LLM，跳过质量检查，成本降低约 40%
 
-### AI 长篇小说（核心模块，2026-04 Phase 0-5 完工）
-
-> 架构重构 2026 完成：Agent 数量从 9 -> 5、propose/accept/regenerate 三段式工具层、7 维质量评估 + A/B 双向 de-bias。
-> 规划文档见 `specs/architecture-rework-2026/`（README / AUDIT / DESIGN / PHASE4 / PHASE5）。
-
-**5 Agent 新架构（替代旧 9 Agent）**
-- **ProjectArchitect** — 项目骨架 propose/accept/regenerate（synopsis / main_outline / characters / world / arcs / volume_breakdown）
-- **VolumeDirector** — 单卷细纲 + 卷结算
-- **ChapterPlanner** — 单章 brief（实时消费 LedgerStore）
-- **Writer** — 正文生成（2000-3000 字，one-shot + ReAct 双模式）
-- **Reviewer** — 单入口联合审稿（quality + consistency + style 三维度，不打分只标问题，作者拍板）
-
-**Phase 4 三段式工具层** — propose / accept / regenerate 三操作覆盖 9 类实体，三层共享 `NovelToolFacade` 业务入口：
-- **MCP**：`novel_propose_*` / `novel_accept_proposal` / `novel_regenerate_section`（AI 助手直接调用）
-- **CLI**：`novel propose <sub>` / `novel accept` / `novel regenerate`
-- **agent_chat**：工具注册同步暴露
-- Web UI 保留传统 `pipeline.create_novel` 入口（主动设计决策，不强套审批语义）
-
-**Phase 5 质量评估模块** — 7 维度仪表盘，每章约 3 次 LLM judge call：
-- 伏笔兑现率（**唯一硬门禁 >= 60%**，纯规则） / AI 味指数（纯规则）
-- 叙事流畅 / 角色一致 / 情节推进 / 对话自然 / 章节勾连（LLM-as-judge + 规则混合）
-- A/B 双向强制 de-bias（gpt-4o-mini position bias 实测 76.5%）
-- pytest 基线：4630 passed / 21 skipped（Phase 5 完工 4564 → P0 跨章 verbatim 4615 → C3 pipeline 同源 4630）
-
-**叙事控制（v1.3 沿用）**
-- **MilestoneTracker** + **VolumeSettlement** — 卷级里程碑 + 卷末收束 + 逾期里程碑跨卷继承
-- **StyleBible** — 项目专属风格锚定（量化指标 + 范例段落 + 反模式）
-- **陈旧大纲检测** — 自动识别引用过时章节号的大纲，触发重新规划
-- **章节衔接硬约束** — 首场景强制注入衔接规则，禁止跳时间/空间/事件
-- **死亡角色检测** — 自动识别已死亡角色，禁止作为活人出现
-- **内容过滤器** — 自动过滤系统 UI 泄漏（【检测到】/ 忠诚度+8）
-
-**叙事状态引擎**
-- **LedgerStore** — 统一账本（伏笔 / 叙事债务 / 角色状态），ChapterPlanner 实时消费
-- **BriefAssembler** — 每章写前聚合上下文（角色状态 / 叙事债务 / 活跃弧线 / 上章钩子 / 禁止断裂项），由 `ChapterPlanner.propose_chapter_brief` 实时调用（`ContinuityService` 保留为兼容 shim）
-- **PrevTailSummarizer** — 上章末 500 字 → ≤200 字结构化摘要 + 15-char verbatim 后校验，pipeline 所有 Writer 通道（生成 / polish / apply_feedback / rewrite_affected）共用，物理上切断 Writer 直读上章原文
-- **向量语义一致性** — Chroma 检索，自动检测角色复活 / 失踪 / 事件矛盾；BM25 作为 fallback
-- **Agent Chat 会话记忆** — 自动恢复对话历史 + 工作记忆注入
-- **ReAct 推理 + Prompt Registry** — Writer 工具链推理 + DB 管理提示词版本
-- **LLM 分阶段配置** — 大纲用 GPT-4、写作用 DeepSeek，按阶段选最优模型
-- **读者反馈** — `pipeline.apply_feedback` 一键分析 + 逐章重写
-- **风格预设** — 玄幻爽文 / 都市 / 武侠 / 仙侠 / 文学 / 轻小说 6 大类
+### AI PPT 生成 `NEW`
+- **9 阶段演示文稿管线（`src/ppt/`）** — 支持从主题或长文档出发，自动完成文档分析 → 内容提取与扩充 → 演示策略与叙事设计 → 可编辑大纲 → 逐页内容创作 → 视觉编排与 AI 配图 → HTML 实时预览 → `.pptx` 导出与质量检查
+- **独立 Web 工作台** — 在 `/ppt` 页面支持交互式编辑大纲、主题切换、HTML 预览与一键导出
 
 ### 平台能力
-- **Web UI** — Next.js + FastAPI 创作平台（短视频 / AI 小说 / 设置），异步任务队列
+- **Web UI** — Next.js + FastAPI 创作平台（小说工作台 + 编剧室监控抽屉 / 视频工作台 / PPT 工作台 / Prompt 管理 / 任务中心 / 设置中心）
 - **CLI 命令行** — Click 驱动的完整 CLI，适合批量处理和脚本集成
 - **MCP Server** — FastMCP 协议，可被 Claude Code 等 AI 助手直接调用
 - **免费 TTS 配音** — 微软 edge-tts 高质量语音合成 + SRT 字幕自动生成
-- **H.265 编码** — 相比 H.264 体积减少约一半，画质不变
-- **Ken Burns 特效** — 图片自动缩放平移，告别静态幻灯片感
-- **断点续传** — 中断后从上次进度继续，不浪费已完成的工作
+- **H.265 编码 & Ken Burns 特效** — 图片自动缩放平移，体积减半画质不变
+- **断点续传 & 原子落盘** — 任务中断可续跑，章节正文与图谱状态单点原子提交
 - **桌面应用打包** — 支持 PyInstaller 打包为独立可执行文件
 
 ---
@@ -175,63 +161,57 @@ AI 写长篇小说面临的最大挑战不是"写不出来"，而是写到中后
 | 卷末收不住，线索悬空 | 卷末收束模式 + 里程碑继承 | VolumeDirector.settle_volume |
 | 章与章之间断裂跳跃 | 连续性摘要 + 首场景衔接硬约束 | BriefAssembler + PrevTailSummarizer |
 
-### 5 个专职 Agent（2026-04 重构完工）
+### 核心 Agent 与图节点（v3.0 Writers' Room）
 
-| Agent | 职责 | 关键能力 |
-|-------|------|---------|
-| **ProjectArchitect** 项目架构师 | 骨架 propose/accept/regenerate | synopsis / main_outline / characters / world / arcs / volume_breakdown 全部支持三段式；覆盖原 NovelDirector + WorldBuilder + CharacterDesigner |
-| **VolumeDirector** 分卷导演 | 单卷细纲 + 卷结算 | 单卷 N 章细纲 propose/accept；卷末 VolumeSettlement 收束 + 逾期里程碑跨卷继承 |
-| **ChapterPlanner** 章节规划 | 单章 brief 实时生成 | 实时消费 LedgerStore（伏笔 / 叙事债务 / 角色状态），生成本章主冲突、兑现、伏笔 |
-| **Writer** 写手 | 正文生成 | 2000-3000 字/章，one-shot / ReAct 双模式，反 AI 味指令，continuity_brief 注入 |
-| **Reviewer** 单入口审稿 | quality + consistency + style 联合审稿 | 三维度一次报告，不打分只标问题 — 作者拍板是否 refine（替代原 ConsistencyChecker + StyleKeeper + QualityReviewer） |
+| 角色 / 节点 | 职责 | 关键能力 |
+|-------------|------|---------|
+| **ProjectArchitect** 项目架构师 | 骨架 propose/accept/regenerate | synopsis / main_outline / characters / world / arcs / volume_breakdown 全三段式；按题材自动推导默认风格 |
+| **VolumeDirector** 分卷导演 | 单卷细纲 + 卷结算 | 单卷 N 章细纲 propose/accept；卷末 `settle_volume` 收束 + 逾期里程碑跨卷继承 |
+| **ChapterPlanner** 章节规划 | 单章节拍表 + 写前查重 | 消费 LedgerStore 与 BeatRegistry 负面清单，可选 System One 写前桥段查重，生成节拍表与场景任务书 |
+| **Writer** 写手 | 整章正文生成 | 2000-4000 字/章，单趟整章一气呵成；自然活人语感约束 + 上章场记板/摘要注入（不直读上章原文） |
+| **LineEditor** 文学精修 | 去口语化与反 AI 味精修 | 结合 System One 段级雷达坐标与 0.1ms AI 句式嗅探器，定向精修问题段落，不改剧情事实（`budget_mode` 自动跳过） |
+| **Reviewer** 单入口审稿 | 11 项二元 checklist 联合审稿 | 消费 System One 预审重点核查区 + BriefValidator 任务书兑现，按 `prose / chapter_structure / outline` 分级标问题，不打分 |
+| **ReviewTriage + StateWriteback** | 条件路由 + 原子提交 | 高危结构问题回流 Planner（≤1 次），高危文风问题回流 LineEditor（≤1 次），终审后由 `ChapterCommitExtractor` + `ProjectUnitOfWork` 一次原子落盘 |
 
-> 旧架构的 NovelDirector / WorldBuilder / CharacterDesigner / PlotPlanner / ConsistencyChecker / StyleKeeper / QualityReviewer / FeedbackAnalyzer 全部合并或下放。
-> FeedbackAnalyzer 逻辑下放到 `pipeline.apply_feedback` 直接 LLM 调用；NovelDirector 仅保留 `plan_next_chapter` / `generate_volume_outline` / `generate_volume_milestones` 三个卷级工具方法。
-
-### 创作流程
+### 创作流程（Writers' Room 条件状态图）
 
 ```
 输入(题材/主题/字数)
   ↓
 ┌─────────── 立项阶段（ProjectArchitect）──────────────┐
-│ propose synopsis     → 作者审阅 → accept            │
-│ propose main_outline → 作者审阅 → accept            │
-│ propose characters   → 作者审阅 → accept            │
-│ propose world        → 作者审阅 → accept            │
-│ propose arcs         → 作者审阅 → accept            │
-│ propose volume_breakdown → 作者审阅 → accept        │
-│ StyleBibleGenerator → 风格圣经                      │
+│ propose synopsis / main_outline / characters /       │
+│         world / arcs / volume_breakdown → accept     │
+│ StyleBibleGenerator → 项目专属风格圣经                │
 └──────────────────────────────────────────────────────┘
   ↓
-┌─────────── 逐章生成循环 ─────────────────────────────┐
+┌─────────── 逐章条件状态图（LangGraph StateGraph）────┐
 │                                                      │
-│  ┌─ 写前准备 ───────────────────────────────────┐    │
-│  │ 陈旧大纲检测 → VolumeDirector 重新规划(如需) │    │
-│  │ BriefAssembler → 连续性聚合                 │    │
-│  │ PrevTailSummarizer → 上章末摘要(防 verbatim) │    │
-│  │ MilestoneTracker → 卷进度预算               │    │
-│  │ LedgerStore → 伏笔 / 叙事债务 / 角色状态    │    │
-│  │ 里程碑强制约束(如逾期) → 注入                │    │
-│  └──────────────────────────────────────────────┘    │
-│              ↓                                        │
-│  ChapterPlanner → propose_chapter_brief              │
-│              ↓                                        │
-│  Writer → 正文生成(2000-3000字，one-shot；不直读上章原文) │
-│              ↓                                        │
-│  Reviewer → quality + consistency + style 联合报告   │
-│      ↓ 作者拍板（不强制重写）                         │
-│  ┌─ 写后回写 ───────────────────────────────────┐    │
-│  │ 角色状态快照 → LedgerStore                  │    │
-│  │ 章节摘要 → Chroma 向量库                    │    │
-│  │ 里程碑完成检查 → 标记完成/逾期               │    │
-│  │ 叙事债务提取 → LedgerStore                  │    │
-│  └──────────────────────────────────────────────┘    │
+│  写前聚合：BriefAssembler + PrevTailSummarizer        │
+│          + LedgerStore + BeatRegistry + ScaleProfile │
+│              ↓                                       │
+│  ChapterPlanner (+ System One 写前桥段查重)           │
+│              ↓                                       │
+│  Writer（整章一气呵成，严格遵循自然活人语感）          │
+│              ↓                                       │
+│  LineEditor (+ System One 段级文风/AI味雷达定位)      │
+│              ↓                                       │
+│  PostWriter（文本清洗 + 姓氏漂移修正 + 章内去重）      │
+│              ↓                                       │
+│  Reviewer（11 项二元 checklist + System One 预检重点）│
+│              ↓                                       │
+│  ReviewTriage（条件边路由 + Jev 中等缺陷升级判定）     │
+│   ├─ 结构高危 (≤1次) ──→ 回流 ChapterPlanner          │
+│   ├─ 文风高危 (≤1次) ──→ 回流 LineEditor              │
+│   └─ 通过 / 达上限  ──→ StateWriteback                │
+│                            ↓                         │
+│     ChapterCommitExtractor + ProjectUnitOfWork       │
+│     （场记板 + 摘要 + 节拍指纹 + 债务 + 里程碑原子落盘）│
 │                                                      │
-│  [卷末] VolumeDirector.settle_volume → 收束 + 继承   │
-│  [新卷] VolumeDirector.propose_volume_outline        │
+│  [卷末] VolumeDirector.settle_volume → 收束 + 继承    │
+│  [新卷] VolumeDirector.propose_volume_outline         │
 └──────────────────────────────────────────────────────┘
   ↓
-完整小说(10-100万字)
+完整小说(10-100万字，支持导出 TXT/Markdown/EPUB)
 ```
 
 ### 叙事控制系统（v1.3 沿用）
@@ -561,11 +541,29 @@ python main.py status workspace/novel/ --decisions
 
 ```yaml
 llm:
-  provider: auto  # auto | openai | deepseek | gemini | ollama
-  # model: gemini-2.0-flash-lite  # 各后端有各自默认模型
+  provider: auto  # auto | gemini | deepseek | siliconflow | openai | kimi | kimi_coding | minimax | zhipu | ollama
+  # model: deepseek-chat  # 各后端有各自默认模型
 ```
 
-`auto` 模式按以下优先级自动检测：`GEMINI_API_KEY` → `DEEPSEEK_API_KEY` → `OPENAI_API_KEY` → Ollama 本地服务。
+- `auto` 模式按优先级自动检测：`GEMINI_API_KEY` → `DEEPSEEK_API_KEY` → `SILICONFLOW_API_KEY` → `OPENAI_API_KEY` → `MOONSHOT_API_KEY` → `KIMI_CODING_API_KEY` → `MINIMAX_API_KEY` → `ZHIPU_API_KEY` → Ollama 本地服务。
+- 显式指定某个 `provider`（非 `auto`）时，若缺少对应 API Key 会直接报错，不再静默漂移到其他模型。
+- 敏感 Key 推荐在 Web UI「设置中心」填写，会自动写入已 gitignore 的 `config.local.yaml`。
+
+### System One 原生决策模型配置（可选，强烈推荐）
+
+在 Web UI **设置 → System One 原生决策模型** 中可直接一键探测本机环境、选用 `~/.cache/decision_models/d1-2B` 或 Ollama `/v1/systemone`（如 `clef-flash`）、执行 4 项内置自检并保存；也可在 `config.local.yaml` 中手动配置：
+
+```yaml
+novel:
+  decision_gate:
+    enabled: true
+    backend: local_d1              # local_d1（本机 LiquidAI/d1-2B）| system_one_http（/v1/systemone 协议）
+    model: LiquidAI/d1-2B          # 自动识别 ~/.cache/decision_models/d1-2B（3.6GB，需 transformers>=5.19）
+    device: auto                   # auto | mps | cuda | cpu（Apple Silicon 自动启用 fp16）
+    pass_threshold: 0.75
+    fail_threshold: 0.40
+    allow_fast_skip_review: false  # 默认质量优先：仅标红雷达重点，不跳过终审
+```
 
 ### 图片生成配置
 
@@ -606,10 +604,15 @@ videogen:
 根据使用的服务设置对应环境变量：
 
 ```bash
-# ---- LLM（至少设一个，用于智能分段和 Prompt 生成）----
+# ---- LLM（至少设一个）----
 export GEMINI_API_KEY=xxx         # Google Gemini（免费）
 export DEEPSEEK_API_KEY=xxx       # DeepSeek
+export SILICONFLOW_API_KEY=xxx    # 硅基流动
 export OPENAI_API_KEY=xxx         # OpenAI GPT
+export MOONSHOT_API_KEY=xxx       # Kimi (Moonshot)
+export KIMI_CODING_API_KEY=xxx    # Kimi Coding
+export MINIMAX_API_KEY=xxx        # MiniMax
+export ZHIPU_API_KEY=xxx          # 智谱 GLM
 
 # ---- 图片生成（至少设一个）----
 export SILICONFLOW_API_KEY=xxx    # 硅基流动（免费）
@@ -686,18 +689,19 @@ AI_novel/
 │   │   └── sora_backend.py     # OpenAI Sora
 │   ├── tts/                 # edge-tts 配音 + SRT 字幕
 │   ├── video/               # FFmpeg 视频合成 + Ken Burns 特效
-│   ├── utils/               # 工具函数（FFmpeg 检测等）
-│   └── novel/               # AI 长篇小说创作模块
+│   ├── ppt/                 # AI PPT 9 阶段生成管线（分析/大纲/内容/排版/HTML预览/PPTX导出）
+│   ├── utils/               # 工具函数（FFmpeg 检测、线程级 API Key 隔离等）
+│   └── novel/               # AI 长篇小说创作模块（v3.0 Writers' Room + System One）
 │       ├── pipeline.py      #   小说创作流水线
-│       ├── config.py        #   小说模块配置
-│       ├── agents/          #   5 个 Agent（ProjectArchitect / VolumeDirector / ChapterPlanner / Writer / Reviewer）
-│       ├── services/tool_facade.py  # Phase 4 三段式唯一业务入口 (NovelToolFacade)
-│       ├── quality/          #   Phase 5 7 维质量评估（dimensions / judge / ab_compare / report）
-│       ├── models/          #   Pydantic 数据模型
-│       ├── storage/         #   存储层（SQLite + NetworkX + Chroma）
-│       ├── tools/           #   BM25 检索(fallback) / 章节摘要 / 质量检查
-│       ├── services/        #   BriefAssembler / PrevTailSummarizer / AgentChat / LedgerStore / tool_facade / refine_loop
-│       └── templates/       #   风格预设 / 节奏模板 / AI味黑名单
+│       ├── pipeline_ops/    #   纯函数子包（标题/checkpoint/大纲/章节记录）
+│       ├── config.py        #   小说模块与 DecisionGate 配置
+│       ├── agents/          #   Writers' Room 条件图（graph / runtime / project_architect / volume_director / chapter_planner / writer / line_editor / reviewer / state_writeback）
+│       ├── services/        #   decision_gate (System One Jev) / tool_facade / ledger_store / brief_assembler / prev_tail_summarizer / beat_registry / scale_profile / chapter_commit_extractor / style_bible_generator
+│       ├── quality/         #   Phase 5 7 维质量评估（dimensions / judge / ab_compare / report）
+│       ├── models/          #   Pydantic 数据模型（含 ChapterHandoff / ChapterBeatSheet）
+│       ├── storage/         #   存储层（ProjectUnitOfWork 原子提交 + SQLite + NetworkX + Chroma）
+│       ├── tools/           #   ChapterDigest / BriefValidator / StyleAnalysisTool / writer_postprocess
+│       └── templates/       #   风格预设 / 节奏模板 / AI 味黑名单
 ├── scripts/                 # 实用脚本（批量生成、七猫发布等）
 ├── input/                   # 输入小说文本
 ├── presets/                 # 风格预设（YAML）
@@ -747,10 +751,12 @@ AI_novel/
 | MCP | FastMCP（streamable-http + stdio） |
 | 任务队列 | FastAPI + SQLite |
 | TTS | edge-tts（微软免费语音合成） |
-| LLM | OpenAI / DeepSeek / Google Gemini / Ollama |
+| LLM | OpenAI / DeepSeek / Google Gemini / SiliconFlow / Kimi / Kimi Coding / MiniMax / 智谱 GLM / Ollama |
+| 原生决策模型 | System One (Jev 范式) — `LiquidAI/d1-2B`（单次前向多问并发，MPS/CUDA/CPU）或 `/v1/systemone`（Ollama `clef-flash` / Jev API） |
 | 图片生成 | SiliconFlow / 阿里云万相 / Together.ai / Diffusers (本地 SD) |
 | 视频生成 | 可灵 Kling / 即梦 Seedance / MiniMax 海螺 / OpenAI Sora |
-| 智能编排 | LangGraph — 视频 5 Agent + 小说 5 Agent（2026-04 重构）+ NovelToolFacade 三段式工具层 |
+| PPT 生成 | python-pptx + Jinja2 HTML 渲染预览 + AI 配图 |
+| 智能编排 | LangGraph — 视频 5 Agent + 小说 Writers' Room 条件图引擎 + NovelToolFacade 三段式工具层 |
 | 视频合成 | FFmpeg（H.265 编码、Ken Burns 特效、字幕烧录） |
 | 日志 | Rich |
 | 配置 | PyYAML |
@@ -831,25 +837,22 @@ elif backend == "xxx":
 
 ## 更新计划
 
-**已完成：**
-- [x] **Writer 跨章 verbatim 复读修复 — P0 (`ffffda2`) + C3 (`15095b3`)（2026-04-25 / 04-26）** — 切断 Writer 直读上章原文通道，新增 `PrevTailSummarizer` 服务，pipeline 三处生成通道（polish / apply_feedback / rewrite_affected）全经摘要；信息边界规则：Reviewer 评估侧拿原文，Writer 生成侧拿摘要
-- [x] 架构重构 2026 Phase 0-5（2026-04 完工） — 9 Agent -> 5 Agent / propose·accept·regenerate 三段式工具层 / 7 维质量评估 + A/B 双向 de-bias
-- [x] Phase 4 三段式工具层 — `NovelToolFacade` 三层共享，MCP + CLI + agent_chat 统一入口
-- [x] Phase 5 质量评估 — 7 维仪表盘（伏笔兑现率硬门禁 + 6 项软观测）+ 跨体裁回归脚本
-- [x] 叙事弧线控制 v1.3 — 里程碑自动生成 + 强制控制 + 陈旧大纲检测 + 风格圣经
-- [x] 叙事状态驱动架构 — ContinuityService + LedgerStore 统一账本 + 向量一致性 + Agent Chat 会话记忆
-- [x] ReAct Agent 框架 — Writer ReAct 推理模式 + Prompt Registry 提示词版本管理
-- [x] 动态视频拼接 — AI 视频片段（可灵/即梦/MiniMax/Sora）替代静态贴图
-- [x] AI 导演模式 — 灵感一键出片，AI 自动编剧 + 制片
-- [x] Web UI 全面升级 — Next.js + FastAPI 创作平台（短视频 + AI 小说 + 设置）
-- [x] MCP Server — FastMCP 协议，供 Claude Code 等 AI 助手调用
-- [x] 存储重构 — canonical state 架构 + rename_chapter 防覆盖
+**已完成（v3.0 — 2026-12）：**
+- [x] **自然活人语感与反 AI 味精修** — 整治 AI 极简否定排比与五字冷硬金句体，内置 0.1ms `detect_ai_minimalist_tics` 嗅探器并重平衡体裁预设
+- [x] **System One 原生决策引擎（真·Jev 范式 · `LiquidAI/d1-2B`）** — 非自回归单次前向多问并发（零输出 token，60–90ms 短判定 / 1.4s 整章 10 问并发）+ 标准 `/v1/systemone` HTTP 协议 + Apple Silicon MPS `fp16` 加速 + Web UI 硬件探测/4 项一键自检 + 编剧室雷达徽章
+- [x] **Writers' Room 条件图引擎** — 真 LangGraph 条件路由（`LineEditor` 专职文学精修、`ReviewTriage` 自动回炉、零废稿污染）+ `ProjectUnitOfWork` 原子提交 + `ChapterHandoff` 场记板 + `BeatRegistry` 桥段查重
+- [x] **多模型与长篇稳定性加固** — 接入 MiniMax / Kimi Coding / 智谱 / SiliconFlow，快慢模型分层配置，修复长寿角色年龄与卷结算边界缺陷，CI 4,879+ 测试全绿
+- [x] **AI PPT 9 阶段生成工作台** — 文档分析、可编辑大纲、HTML 预览与 `.pptx` 导出
+- [x] **Writer 跨章 verbatim 复读修复（P0 + C3）** — 切断 Writer 直读上章原文，全通道经 `PrevTailSummarizer` 结构化摘要
+- [x] **架构重构 Phase 0-5** — 5 Agent 核心体系 + `NovelToolFacade` 三段式工具层（MCP/CLI/agent_chat）+ 7 维质量评估与双向 A/B 去偏
+- [x] **短视频 & AI 导演 & Web UI** — 经典/Agent/AI 导演三模式 + 可灵/即梦/MiniMax/Sora 动态视频 + Next.js/FastAPI 一站式创作平台 + FastMCP Server
 
 **计划中：**
-- [ ] 伏笔图谱 — NetworkX 伏笔关系图，自动追踪埋设/回收/遗忘
-- [ ] 多角色语音 — 不同角色使用不同音色
-- [ ] Web UI 三段式适配 — 目前 Web UI 走传统 `pipeline.create_novel`，三段式仅 MCP + CLI + agent_chat 可用
-- [ ] 更多 LLM/图片后端 — 持续接入新的 AI 服务
+- [ ] **小说 → 漫剧 / 动态短视频一键联动** — 直接读取小说章节与角色定妆卡，自动出分镜、配音与成片
+- [ ] **多角色有声书 / 广播剧引擎** — 自动区分旁白与各角色对话，按角色画像绑定不同音色与情绪韵律，加 BGM 混音输出
+- [ ] **PPT 与视频工作台接入 System One 质控** — 用本地小模型做 PPT 信息密度/排版溢出预检与视频分镜一致性复核
+- [ ] **互动式文字冒险 / 视觉小说（AVG）导出** — 将小说世界观、角色状态与知识图谱一键导出为可玩的分支互动剧或世界观百科站
+- [ ] **Web UI 三段式立项适配** — 在 Web 端补齐与 MCP/CLI 对齐的 `propose / accept / regenerate` 交互体验
 
 ---
 
