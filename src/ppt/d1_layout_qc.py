@@ -425,6 +425,7 @@ def evaluate_slide_visual_with_d1(
 
     with Image.open(path) as raw_img:
         img = raw_img.convert("RGB")
+    img.thumbnail((1280, 1280))
 
     title_hint = f"「{slide_title}」" if slide_title else "（未命名页面）"
     state_text = (
@@ -451,7 +452,10 @@ def evaluate_slide_visual_with_d1(
         },
     }
 
-    raw_result = decision_gate.evaluate(state_text, questions, media=[img])
+    try:
+        raw_result = decision_gate.evaluate(state_text, questions, media=[img])
+    finally:
+        img.close()
     if isinstance(raw_result, tuple) and len(raw_result) == 2:
         answers, latency_ms = raw_result
     elif isinstance(raw_result, dict):
@@ -582,6 +586,13 @@ def run_ppt_layout_qc(
 
     used_d1_vision = len(visual_qc) > 0
 
+    _RULE_SUGGESTIONS: dict[str, str] = {
+        "title_too_long": f"建议将主标题精简至 {MAX_TITLE_CHARS} 字以内，提升大屏扫读速度。",
+        "text_overflow": f"建议精简正文文案或拆分为两页，将单页字数控制在 {MAX_SLIDE_BODY_CHARS} 字以内。",
+        "too_many_bullets": f"建议合并同类要点至 {MAX_BULLET_COUNT} 条以内，保留足够视觉留白。",
+        "ai_jargon_overuse": "建议删除空泛套话，替换为具体业务事实、案例或量化指标。",
+    }
+
     slide_reports: list[dict[str, Any]] = []
     for slide in normalized:
         slide_no = int(slide["slide_number"])
@@ -598,6 +609,28 @@ def run_ppt_layout_qc(
             combined_score = round(t_score, 2)
             slide_passed = len(t_issues) == 0
 
+        flat_issues: list[str] = [
+            str(it.get("message") or "").strip()
+            for it in t_issues
+            if isinstance(it, dict) and str(it.get("message") or "").strip()
+        ]
+        if v_entry is not None and not bool(v_entry.get("passed")):
+            v_fb = str(v_entry.get("feedback") or "").strip()
+            if v_fb and v_fb not in flat_issues:
+                flat_issues.append(v_fb)
+
+        flat_suggestions: list[str] = []
+        for it in t_issues:
+            if isinstance(it, dict):
+                sug = _RULE_SUGGESTIONS.get(str(it.get("type") or ""))
+                if sug and sug not in flat_suggestions:
+                    flat_suggestions.append(sug)
+        if v_entry is not None:
+            for v_sug in v_entry.get("suggestions") or []:
+                s_txt = str(v_sug).strip()
+                if s_txt and s_txt not in flat_suggestions:
+                    flat_suggestions.append(s_txt)
+
         slide_reports.append(
             {
                 "slide_number": slide_no,
@@ -607,6 +640,8 @@ def run_ppt_layout_qc(
                 "text_score": round(t_score, 2),
                 "text_issues": t_issues,
                 "visual": v_entry,
+                "issues": flat_issues,
+                "suggestions": flat_suggestions,
             }
         )
 
@@ -633,6 +668,7 @@ def run_ppt_layout_qc(
         "overall_score": overall_score,
         "passed": passed,
         "used_d1_vision": used_d1_vision,
+        "used_decision_gate": used_d1_vision,
         "total_slides": len(normalized),
         "text_qc": text_qc,
         "visual_qc": visual_qc,

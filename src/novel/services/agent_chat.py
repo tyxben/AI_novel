@@ -1976,39 +1976,11 @@ _INTENT_ROUTING_HINTS: dict[str, str] = {
 
 
 def _resolve_agent_chat_decision_gate(workspace: str) -> Any | None:
-    """按需从工作区所属项目配置加载 DecisionGate；未启用或失败时静默返回 None。"""
+    """使用权威配置加载器按需构建 DecisionGate；未启用或失败时静默返回 None。"""
     try:
-        import yaml
+        from src.novel.services.decision_gate import load_configured_decision_gate
 
-        base_dir = Path(workspace).resolve().parent
-        cfg: dict[str, Any] = {}
-        for filename in ("config.yaml", "config.local.yaml"):
-            cfg_path = base_dir / filename
-            if not cfg_path.exists():
-                continue
-            loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                for k, v in loaded.items():
-                    if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-                        merged = dict(cfg[k])
-                        for sk, sv in v.items():
-                            if isinstance(sv, dict) and isinstance(merged.get(sk), dict):
-                                merged[sk] = {**merged[sk], **sv}
-                            else:
-                                merged[sk] = sv
-                        cfg[k] = merged
-                    else:
-                        cfg[k] = v
-
-        novel_cfg = cfg.get("novel") if isinstance(cfg.get("novel"), dict) else None
-        dg_holder = novel_cfg if (novel_cfg and isinstance(novel_cfg.get("decision_gate"), dict)) else cfg
-        dg_cfg = dg_holder.get("decision_gate") if isinstance(dg_holder, dict) else None
-        if not isinstance(dg_cfg, dict) or not dg_cfg.get("enabled", False):
-            return None
-
-        from src.novel.services.decision_gate import create_decision_gate
-
-        return create_decision_gate(dg_holder)
+        return load_configured_decision_gate()
     except Exception as exc:
         log.debug("AgentChat 未启用或加载 DecisionGate 失败（静默跳过）: %s", exc)
         return None

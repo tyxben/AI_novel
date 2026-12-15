@@ -406,7 +406,11 @@ class TestStoryboardRendererFFmpeg:
         sb.shots[1].duration_sec = 2.5
         save_storyboard(sample_novel_with_storyboard, sb)
 
-        bgm_wav = _write_sine_wav(tmp_path / "bgm.wav", duration_sec=1.5, freq_hz=220.0)
+        bgm_wav = _write_sine_wav(
+            sample_novel_with_storyboard / "bgm" / "bgm.wav",
+            duration_sec=1.5,
+            freq_hz=220.0,
+        )
         tts_fn, _ = _make_fake_tts()
 
         res = render_storyboard_to_video(
@@ -548,6 +552,108 @@ class TestStoryboardRenderEndpoints:
             )
         assert r_err.status_code == 503
         assert "FFmpeg" in r_err.json()["detail"]
+
+    def test_security_rejects_bgm_and_shot_image_path_traversal_and_invalid_shot_id(
+        self, renderer_client
+    ):
+        client, novel_dir = renderer_client
+        nid = "novel_drama_01"
+
+        # 1. render_storyboard_to_video 直接调用拒绝越权 bgm_path
+        with pytest.raises(ValueError, match="BGM"):
+            render_storyboard_to_video(novel_dir, 1, bgm_path="/etc/passwd")
+
+        # 2. HTTP POST /render 同步与异步均拒绝越权 bgm_path (400)
+        for async_mode in (False, True):
+            r_bgm = client.post(
+                f"/api/novels/{nid}/chapters/1/storyboard/render",
+                json={"bgm_path": "/etc/passwd", "async_mode": async_mode},
+            )
+            assert r_bgm.status_code == 400
+            assert "BGM" in r_bgm.json()["detail"]
+
+        # 3. PUT /storyboard 拒绝越权 shot.image_path (400) 且不覆盖已落盘分镜
+        sb = load_storyboard(novel_dir, 1)
+        assert sb is not None
+        bad_payload = sb.model_dump()
+        bad_payload["shots"][0]["image_path"] = "/etc/passwd"
+        r_put = client.put(
+            f"/api/novels/{nid}/chapters/1/storyboard",
+            json={"storyboard": bad_payload},
+        )
+        assert r_put.status_code == 400
+        reloaded = load_storyboard(novel_dir, 1)
+        assert reloaded is not None
+        assert reloaded.shots[0].image_path != "/etc/passwd"
+
+        bad_rel_payload = sb.model_dump()
+        bad_rel_payload["shots"][0]["image_path"] = "../../novel.json"
+        r_put_rel = client.put(
+            f"/api/novels/{nid}/chapters/1/storyboard",
+            json={"storyboard": bad_rel_payload},
+        )
+        assert r_put_rel.status_code == 400
+
+        # 4. shot_id < 1 返回 400
+        assert client.get(f"/api/novels/{nid}/chapters/1/storyboard/shots/0/image").status_code == 400
+        assert client.post(
+            f"/api/novels/{nid}/chapters/1/storyboard/shots/0/regenerate-image",
+            json={},
+        ).status_code == 400
+
+        # 5. GET /storyboard 包含 shot_count / size_bytes / duration_sec
+        r_get = client.get(f"/api/novels/{nid}/chapters/1/storyboard")
+        assert r_get.status_code == 200
+        gdata = r_get.json()
+        assert gdata["shot_count"] == len(sb.shots)
+        assert "size_bytes" in gdata
+        assert "duration_sec" in gdata
+
+    def test_worker_ignores_external_novel_dir_and_validates_bgm(self, sample_novel_with_storyboard: Path):
+        workspace_root = sample_novel_with_storyboard.parent.parent
+        prev_ws = api_helpers.get_workspace()
+        api_helpers.set_workspace(str(workspace_root))
+        try:
+            with (
+                patch("src.video.d1_vision_qc.load_default_decision_gate", return_value=None),
+                patch(
+                    "src.video.storyboard_renderer.render_storyboard_to_video",
+                    return_value={"video_path": "v.mp4", "srt_path": "s.srt"},
+                ) as mock_render,
+            ):
+                _dispatch(
+                    TaskType.storyboard_render,
+                    {
+                        "novel_dir": "/tmp/attacker_dir",
+                        "novel_id": "novel_drama_01",
+                        "chapter_number": 1,
+                    },
+                    lambda _pct, _msg="": None,
+                )
+            passed_novel_dir = mock_render.call_args.args[0]
+            assert Path(passed_novel_dir).resolve() == sample_novel_with_storyboard.resolve()
+
+            with pytest.raises(ValueError, match="BGM"):
+                _dispatch(
+                    TaskType.storyboard_render,
+                    {
+                        "novel_id": "novel_drama_01",
+                        "chapter_number": 1,
+                        "bgm_path": "/etc/passwd",
+                    },
+                    lambda _pct, _msg="": None,
+                )
+        finally:
+            api_helpers.set_workspace(prev_ws)
+
+    def test_srt_wraps_long_chinese_narration_within_three_lines(self):
+        from src.video.storyboard_renderer import _build_srt_content
+
+        long_text = "这是一段非常非常长的中文旁白用来验证字幕能够按十五字自动换行并且最多不超过三行以便竖屏手机端舒适阅读体验。"
+        srt = _build_srt_content([(0.0, 4.0, long_text)])
+        content_lines = srt.strip().splitlines()[2:]
+        assert 2 <= len(content_lines) <= 3
+        assert all(len(ln) <= 15 for ln in content_lines)
 
     def test_post_render_async_mode_queues_storyboard_render_task(
         self, renderer_client

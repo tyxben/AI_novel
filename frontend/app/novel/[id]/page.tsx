@@ -119,6 +119,16 @@ export default function NovelDetailPage({
     title?: string;
   } | null>(null);
   const [ipDeckOpen, setIpDeckOpen] = useState(false);
+  const handleCloseWritersRoom = useCallback(() => setWritersRoomOpen(false), []);
+  const handleCloseAudioDrama = useCallback(() => setAudioDramaTarget(null), []);
+  const handleCloseStoryboard = useCallback(() => setStoryboardTarget(null), []);
+  const handleCloseIpDeck = useCallback(() => setIpDeckOpen(false), []);
+  const handleOpenAudioDrama = useCallback((chapterNum: number, title?: string) => {
+    setAudioDramaTarget({ chapterNum, title });
+  }, []);
+  const handleOpenStoryboard = useCallback((chapterNum: number, title?: string) => {
+    setStoryboardTarget({ chapterNum, title });
+  }, []);
   const { data: novel, isLoading, isError, error } = useNovel(id);
   const [activeTab, setActiveTab] = useState<
     "overview" | "chapters" | "settings" | "feedback" | "edit" | "agent" | "narrative"
@@ -240,27 +250,29 @@ export default function NovelDetailPage({
       <WritersRoomDrawer
         novelId={id}
         open={writersRoomOpen}
-        onClose={() => setWritersRoomOpen(false)}
+        onClose={handleCloseWritersRoom}
       />
       <AudioDramaDrawer
+        key={`audio-${id}-${audioDramaTarget?.chapterNum ?? 0}`}
         novelId={id}
         chapterNum={audioDramaTarget?.chapterNum ?? 1}
         chapterTitle={audioDramaTarget?.title}
         open={audioDramaTarget !== null}
-        onClose={() => setAudioDramaTarget(null)}
+        onClose={handleCloseAudioDrama}
       />
       <StoryboardStudioDrawer
+        key={`sb-${id}-${storyboardTarget?.chapterNum ?? 0}`}
         novelId={id}
         chapterNum={storyboardTarget?.chapterNum ?? 1}
         chapterTitle={storyboardTarget?.title}
         open={storyboardTarget !== null}
-        onClose={() => setStoryboardTarget(null)}
+        onClose={handleCloseStoryboard}
       />
       <IpDeckDrawer
         novelId={id}
         novelTitle={novel.title}
         open={ipDeckOpen}
-        onClose={() => setIpDeckOpen(false)}
+        onClose={handleCloseIpDeck}
       />
 
       <div className={`grid gap-5 px-6 py-4 md:px-8 overflow-hidden ${activeTab === "agent" ? "" : "xl:grid-cols-[minmax(0,1.45fr)_360px]"}`}>
@@ -279,12 +291,8 @@ export default function NovelDetailPage({
             <ChaptersSection
               chapters={novel.chapters ?? []}
               novelId={id}
-              onOpenAudioDrama={(chapterNum, title) =>
-                setAudioDramaTarget({ chapterNum, title })
-              }
-              onOpenStoryboard={(chapterNum, title) =>
-                setStoryboardTarget({ chapterNum, title })
-              }
+              onOpenAudioDrama={handleOpenAudioDrama}
+              onOpenStoryboard={handleOpenStoryboard}
             />
           </div>
           <div style={{ display: activeTab === "settings" ? "block" : "none" }}>
@@ -1122,9 +1130,11 @@ function EditableTitle({ novelId, chapter }: { novelId: string; chapter: any }) 
         onChange={(e) => setTitle(e.target.value)}
         onBlur={handleSave}
         onKeyDown={(e) => {
+          e.stopPropagation();
           if (e.key === "Enter") { e.preventDefault(); handleSave(); }
           if (e.key === "Escape") { setTitle(chapter.title || `第 ${chapter.chapter_number} 章`); setEditing(false); }
         }}
+        onKeyUp={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         className="flex-1 border-b border-accent bg-transparent text-sm font-medium text-ink outline-none"
       />
@@ -1251,62 +1261,59 @@ function ChaptersSection({
       <div className="max-h-[700px] space-y-1 overflow-y-auto">
         {chapters.map((ch) => (
           <div key={ch.chapter_number}>
-            <button
-              onClick={() =>
-                setExpandedChapter(
-                  expandedChapter === ch.chapter_number
-                    ? null
-                    : ch.chapter_number
-                )
-              }
-              className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition hover:bg-shell"
-            >
-              {expandedChapter === ch.chapter_number ? (
-                <ChevronDown className="h-4 w-4 text-slate-400" />
-              ) : (
-                <ChevronRight className="h-4 w-4 text-slate-400" />
-              )}
-              <span className="min-w-[3rem] font-mono text-xs text-slate-400">
-                {String(ch.chapter_number).padStart(3, "0")}
-              </span>
-              <EditableTitle novelId={novelId} chapter={ch} />
-              {ch.word_count != null && (
-                <span className="text-xs text-slate-400">
-                  {ch.word_count} 字
+            <div className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm transition hover:bg-shell">
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedChapter(
+                    expandedChapter === ch.chapter_number
+                      ? null
+                      : ch.chapter_number
+                  )
+                }
+                className="flex min-w-0 flex-1 items-center gap-3 text-left"
+              >
+                {expandedChapter === ch.chapter_number ? (
+                  <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+                ) : (
+                  <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                )}
+                <span className="min-w-[3rem] font-mono text-xs text-slate-400">
+                  {String(ch.chapter_number).padStart(3, "0")}
                 </span>
-              )}
-              {ch.status && <StatusBadge status={ch.status} />}
+                <EditableTitle novelId={novelId} chapter={ch} />
+                {ch.word_count != null && (
+                  <span className="shrink-0 text-xs text-slate-400">
+                    {ch.word_count} 字
+                  </span>
+                )}
+                {ch.status && <StatusBadge status={ch.status} />}
+              </button>
               {onOpenAudioDrama && (
-                <span
-                  role="button"
+                <button
+                  type="button"
                   title="打开本章多角色广播剧工坊"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenAudioDrama(ch.chapter_number, ch.title);
-                  }}
+                  onClick={() => onOpenAudioDrama(ch.chapter_number, ch.title)}
                   className="ml-1 flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-100"
                 >
                   <Headphones className="h-3 w-3" />
                   广播剧
-                </span>
+                </button>
               )}
               {onOpenStoryboard && (
-                <span
-                  role="button"
+                <button
+                  type="button"
                   title="打开本章推文漫剧分镜台"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenStoryboard(ch.chapter_number, ch.title);
-                  }}
+                  onClick={() => onOpenStoryboard(ch.chapter_number, ch.title)}
                   className="flex shrink-0 items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100"
                 >
                   <Clapperboard className="h-3 w-3" />
                   漫剧分镜
-                </span>
+                </button>
               )}
               {/* Publish toggle */}
-              <span
-                role="button"
+              <button
+                type="button"
                 title={ch.published ? "已发布 (点击取消)" : "未发布 (点击发布)"}
                 onClick={(e) => handleTogglePublish(ch, e)}
                 className={`ml-1 flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium transition ${
@@ -1321,8 +1328,8 @@ function ChaptersSection({
                   <Circle className="h-3.5 w-3.5" />
                 )}
                 {ch.published ? "已发布" : "未发布"}
-              </span>
-            </button>
+              </button>
+            </div>
             {expandedChapter === ch.chapter_number && (
               <ChapterEditor
                 novelId={novelId}

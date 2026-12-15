@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import platform
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +38,18 @@ log = logging.getLogger("ppt.novel_ip_deck")
 # ---------------------------------------------------------------------------
 
 
+def _default_deck_font_family() -> str:
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        return "PingFang SC"
+    if sys_name == "Windows":
+        return "Microsoft YaHei"
+    return "Microsoft YaHei"
+
+
+DEFAULT_DECK_FONT_FAMILY = _default_deck_font_family()
+
+
 @dataclass(frozen=True)
 class DeckPalette:
     name: str
@@ -50,7 +65,7 @@ class DeckPalette:
     muted: str           # Subtitle / metadata text
     on_dark: str         # Text color on cover_bg
     on_dark_muted: str   # Muted text on cover_bg
-    font_family: str = "PingFang SC"
+    font_family: str = DEFAULT_DECK_FONT_FAMILY
 
 
 THEME_PALETTES: dict[str, DeckPalette] = {
@@ -1281,6 +1296,27 @@ def render_ip_deck_pptx(
 # ---------------------------------------------------------------------------
 
 
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def generate_novel_ip_deck(
     novel_dir: Path,
     *,
@@ -1345,15 +1381,13 @@ def generate_novel_ip_deck(
         "title": deck_title,
         "theme": resolved_theme,
         "audience": audience,
+        "source_type": "novel_ip_deck",
         "created_at": now_iso,
         "slide_count": len(slides),
         "slides": slides,
         "qc_report": qc_report,
     }
-    (project_dir / "slides.json").write_text(
-        json.dumps(slides_payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _atomic_write_json(project_dir / "slides.json", slides_payload)
 
     # Persist checkpoint.json so existing GET /api/ppt and GET /api/ppt/{id} recognize it 100%
     outline_entries = [
@@ -1361,8 +1395,10 @@ def generate_novel_ip_deck(
             "page_number": s["slide_number"],
             "title": s["title"],
             "subtitle": s.get("subtitle", ""),
+            "purpose": s.get("subtitle", ""),
             "layout": s.get("layout", ""),
             "key_points": list(s.get("bullets") or []),
+            "bullet_points": list(s.get("bullets") or []),
             "speaker_notes": s.get("speaker_notes", ""),
         }
         for s in slides
@@ -1377,6 +1413,7 @@ def generate_novel_ip_deck(
             "theme": resolved_theme,
             "audience": audience,
             "source": "novel_ip_deck",
+            "source_type": "novel_ip_deck",
             "quality_report": qc_report,
             "stages": {
                 "outline": {"data": outline_entries},
@@ -1384,10 +1421,7 @@ def generate_novel_ip_deck(
             },
         },
     }
-    (project_dir / "checkpoint.json").write_text(
-        json.dumps(checkpoint_payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _atomic_write_json(project_dir / "checkpoint.json", checkpoint_payload)
 
     log.info(
         "Generated Novel IP Deck: project_id=%s novel=%s slides=%d theme=%s qc=%.2f",

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import {
   Key,
   CheckCircle2,
@@ -174,6 +174,37 @@ function saveSettings(settings: Record<string, string>) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
 }
 
+async function extractHttpError(res: Response): Promise<string> {
+  try {
+    const body = await res.json();
+    if (typeof body?.detail === "string" && body.detail.trim()) {
+      return body.detail.trim();
+    }
+    if (Array.isArray(body?.detail) && body.detail.length > 0) {
+      const msgs = body.detail
+        .map((item: unknown) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            const loc = Array.isArray(rec.loc) ? rec.loc.join(".") : "";
+            const msg = typeof rec.msg === "string" ? rec.msg : JSON.stringify(rec);
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          return "";
+        })
+        .filter(Boolean);
+      if (msgs.length > 0) return msgs.join("；");
+    }
+    if (body?.detail) return JSON.stringify(body.detail);
+    if (typeof body?.message === "string" && body.message.trim()) {
+      return body.message.trim();
+    }
+  } catch {
+    // ignore json parse failure
+  }
+  return `HTTP ${res.status}`;
+}
+
 /* ------------------------------------------------------------------ */
 /*  Component: API Key Row                                            */
 /* ------------------------------------------------------------------ */
@@ -285,8 +316,24 @@ export default function SettingsPage() {
   const [dgPolicy, setDgPolicy] = useState<"quality_first" | "fast_skip">("quality_first");
   const [dgProbe, setDgProbe] = useState<DecisionGateProbe | null>(null);
   const [dgProbing, setDgProbing] = useState(false);
+  const [dgProbeError, setDgProbeError] = useState<string | null>(null);
   const [dgSaveStatus, setDgSaveStatus] = useState<{ status: "idle" | "saving" | "ok" | "error"; message?: string }>({ status: "idle" });
   const [dgTestResult, setDgTestResult] = useState<DecisionGateTestResult>({ status: "idle" });
+
+  const mountedRef = useRef(true);
+  const probeAbortRef = useRef<AbortController | null>(null);
+  const testAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
+      testAbortRef.current?.abort();
+      testAbortRef.current = null;
+    };
+  }, []);
 
   // Health check
   const [healthStatus, setHealthStatus] = useState<
@@ -366,7 +413,7 @@ export default function SettingsPage() {
         }),
         signal: AbortSignal.timeout(8000),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await extractHttpError(res));
       setSyncStatus({ status: "ok", message: "已同步保存到后端配置" });
     } catch (e) {
       setSyncStatus({
@@ -495,14 +542,27 @@ export default function SettingsPage() {
     }
   };
 
-  const probeDecisionGate = useCallback(async () => {
+  const probeDecisionGate = useCallback(async (manual = false) => {
+    probeAbortRef.current?.abort();
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 6000);
+
     setDgProbing(true);
+    setDgProbeError(null);
     try {
       const res = await fetch(`${API_BASE}/api/settings/decision-gate/probe`, {
-        signal: AbortSignal.timeout(6000),
+        signal: controller.signal,
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        throw new Error(await extractHttpError(res));
+      }
       const data: DecisionGateProbe = await res.json();
+      if (controller.signal.aborted || !mountedRef.current) return;
       setDgProbe(data);
       const cur = data.current_config;
       if (cur && typeof cur.enabled === "boolean") {
@@ -524,10 +584,29 @@ export default function SettingsPage() {
         }
         if (data.recommendation.model) setDgModel(data.recommendation.model);
       }
-    } catch {
-      // 后端离线时保持默认表单
+    } catch (e) {
+      if (!mountedRef.current) return;
+      if (e instanceof DOMException && e.name === "AbortError") {
+        if (manual && timedOut) {
+          setDgProbeError("环境探测超时（6s），请确认后端服务是否正常运行后重试。");
+        }
+        return;
+      }
+      if (manual) {
+        setDgProbeError(
+          e instanceof Error
+            ? `重新探测失败：${e.message}`
+            : "重新探测失败，请检查后端服务连接"
+        );
+      }
     } finally {
-      setDgProbing(false);
+      window.clearTimeout(timeoutId);
+      if (probeAbortRef.current === controller) {
+        probeAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setDgProbing(false);
+      }
     }
   }, []);
 
@@ -549,7 +628,7 @@ export default function SettingsPage() {
         body: JSON.stringify({ novel: { decision_gate: dgPayload } }),
         signal: AbortSignal.timeout(8000),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await extractHttpError(res));
       setDgSaveStatus({
         status: "ok",
         message: dgEnabled ? "已启用并保存到 config.local.yaml" : "已关闭并保存",
@@ -563,6 +642,15 @@ export default function SettingsPage() {
   };
 
   const handleTestDecisionGate = async () => {
+    testAbortRef.current?.abort();
+    const controller = new AbortController();
+    testAbortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 120_000);
+
     setDgTestResult({ status: "testing" });
     try {
       const res = await fetch(`${API_BASE}/api/settings/decision-gate/test`, {
@@ -575,16 +663,34 @@ export default function SettingsPage() {
           pass_threshold: dgPolicy === "quality_first" ? 0.75 : 0.70,
           allow_fast_skip_review: dgPolicy === "fast_skip",
         }),
-        signal: AbortSignal.timeout(45000),
+        signal: controller.signal,
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await extractHttpError(res));
       const data = await res.json();
-      setDgTestResult(data);
+      if (!controller.signal.aborted && mountedRef.current) {
+        setDgTestResult(data);
+      }
     } catch (e) {
+      if (!mountedRef.current) return;
+      if (e instanceof DOMException && (e.name === "AbortError" || e.name === "TimeoutError")) {
+        if (timedOut || e.name === "TimeoutError") {
+          setDgTestResult({
+            status: "error",
+            message:
+              "自检等待超时（120s），首次加载本地 d1-2B 权重或远程推理较慢，请稍后重试并留意后端日志。",
+          });
+        }
+        return;
+      }
       setDgTestResult({
         status: "error",
         message: e instanceof Error ? `自检失败: ${e.message}` : "自检失败",
       });
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (testAbortRef.current === controller) {
+        testAbortRef.current = null;
+      }
     }
   };
 
@@ -653,7 +759,7 @@ export default function SettingsPage() {
                 </div>
                 <button
                   type="button"
-                  onClick={probeDecisionGate}
+                  onClick={() => probeDecisionGate(true)}
                   disabled={dgProbing}
                   className="inline-flex items-center gap-1 rounded-[10px] border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 transition hover:bg-shell disabled:opacity-50"
                 >
@@ -662,48 +768,83 @@ export default function SettingsPage() {
                 </button>
               </div>
 
+              {dgProbeError && (
+                <p className="mt-2 text-xs text-rose-600">
+                  {dgProbeError}
+                </p>
+              )}
+
               {dgProbe?.recommendation?.reason && (
                 <p className="mt-2 text-xs text-slate-600">
                   推荐方案：{dgProbe.recommendation.reason}
                 </p>
               )}
 
-              {/* Quick one-click detected models */}
-              {dgProbe && ((dgProbe.local_models?.length ?? 0) > 0 || (dgProbe.ollama?.models?.length ?? 0) > 0) && (
-                <div className="mt-2.5 flex flex-wrap gap-2">
-                  {(dgProbe.local_models ?? [])
-                    .filter((m) => m.complete)
-                    .map((m) => (
-                      <button
-                        key={m.path}
-                        type="button"
-                        onClick={() => {
-                          setDgBackend("local_d1");
-                          setDgModel(m.model_id);
-                          setDgEnabled(true);
-                        }}
-                        className="rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200 transition hover:bg-accent/5 hover:text-accent hover:ring-accent/40"
-                      >
-                        本地已就绪：{m.name} ({m.size_gb}GB) · 一键选用
-                      </button>
-                    ))}
-                  {(dgProbe.ollama?.models ?? []).slice(0, 4).map((om) => (
-                    <button
-                      key={om}
-                      type="button"
-                      onClick={() => {
-                        setDgBackend("system_one_http");
-                        setDgBaseUrl(dgProbe.ollama?.base_url || "http://localhost:11434/v1/systemone");
-                        setDgModel(om);
-                        setDgEnabled(true);
-                      }}
-                      className="rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-100"
-                    >
-                      Ollama：{om} · 一键选用
-                    </button>
-                  ))}
-                </div>
-              )}
+              {/* Quick one-click detected models (only complete local d1 models & Ollama clef models) */}
+              {(() => {
+                const readyLocalModels = (dgProbe?.local_models ?? []).filter((m) => m.complete);
+                const clefOllamaModels = (dgProbe?.ollama?.models ?? []).filter((om) =>
+                  om.toLowerCase().includes("clef")
+                );
+                const hasQuickButtons =
+                  readyLocalModels.length > 0 || clefOllamaModels.length > 0;
+                const ollamaMissingClef =
+                  Boolean(dgProbe?.ollama?.running) && clefOllamaModels.length === 0;
+
+                return (
+                  <>
+                    {hasQuickButtons && (
+                      <div className="mt-2.5 flex flex-wrap gap-2">
+                        {readyLocalModels.map((m) => (
+                          <button
+                            key={m.path}
+                            type="button"
+                            onClick={() => {
+                              setDgBackend("local_d1");
+                              setDgModel(m.model_id);
+                              setDgEnabled(true);
+                            }}
+                            className="rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200 transition hover:bg-accent/5 hover:text-accent hover:ring-accent/40"
+                          >
+                            本地已就绪：{m.name} ({m.size_gb}GB) · 一键选用
+                          </button>
+                        ))}
+                        {clefOllamaModels.slice(0, 4).map((om) => (
+                          <button
+                            key={om}
+                            type="button"
+                            onClick={() => {
+                              setDgBackend("system_one_http");
+                              setDgBaseUrl(
+                                dgProbe?.ollama?.base_url || "http://localhost:11434/v1/systemone"
+                              );
+                              setDgModel(om);
+                              setDgEnabled(true);
+                            }}
+                            className="rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-100"
+                          >
+                            Ollama：{om} · 一键选用
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {ollamaMissingClef && (
+                      <p className="mt-2 text-[11px] text-slate-500">
+                        检测到 Ollama 在线，但未发现原生支持{" "}
+                        <code className="rounded bg-white px-1 py-0.5 text-ink ring-1 ring-slate-200">
+                          /v1/systemone
+                        </code>{" "}
+                        的 <code className="rounded bg-white px-1 py-0.5 text-ink ring-1 ring-slate-200">clef</code>{" "}
+                        系列模型（可执行{" "}
+                        <code className="rounded bg-white px-1 py-0.5 text-ink ring-1 ring-slate-200">
+                          ollama pull clef-flash
+                        </code>
+                        ）；普通对话模型请通过下方「LLM 服务商」配置，避免误绑定到决策门控。
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
 
               {dgProbe && !dgProbe.ollama?.running && (dgProbe.local_models?.filter((m) => m.complete).length ?? 0) === 0 && (
                 <p className="mt-2 text-[11px] text-slate-500">
@@ -825,7 +966,7 @@ export default function SettingsPage() {
                 ) : (
                   <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
                 )}
-                一键自检（3 题实测）
+                一键自检（4 题实测）
               </button>
               {dgSaveStatus.message && (
                 <span

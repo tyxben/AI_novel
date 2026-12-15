@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import logging
@@ -21,7 +22,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -34,10 +35,12 @@ from src.tts.audio_drama import (
     VoiceCastEntry,
     parse_chapter_to_script,
     render_audio_drama,
+    resolve_safe_bgm_path,
 )
 from src.video.novel_to_storyboard import (
     StoryboardShot,
     load_storyboard,
+    resolve_safe_shot_image_path,
     save_storyboard,
     storyboard_shot_image_path,
 )
@@ -165,11 +168,50 @@ def _format_srt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
+_SRT_BREAK_CHARS = "。！？；，、：!?;, "
+
+
+def _wrap_srt_text(text: str, line_len: int = 15, max_lines: int = 3) -> str:
+    """将长中文旁白按每行约 15 字自然折行（最多 3 行），优先在标点处断行。"""
+    cleaned = " ".join((text or "").strip().split())
+    if not cleaned or len(cleaned) <= line_len:
+        return cleaned
+
+    lines: list[str] = []
+    rest = cleaned
+    while rest and len(lines) < max_lines:
+        if len(rest) <= line_len:
+            lines.append(rest)
+            rest = ""
+            break
+        if len(lines) == max_lines - 1:
+            cut = rest[:line_len]
+            if len(rest) > line_len:
+                cut = cut[:-1] + "…" if len(cut) > 1 else "…"
+            lines.append(cut)
+            rest = ""
+            break
+
+        # 优先在 [8, line_len] 区间内的标点处断行，避免生硬切开短句
+        window = rest[:line_len]
+        split_at = -1
+        for i in range(len(window) - 1, min(len(window), 7) - 1, -1):
+            if window[i] in _SRT_BREAK_CHARS:
+                split_at = i + 1
+                break
+        if split_at <= 0:
+            split_at = line_len
+        lines.append(rest[:split_at].strip())
+        rest = rest[split_at:].lstrip()
+
+    return "\n".join(ln for ln in lines if ln)
+
+
 def _build_srt_content(entries: list[tuple[float, float, str]]) -> str:
     blocks: list[str] = []
     idx = 1
     for start_sec, end_sec, raw_text in entries:
-        text = " ".join((raw_text or "").strip().split())
+        text = _wrap_srt_text(raw_text, line_len=15, max_lines=3)
         if not text:
             continue
         if end_sec <= start_sec:
@@ -185,9 +227,23 @@ def _build_srt_content(entries: list[tuple[float, float, str]]) -> str:
 
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(content, encoding="utf-8")
-    os.replace(tmp_path, path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(content)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -200,6 +256,10 @@ _CJK_FONT_CANDIDATES: tuple[str, ...] = (
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
     "/System/Library/Fonts/Supplemental/Songti.ttc",
     "/Library/Fonts/Arial Unicode.ttf",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/msyh.ttf",
+    "C:/Windows/Fonts/simhei.ttf",
+    "C:/Windows/Fonts/simsun.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
@@ -208,14 +268,21 @@ _CJK_FONT_CANDIDATES: tuple[str, ...] = (
 )
 
 
-def _load_cjk_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    for font_path in _CJK_FONT_CANDIDATES:
+@functools.lru_cache(maxsize=32)
+def _load_cjk_font_cached(
+    size: int, candidates: tuple[str, ...]
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for font_path in candidates:
         if os.path.isfile(font_path):
             try:
                 return ImageFont.truetype(font_path, size=size)
             except Exception:
                 continue
     return ImageFont.load_default()
+
+
+def _load_cjk_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    return _load_cjk_font_cached(size, tuple(_CJK_FONT_CANDIDATES))
 
 
 def _wrap_text_lines(
@@ -732,9 +799,23 @@ def render_storyboard_to_video(
     resolution: tuple[int, int] = (720, 1280),
     fps: int = 24,
     progress_callback: Callable[[float, str], None] | None = None,
+    allowed_bgm_roots: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     """将已确认的章节漫剧分镜表所见即所得地合成为 9:16 H.264/AAC MP4 + UTF-8 SRT 字幕。"""
     novel_dir = Path(novel_dir)
+
+    valid_bgm: Path | None = None
+    if bgm_path and str(bgm_path).strip():
+        if allowed_bgm_roots is not None:
+            bgm_roots = list(allowed_bgm_roots)
+        else:
+            workspace_root = novel_dir.parent.parent
+            bgm_roots = [
+                novel_dir / "bgm",
+                novel_dir / "audio_drama",
+                workspace_root / "assets" / "bgm",
+            ]
+        valid_bgm = resolve_safe_bgm_path(bgm_path, bgm_roots)
 
     def _report(pct: float, msg: str) -> None:
         if progress_callback is not None:
@@ -788,12 +869,29 @@ def render_storyboard_to_video(
                 f"正在处理第 {idx + 1}/{total_shots} 镜（shot_id={shot.shot_id}）...",
             )
 
-            # 3a. 画面准备
+            # 3a. 画面准备（安全校验 storyboards 边界，并统一经 PIL 转单帧静态 PNG 防止多帧 GIF/坏图崩溃）
             shot_img_path: Path | None = None
             if shot.image_path:
-                cand = Path(shot.image_path)
-                if cand.is_file():
-                    shot_img_path = cand
+                try:
+                    safe_cand = resolve_safe_shot_image_path(shot.image_path, novel_dir)
+                except ValueError as exc:
+                    log.warning("分镜 shot_id=%d 图片路径越权，已忽略: %s", shot.shot_id, exc)
+                    safe_cand = None
+                if safe_cand is not None and safe_cand.is_file():
+                    static_png = tmp_dir / f"shot_{idx:03d}_static.png"
+                    try:
+                        with Image.open(safe_cand) as raw_img:
+                            if getattr(raw_img, "is_animated", False):
+                                raw_img.seek(0)
+                            raw_img.convert("RGB").save(static_png, format="PNG")
+                        shot_img_path = static_png
+                    except Exception as exc:
+                        log.warning(
+                            "分镜 shot_id=%d 图片损坏或不可解码，将尝试补图/占位卡: %s",
+                            shot.shot_id,
+                            exc,
+                        )
+                        shot_img_path = None
 
             if shot_img_path is None and image_gen is not None:
                 try:
@@ -807,8 +905,13 @@ def render_storyboard_to_video(
                         shot.image_path = str(saved_img)
                         shot_img_path = saved_img
                     elif isinstance(gen_img, (str, Path)) and Path(gen_img).is_file():
+                        static_png = tmp_dir / f"shot_{idx:03d}_gen.png"
+                        with Image.open(gen_img) as raw_img:
+                            if getattr(raw_img, "is_animated", False):
+                                raw_img.seek(0)
+                            raw_img.convert("RGB").save(static_png, format="PNG")
                         shot.image_path = str(gen_img)
-                        shot_img_path = Path(gen_img)
+                        shot_img_path = static_png
                 except Exception as exc:
                     log.warning(
                         "分镜 shot_id=%d 自动补图失败，降级使用内置电影分镜卡: %s",
@@ -894,64 +997,76 @@ def render_storyboard_to_video(
             encoding="utf-8",
         )
 
-        tmp_final_mp4 = out_video.with_suffix(".tmp.mp4")
-        valid_bgm = Path(bgm_path) if bgm_path else None
-        if valid_bgm is not None and valid_bgm.is_file():
-            vol = max(0.0, min(1.0, float(bgm_volume)))
-            _run_ffmpeg(
-                [
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(concat_list),
-                    "-stream_loop",
-                    "-1",
-                    "-i",
-                    str(valid_bgm),
-                    "-filter_complex",
-                    (
-                        f"[1:a]volume={vol:.3f},aresample=44100,aformat=channel_layouts=stereo[bgm];"
-                        "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-                    ),
-                    "-map",
-                    "0:v",
-                    "-map",
-                    "[aout]",
-                    "-c:v",
-                    "copy",
-                    "-c:a",
-                    "aac",
-                    "-ar",
-                    "44100",
-                    "-ac",
-                    "2",
-                    "-b:a",
-                    "128k",
-                    "-movflags",
-                    "+faststart",
-                    str(tmp_final_mp4),
-                ]
-            )
-        else:
-            _run_ffmpeg(
-                [
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(concat_list),
-                    "-c",
-                    "copy",
-                    "-movflags",
-                    "+faststart",
-                    str(tmp_final_mp4),
-                ]
-            )
+        tmp_final_mp4: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=out_video.parent,
+                prefix=f".{out_video.stem}_",
+                suffix=".mp4",
+                delete=False,
+            ) as tf:
+                tmp_final_mp4 = Path(tf.name)
 
-        os.replace(tmp_final_mp4, out_video)
+            if valid_bgm is not None:
+                vol = max(0.0, min(1.0, float(bgm_volume)))
+                _run_ffmpeg(
+                    [
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(concat_list),
+                        "-stream_loop",
+                        "-1",
+                        "-i",
+                        str(valid_bgm),
+                        "-filter_complex",
+                        (
+                            f"[1:a]volume={vol:.3f},aresample=44100,aformat=channel_layouts=stereo[bgm];"
+                            "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+                        ),
+                        "-map",
+                        "0:v",
+                        "-map",
+                        "[aout]",
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        "aac",
+                        "-ar",
+                        "44100",
+                        "-ac",
+                        "2",
+                        "-b:a",
+                        "128k",
+                        "-movflags",
+                        "+faststart",
+                        str(tmp_final_mp4),
+                    ]
+                )
+            else:
+                _run_ffmpeg(
+                    [
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(concat_list),
+                        "-c",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        str(tmp_final_mp4),
+                    ]
+                )
+
+            os.replace(tmp_final_mp4, out_video)
+            tmp_final_mp4 = None
+        finally:
+            if tmp_final_mp4 is not None:
+                tmp_final_mp4.unlink(missing_ok=True)
 
     final_dur = _probe_duration(out_video)
     if final_dur <= 0:

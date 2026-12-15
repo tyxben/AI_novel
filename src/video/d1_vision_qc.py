@@ -42,47 +42,28 @@ def _clamp(val: float, lo: float = 0.0, hi: float = 1.0) -> float:
 
 
 def load_default_decision_gate(config: dict[str, Any] | None = None) -> Any | None:
-    """从显式配置或 ``config.yaml`` / ``config.local.yaml`` 懒加载 DecisionGate。
+    """从显式配置或权威配置加载器懒加载 DecisionGate。
 
     若未启用或依赖不可用，返回 ``None``（不抛异常），便于上游平滑降级。
     """
-    from src.novel.services.decision_gate import create_decision_gate
+    from src.novel.services.decision_gate import (
+        create_decision_gate,
+        load_configured_decision_gate,
+    )
 
-    cfg: dict[str, Any] = {}
-    if isinstance(config, dict):
-        cfg = config
-    else:
-        try:
-            from src.config_manager import load_config
+    if config is None:
+        return load_configured_decision_gate()
 
-            cfg = load_config()
-        except Exception:
-            # 兜底直接读取项目根目录 config.yaml + config.local.yaml
-            try:
-                import yaml
+    if not isinstance(config, dict):
+        return None
 
-                root = Path(__file__).resolve().parent.parent.parent
-                for fname in ("config.yaml", "config.local.yaml"):
-                    p = root / fname
-                    if p.exists():
-                        with open(p, encoding="utf-8") as f:
-                            loaded = yaml.safe_load(f)
-                        if isinstance(loaded, dict):
-                            for k, v in loaded.items():
-                                if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-                                    cfg[k].update(v)
-                                else:
-                                    cfg[k] = v
-            except Exception:
-                return None
-
-    dg_cfg = cfg.get("decision_gate")
+    dg_cfg = config.get("decision_gate")
     if not isinstance(dg_cfg, dict):
-        novel_cfg = cfg.get("novel")
+        novel_cfg = config.get("novel")
         if isinstance(novel_cfg, dict):
             dg_cfg = novel_cfg.get("decision_gate")
 
-    if not isinstance(dg_cfg, dict) or not dg_cfg.get("enabled", False):
+    if not isinstance(dg_cfg, dict) or dg_cfg.get("enabled") is not True:
         return None
 
     return create_decision_gate({"decision_gate": dg_cfg})
@@ -180,6 +161,7 @@ def evaluate_frame_with_d1(
 
     with Image.open(path) as raw_img:
         img = raw_img.convert("RGB")
+    img.thumbnail((1024, 1024))
 
     prompt_clean = (scene_prompt or "").strip()[:600]
     state_text = (
@@ -207,7 +189,10 @@ def evaluate_frame_with_d1(
         },
     }
 
-    answers, latency_ms = gate.evaluate(state_text, questions, media=[img])
+    try:
+        answers, latency_ms = gate.evaluate(state_text, questions, media=[img])
+    finally:
+        img.close()
     answers = answers or {}
 
     matches_prompt = _extract_noul_prob(answers.get("matches_prompt"), default=0.5)

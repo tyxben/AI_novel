@@ -16,6 +16,7 @@ from src.api.helpers import (
     submit_to_queue,
     validate_id,
 )
+from src.tts.audio_drama import resolve_safe_bgm_path
 from src.utils.api_keys import clear_thread_keys, set_thread_keys
 from src.video.d1_vision_qc import load_default_decision_gate
 from src.video.novel_to_storyboard import (
@@ -24,10 +25,12 @@ from src.video.novel_to_storyboard import (
     generate_chapter_storyboard,
     load_storyboard,
     regenerate_shot_image,
+    resolve_safe_shot_image_path,
     save_storyboard,
     storyboard_shot_image_path,
 )
 from src.video.storyboard_renderer import (
+    _probe_duration,
     render_storyboard_to_video,
     storyboard_subtitle_path,
     storyboard_video_path,
@@ -90,7 +93,10 @@ _LEGACY_RENDER_FIELDS = frozenset({"run_mode", "budget_mode", "quality_threshold
 
 def _novel_dir(novel_id: str) -> Path:
     validate_id(novel_id)
-    novel_dir = Path(get_workspace()) / "novels" / novel_id
+    base = (Path(get_workspace()) / "novels").resolve()
+    novel_dir = (base / novel_id).resolve()
+    if not novel_dir.is_relative_to(base) or novel_dir == base:
+        raise HTTPException(400, f"Invalid novel_id: {novel_id!r}")
     if not (novel_dir / "novel.json").exists():
         raise HTTPException(404, f"Novel not found: {novel_id}")
     return novel_dir
@@ -99,6 +105,20 @@ def _novel_dir(novel_id: str) -> Path:
 def _validate_chapter_num(chapter_num: int) -> None:
     if chapter_num < 1:
         raise HTTPException(400, f"Invalid chapter_num: {chapter_num}")
+
+
+def _validate_shot_id(shot_id: int) -> None:
+    if shot_id < 1:
+        raise HTTPException(400, f"Invalid shot_id: {shot_id}")
+
+
+def _bgm_allowed_roots(novel_dir: Path) -> list[Path]:
+    workspace = Path(get_workspace())
+    return [
+        novel_dir / "bgm",
+        novel_dir / "audio_drama",
+        workspace / "assets" / "bgm",
+    ]
 
 
 def _is_key_or_backend_config_error(exc: Exception) -> bool:
@@ -155,10 +175,17 @@ def get_chapter_storyboard(novel_id: str, chapter_num: int):
     srt_file = storyboard_subtitle_path(novel_dir, chapter_num)
     has_video = video_file is not None
     has_subtitle = srt_file.is_file()
+    size_bytes = video_file.stat().st_size if video_file is not None else None
+    duration_sec = None
+    if video_file is not None:
+        probed = _probe_duration(video_file)
+        if probed > 0:
+            duration_sec = round(probed, 2)
     return {
         "novel_id": novel_id,
         "chapter_number": chapter_num,
         "exists": sb is not None,
+        "shot_count": len(sb.shots) if sb is not None else 0,
         "storyboard": sb.model_dump() if sb is not None else None,
         "shot_image_base_url": f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/shots",
         "has_video": has_video,
@@ -167,6 +194,8 @@ def get_chapter_storyboard(novel_id: str, chapter_num: int):
             if has_video
             else None
         ),
+        "size_bytes": size_bytes,
+        "duration_sec": duration_sec,
         "has_subtitle": has_subtitle,
         "subtitle_url": (
             f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/subtitle"
@@ -227,6 +256,18 @@ def save_storyboard_endpoint(
     except ValidationError as exc:
         raise HTTPException(422, f"分镜表格式校验失败: {exc}") from exc
 
+    # 严格校验所有 shot.image_path 与 video_path 位于 storyboards 受控目录内
+    try:
+        for shot in sb.shots:
+            if shot.image_path:
+                resolved = resolve_safe_shot_image_path(shot.image_path, novel_dir)
+                shot.image_path = str(resolved) if resolved is not None else None
+        if sb.video_path:
+            resolved_vid = resolve_safe_shot_image_path(sb.video_path, novel_dir)
+            sb.video_path = str(resolved_vid) if resolved_vid is not None else None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
     save_storyboard(novel_dir, sb)
     return {
         "status": "ok",
@@ -244,6 +285,7 @@ def regenerate_shot_image_endpoint(
 ):
     """重绘指定分镜画面，并按需触发 d1-2B 免费视觉质检。"""
     _validate_chapter_num(chapter_num)
+    _validate_shot_id(shot_id)
     novel_dir = _novel_dir(novel_id)
     body = req or ShotRegenerateImageRequest()
     keys = extract_api_keys(request)
@@ -295,6 +337,7 @@ def regenerate_shot_image_endpoint(
 def get_shot_image_endpoint(novel_id: str, chapter_num: int, shot_id: int):
     """返回指定分镜已生成的 PNG 预览图。"""
     _validate_chapter_num(chapter_num)
+    _validate_shot_id(shot_id)
     novel_dir = _novel_dir(novel_id)
 
     img_path = storyboard_shot_image_path(novel_dir, chapter_num, shot_id)
@@ -304,13 +347,12 @@ def get_shot_image_endpoint(novel_id: str, chapter_num: int, shot_id: int):
         if sb is not None:
             for s in sb.shots:
                 if s.shot_id == shot_id and s.image_path:
-                    cand = Path(s.image_path)
                     try:
-                        sb_root = (novel_dir / "storyboards").resolve()
-                        if cand.exists() and cand.resolve().is_relative_to(sb_root):
+                        cand = resolve_safe_shot_image_path(s.image_path, novel_dir)
+                        if cand is not None and cand.is_file():
                             img_path = cand
                             break
-                    except Exception:
+                    except ValueError:
                         pass
 
     if not img_path.exists():
@@ -367,19 +409,26 @@ def render_storyboard_endpoint(
             "script_path": str(script_path),
         }
 
+    # 提前校验 bgm_path（无论同步还是异步模式，越权均直接返回 HTTP 400）
+    safe_bgm_str: str | None = None
+    if body.bgm_path:
+        try:
+            safe_bgm = resolve_safe_bgm_path(body.bgm_path, _bgm_allowed_roots(novel_dir))
+            safe_bgm_str = str(safe_bgm) if safe_bgm is not None else None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     # 异步模式：提交 storyboard_render 任务队列
     if body.async_mode:
         script_path = export_storyboard_script(novel_dir, sb)
         task_id = submit_to_queue(
             "storyboard_render",
             {
-                "workspace": get_workspace(),
-                "novel_dir": str(novel_dir),
                 "novel_id": novel_id,
                 "chapter_number": chapter_num,
                 "use_multi_role_audio": body.use_multi_role_audio,
                 "use_ai_video": body.use_ai_video,
-                "bgm_path": body.bgm_path,
+                "bgm_path": safe_bgm_str,
                 "bgm_volume": body.bgm_volume,
                 "script_path": str(script_path),
             },
@@ -416,7 +465,7 @@ def render_storyboard_endpoint(
             use_ai_video=body.use_ai_video,
             decision_gate=gate,
             video_gen=video_gen,
-            bgm_path=body.bgm_path,
+            bgm_path=safe_bgm_str,
             bgm_volume=body.bgm_volume,
         )
     except FileNotFoundError as exc:

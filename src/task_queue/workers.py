@@ -260,14 +260,31 @@ def _run_video_generate(params: dict, progress_cb) -> dict:
 
 
 def _run_storyboard_render(params: dict, progress_cb) -> dict:
-    """Worker: 所见即所得合成章节有声漫剧 MP4 + SRT。"""
+    """Worker: 所见即所得合成章节有声漫剧 MP4 + SRT（严格使用服务端受控路径）。"""
+    from src.api.helpers import get_workspace, validate_id
+    from src.tts.audio_drama import resolve_safe_bgm_path
     from src.video.d1_vision_qc import load_default_decision_gate
     from src.video.storyboard_renderer import render_storyboard_to_video
 
-    novel_id = params["novel_id"]
+    novel_id = str(params["novel_id"])
+    validate_id(novel_id)
+
     chapter_num = int(params["chapter_number"])
-    workspace = params.get("workspace", "workspace")
-    novel_dir = Path(params.get("novel_dir") or (Path(workspace) / "novels" / novel_id))
+    if chapter_num < 1:
+        raise ValueError(f"Invalid chapter_number: {chapter_num}")
+
+    workspace_root = Path(get_workspace()).resolve()
+    novels_base = (workspace_root / "novels").resolve()
+    novel_dir = (novels_base / novel_id).resolve()
+    if not novel_dir.is_relative_to(novels_base) or novel_dir == novels_base:
+        raise ValueError(f"Invalid novel_dir for novel_id: {novel_id!r}")
+
+    allowed_bgm_roots = [
+        novel_dir / "bgm",
+        novel_dir / "audio_drama",
+        workspace_root / "assets" / "bgm",
+    ]
+    safe_bgm = resolve_safe_bgm_path(params.get("bgm_path"), allowed_bgm_roots)
 
     use_ai_video = bool(params.get("use_ai_video", False))
     video_gen = None
@@ -291,7 +308,7 @@ def _run_storyboard_render(params: dict, progress_cb) -> dict:
         use_ai_video=use_ai_video,
         decision_gate=gate,
         video_gen=video_gen,
-        bgm_path=params.get("bgm_path"),
+        bgm_path=str(safe_bgm) if safe_bgm is not None else None,
         bgm_volume=float(params.get("bgm_volume", 0.12)),
         progress_callback=progress_cb,
     )

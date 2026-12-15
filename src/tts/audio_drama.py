@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import os
 import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Sequence
 
 log = logging.getLogger("tts.audio_drama")
 
@@ -97,6 +98,68 @@ EMOTION_PROSODY: dict[str, dict[str, str]] = {
 
 VALID_EMOTIONS: frozenset[str] = frozenset(EMOTION_PROSODY.keys())
 
+ALLOWED_BGM_EXTENSIONS: frozenset[str] = frozenset(
+    {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
+)
+_RATE_RE = re.compile(r"^[+-]\d{1,3}%$")
+_PITCH_RE = re.compile(r"^[+-]\d{1,3}Hz$")
+
+
+def resolve_safe_bgm_path(
+    bgm_path: str | None,
+    allowed_roots: Sequence[Path],
+) -> Path | None:
+    """校验 BGM 路径必须位于受控根目录内、扩展名合法且文件存在，防任意文件读取。"""
+    if bgm_path is None:
+        return None
+    raw = str(bgm_path).strip()
+    if not raw:
+        return None
+
+    resolved_roots: list[Path] = []
+    for root in allowed_roots or ():
+        try:
+            resolved_roots.append(Path(root).expanduser().resolve())
+        except Exception:
+            continue
+
+    if not resolved_roots:
+        raise ValueError("BGM 路径不在受控目录内或文件格式不受支持")
+
+    cand_raw = Path(raw).expanduser()
+    candidates: list[Path] = []
+    if cand_raw.is_absolute():
+        candidates.append(cand_raw)
+    else:
+        for r in resolved_roots:
+            candidates.append(r / cand_raw)
+        candidates.append(cand_raw)
+
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except Exception:
+            continue
+        in_allowed = any(resolved.is_relative_to(r) for r in resolved_roots)
+        if not in_allowed:
+            continue
+        if resolved.suffix.lower() not in ALLOWED_BGM_EXTENSIONS:
+            continue
+        if resolved.is_file():
+            return resolved
+
+    raise ValueError("BGM 路径不在受控目录内或文件格式不受支持")
+
+
+def _sanitize_rate(raw_rate: Any, fallback: str) -> str:
+    val = str(raw_rate or "").strip()
+    return val if _RATE_RE.fullmatch(val) else fallback
+
+
+def _sanitize_pitch(raw_pitch: Any, fallback: str) -> str:
+    val = str(raw_pitch or "").strip()
+    return val if _PITCH_RE.fullmatch(val) else fallback
+
 # ---------------------------------------------------------------------------
 # Data Models
 # ---------------------------------------------------------------------------
@@ -146,8 +209,8 @@ class DramaLine:
             text=str(data.get("text") or "").strip(),
             emotion=emotion,
             voice=str(data.get("voice") or DEFAULT_NARRATOR_VOICE),
-            rate=str(data.get("rate") or prosody["rate"]),
-            pitch=str(data.get("pitch") or prosody["pitch"]),
+            rate=_sanitize_rate(data.get("rate"), prosody["rate"]),
+            pitch=_sanitize_pitch(data.get("pitch"), prosody["pitch"]),
             confidence=float(data.get("confidence", 1.0)),
         )
 
@@ -673,11 +736,17 @@ def parse_chapter_to_script(
                     if isinstance(dg_res, dict) and dg_res.get("speaker"):
                         raw_sp = str(dg_res["speaker"]).strip()
                         raw_em = str(dg_res.get("emotion") or "calm").strip().lower()
-                        speaker = raw_sp
-                        emotion = raw_em if raw_em in VALID_EMOTIONS else "calm"
-                        sp_conf = float(dg_res.get("speaker_confidence", 0.8))
-                        confidence = max(0.0, min(1.0, sp_conf))
-                        used_decision_gate = True
+                        if raw_sp in candidate_speakers:
+                            speaker = raw_sp
+                            emotion = raw_em if raw_em in VALID_EMOTIONS else "calm"
+                            sp_conf = float(dg_res.get("speaker_confidence", 0.8))
+                            confidence = max(0.0, min(1.0, sp_conf))
+                            used_decision_gate = True
+                        else:
+                            log.debug(
+                                "decision_gate 返回未在候选列表中的说话人 %r，回退规则归属",
+                                raw_sp,
+                            )
                 except Exception as exc:
                     log.warning("decision_gate.classify_dialogue_line 失败，回退规则归属: %s", exc)
 
@@ -778,7 +847,7 @@ def _macos_say_fallback(line: DramaLine, seg_path: Path) -> bool:
     voice = _MACOS_SAY_VOICE_MAP.get(line.voice or DEFAULT_NARRATOR_VOICE, "Tingting")
     aiff_path = seg_path.with_suffix(".aiff")
     proc = subprocess.run(
-        ["say", "-v", voice, "-o", str(aiff_path), line.text],
+        ["say", "-v", voice, "-o", str(aiff_path), "--", line.text],
         capture_output=True,
         text=True,
         check=False,
@@ -787,14 +856,32 @@ def _macos_say_fallback(line: DramaLine, seg_path: Path) -> bool:
     if proc.returncode != 0 or not aiff_path.exists() or aiff_path.stat().st_size == 0:
         # 某些精简系统未安装扩展音色，回退默认中文语音
         proc2 = subprocess.run(
-            ["say", "-o", str(aiff_path), line.text],
+            ["say", "-o", str(aiff_path), "--", line.text],
             capture_output=True,
             text=True,
             check=False,
             timeout=30,
         )
-        if proc2.returncode != 0 or not aiff_path.exists():
+        if proc2.returncode != 0 or not aiff_path.exists() or aiff_path.stat().st_size == 0:
+            aiff_path.unlink(missing_ok=True)
             return False
+
+    afconvert_bin = "/usr/bin/afconvert" if Path("/usr/bin/afconvert").is_file() else shutil.which("afconvert")
+    if afconvert_bin:
+        wav_path = seg_path.with_suffix(".wav")
+        conv = subprocess.run(
+            [afconvert_bin, "-f", "WAVE", "-d", "LEI16@24000", "-c", "1", str(aiff_path), str(wav_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if conv.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 0:
+            aiff_path.unlink(missing_ok=True)
+            wav_path.replace(seg_path)
+            return True
+        wav_path.unlink(missing_ok=True)
+
     aiff_path.replace(seg_path)
     return True
 
@@ -820,9 +907,15 @@ def _default_tts_synthesize(line: DramaLine, seg_path: Path) -> None:
         raise
 
 
-def _run_ffmpeg(args: list[str]) -> None:
+def _run_ffmpeg(args: list[str], *, timeout: int = 180) -> None:
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg 执行失败 ({proc.returncode}): {proc.stderr.strip()}")
 
@@ -930,12 +1023,27 @@ def render_audio_drama(
     tts_fn: Callable[[DramaLine, Path], Any] | None = None,
     bgm_path: str | None = None,
     bgm_volume: float = 0.12,
+    allowed_bgm_roots: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     """逐句合成并经 FFmpeg 拼接多角色广播剧 MP3（换人 320ms / 同人 160ms 静音，支持循环 BGM 混音；无 FFmpeg 时自动纯 Python 兜底）。"""
     import shutil
 
     output_mp3 = Path(output_mp3)
     output_mp3.parent.mkdir(parents=True, exist_ok=True)
+
+    valid_bgm: Path | None = None
+    if bgm_path and str(bgm_path).strip():
+        if allowed_bgm_roots is not None:
+            roots = list(allowed_bgm_roots)
+        else:
+            novel_dir = output_mp3.parent.parent
+            roots = [
+                output_mp3.parent,
+                novel_dir / "bgm",
+                novel_dir / "audio_drama",
+                novel_dir.parent.parent / "assets" / "bgm",
+            ]
+        valid_bgm = resolve_safe_bgm_path(bgm_path, roots)
 
     synth_fn = tts_fn or _default_tts_synthesize
     has_ffmpeg = shutil.which("ffmpeg") is not None
@@ -971,7 +1079,21 @@ def render_audio_drama(
 
         if not has_ffmpeg:
             log.info("未检测到 ffmpeg，启用纯 Python 音频拼接回退（忽略 BGM 混音）")
-            duration_sec = _fallback_concat_without_ffmpeg(rendered_segments, output_mp3)
+            tmp_out_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=output_mp3.parent,
+                    prefix=f".{output_mp3.stem}_",
+                    suffix=output_mp3.suffix or ".mp3",
+                    delete=False,
+                ) as tf:
+                    tmp_out_path = Path(tf.name)
+                duration_sec = _fallback_concat_without_ffmpeg(rendered_segments, tmp_out_path)
+                os.replace(tmp_out_path, output_mp3)
+                tmp_out_path = None
+            finally:
+                if tmp_out_path is not None:
+                    tmp_out_path.unlink(missing_ok=True)
             size_bytes = output_mp3.stat().st_size if output_mp3.exists() else 0
             return {
                 "audio_path": str(output_mp3),
@@ -1014,51 +1136,65 @@ def render_audio_drama(
             ]
         )
 
-        valid_bgm = Path(bgm_path) if bgm_path else None
-        if valid_bgm is not None and valid_bgm.is_file():
-            vol = max(0.0, min(1.0, float(bgm_volume)))
-            _run_ffmpeg(
-                [
-                    "-i",
-                    str(voice_track_wav),
-                    "-stream_loop",
-                    "-1",
-                    "-i",
-                    str(valid_bgm),
-                    "-filter_complex",
-                    (
-                        f"[1:a]volume={vol:.3f},aresample=24000,aformat=channel_layouts=mono[bgm];"
-                        "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[out]"
-                    ),
-                    "-map",
-                    "[out]",
-                    "-ar",
-                    "24000",
-                    "-ac",
-                    "1",
-                    "-c:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "128k",
-                    str(output_mp3),
-                ]
-            )
-        else:
-            _run_ffmpeg(
-                [
-                    "-i",
-                    str(voice_track_wav),
-                    "-ar",
-                    "24000",
-                    "-ac",
-                    "1",
-                    "-c:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "128k",
-                    str(output_mp3),
-                ]
-            )
+        tmp_out_mp3: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=output_mp3.parent,
+                prefix=f".{output_mp3.stem}_",
+                suffix=output_mp3.suffix or ".mp3",
+                delete=False,
+            ) as tf:
+                tmp_out_mp3 = Path(tf.name)
+
+            if valid_bgm is not None:
+                vol = max(0.0, min(1.0, float(bgm_volume)))
+                _run_ffmpeg(
+                    [
+                        "-i",
+                        str(voice_track_wav),
+                        "-stream_loop",
+                        "-1",
+                        "-i",
+                        str(valid_bgm),
+                        "-filter_complex",
+                        (
+                            f"[1:a]volume={vol:.3f},aresample=24000,aformat=channel_layouts=mono[bgm];"
+                            "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[out]"
+                        ),
+                        "-map",
+                        "[out]",
+                        "-ar",
+                        "24000",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "128k",
+                        str(tmp_out_mp3),
+                    ]
+                )
+            else:
+                _run_ffmpeg(
+                    [
+                        "-i",
+                        str(voice_track_wav),
+                        "-ar",
+                        "24000",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "128k",
+                        str(tmp_out_mp3),
+                    ]
+                )
+            os.replace(tmp_out_mp3, output_mp3)
+            tmp_out_mp3 = None
+        finally:
+            if tmp_out_mp3 is not None:
+                tmp_out_mp3.unlink(missing_ok=True)
 
     duration_sec = _probe_duration(output_mp3)
     size_bytes = output_mp3.stat().st_size if output_mp3.exists() else 0
@@ -1071,6 +1207,7 @@ def render_audio_drama(
 
 
 __all__ = [
+    "ALLOWED_BGM_EXTENSIONS",
     "AVAILABLE_ZH_VOICES",
     "DEFAULT_NARRATOR_VOICE",
     "EMOTION_PROSODY",
@@ -1082,4 +1219,5 @@ __all__ = [
     "assign_voices",
     "parse_chapter_to_script",
     "render_audio_drama",
+    "resolve_safe_bgm_path",
 ]

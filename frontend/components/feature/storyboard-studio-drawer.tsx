@@ -52,6 +52,7 @@ export interface CharacterAnchorItem {
 export interface StoryboardShot {
   shot_id: string | number;
   shot_number?: number;
+  camera?: string;
   shot_type?: string;
   camera_angle?: string;
   framing?: string;
@@ -61,6 +62,7 @@ export interface StoryboardShot {
   visual_prompt?: string;
   image_prompt?: string;
   prompt?: string;
+  asset_mode?: MotionMode | string;
   motion_mode?: MotionMode | string;
   motion_type?: MotionMode | string;
   motion_reason?: string;
@@ -222,7 +224,8 @@ function normalizeCharacterAnchors(
         entry.name ?? entry.character ?? entry.speaker ?? ""
       ).trim();
       const desc = String(
-        entry.appearance ??
+        entry.appearance_prompt ??
+          entry.appearance ??
           entry.prompt_anchor ??
           entry.anchor ??
           entry.description ??
@@ -247,7 +250,8 @@ function normalizeCharacterAnchors(
         items.push({ name, description: val });
       } else if (val && typeof val === "object") {
         const desc = String(
-          val.appearance ??
+          val.appearance_prompt ??
+            val.appearance ??
             val.prompt_anchor ??
             val.anchor ??
             val.description ??
@@ -267,7 +271,7 @@ function normalizeCharacterAnchors(
 
 function getShotMotionMode(shot: StoryboardShot): MotionMode {
   const raw = String(
-    shot.motion_mode ?? shot.motion_type ?? "static_ken_burns"
+    shot.asset_mode ?? shot.motion_mode ?? shot.motion_type ?? "static_ken_burns"
   ).toLowerCase();
   if (raw === "ai_video" || raw === "video" || raw === "image2video") {
     return "ai_video";
@@ -330,121 +334,205 @@ export function StoryboardStudioDrawer({
 
   const abortRef = useRef<AbortController | null>(null);
   const renderAbortRef = useRef<AbortController | null>(null);
+  const actionAbortRef = useRef<AbortController | null>(null);
+  const regenAbortMapRef = useRef<Map<string, AbortController>>(new Map());
+  const onCloseRef = useRef(onClose);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const safeId = useMemo(() => encodeURIComponent(novelId), [novelId]);
   const basePath = useMemo(
     () => `${API_BASE}/api/novels/${safeId}/chapters/${chapterNum}/storyboard`,
     [safeId, chapterNum]
   );
+  const activeBasePathRef = useRef(basePath);
+  activeBasePathRef.current = basePath;
+
+  const abortAllPending = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    renderAbortRef.current?.abort();
+    renderAbortRef.current = null;
+    actionAbortRef.current?.abort();
+    actionAbortRef.current = null;
+    regenAbortMapRef.current.forEach((ctrl) => ctrl.abort());
+    regenAbortMapRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortAllPending();
+    };
+  }, [abortAllPending]);
 
   const loadStoryboard = useCallback(async () => {
+    const reqBasePath = basePath;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(basePath, {
+      const res = await fetch(reqBasePath, {
         signal: controller.signal,
         headers: {
           ...getStoredApiKeysHeader(),
         },
         cache: "no-store",
       });
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return;
+      }
       if (res.status === 404) {
-        if (!controller.signal.aborted) {
-          setStoryboard(null);
-          setVideoUrl(null);
-          setSubtitleUrl(null);
-          setVideoMeta({});
-          setDirty(false);
-        }
+        setStoryboard(null);
+        setVideoUrl(null);
+        setSubtitleUrl(null);
+        setVideoMeta({});
+        setDirty(false);
         return;
       }
       if (!res.ok) {
         throw new Error(await extractErrorDetail(res));
       }
       const json = (await res.json()) as StoryboardApiResponse;
-      if (!controller.signal.aborted) {
-        const sb = extractStoryboardFromResponse(json);
-        setStoryboard(sb);
-        setDirty(false);
-        setImgErrorMap({});
-        if (json.has_video && json.video_url) {
-          setVideoUrl(json.video_url);
-          setVideoTs(Date.now());
-        } else if (json.video_url) {
-          setVideoUrl(json.video_url);
-          setVideoTs(Date.now());
-        } else {
-          setVideoUrl(null);
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return;
+      }
+      const sb = extractStoryboardFromResponse(json);
+      setStoryboard(sb);
+      setDirty(false);
+      setImgErrorMap({});
+      if (json.has_video && json.video_url) {
+        setVideoUrl(json.video_url);
+        setVideoTs(Date.now());
+      } else if (json.video_url) {
+        setVideoUrl(json.video_url);
+        setVideoTs(Date.now());
+      } else {
+        setVideoUrl(null);
+      }
+      if (json.has_subtitle && json.subtitle_url) {
+        setSubtitleUrl(json.subtitle_url);
+      } else if (json.subtitle_url) {
+        setSubtitleUrl(json.subtitle_url);
+      } else {
+        setSubtitleUrl(null);
+      }
+      setVideoMeta({
+        shotCount:
+          typeof json.shot_count === "number" ? json.shot_count : undefined,
+        durationSec:
+          typeof json.duration_sec === "number"
+            ? json.duration_sec
+            : undefined,
+        sizeBytes:
+          typeof json.size_bytes === "number" ? json.size_bytes : undefined,
+      });
+      if (sb?.style || sb?.art_style) {
+        setArtStyle(String(sb.style ?? sb.art_style));
+      }
+      if (sb?.shots && sb.shots.length > 0) {
+        const now = Date.now();
+        const tsInit: Record<string, number> = {};
+        for (const shot of sb.shots) {
+          tsInit[String(shot.shot_id)] = now;
         }
-        if (json.has_subtitle && json.subtitle_url) {
-          setSubtitleUrl(json.subtitle_url);
-        } else if (json.subtitle_url) {
-          setSubtitleUrl(json.subtitle_url);
-        } else {
-          setSubtitleUrl(null);
-        }
-        setVideoMeta({
-          shotCount:
-            typeof json.shot_count === "number" ? json.shot_count : undefined,
-          durationSec:
-            typeof json.duration_sec === "number"
-              ? json.duration_sec
-              : undefined,
-          sizeBytes:
-            typeof json.size_bytes === "number" ? json.size_bytes : undefined,
-        });
-        if (sb?.style || sb?.art_style) {
-          setArtStyle(String(sb.style ?? sb.art_style));
-        }
-        if (sb?.shots && sb.shots.length > 0) {
-          const now = Date.now();
-          const tsInit: Record<string, number> = {};
-          for (const shot of sb.shots) {
-            tsInit[String(shot.shot_id)] = now;
-          }
-          setImgTsMap(tsInit);
-        }
+        setImgTsMap(tsInit);
+      } else {
+        setImgTsMap({});
       }
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
-      if (!controller.signal.aborted) {
+      if (
+        !controller.signal.aborted &&
+        mountedRef.current &&
+        activeBasePathRef.current === reqBasePath
+      ) {
         setError(e instanceof Error ? e.message : "加载分镜表失败");
       }
     } finally {
-      if (!controller.signal.aborted) {
+      if (
+        !controller.signal.aborted &&
+        mountedRef.current &&
+        activeBasePathRef.current === reqBasePath
+      ) {
         setLoading(false);
       }
     }
   }, [basePath]);
 
+  // ESC key + background body scroll lock (decoupled from data loading and onClose identity)
   useEffect(() => {
     if (!open) return;
-    setNotice(null);
-    setRenderTaskId(null);
-    loadStoryboard();
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => {
-      abortRef.current?.abort();
-      renderAbortRef.current?.abort();
+      document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open, loadStoryboard, onClose]);
+  }, [open]);
+
+  // Chapter switch / open data loading (only depends on open & basePath)
+  useEffect(() => {
+    abortAllPending();
+    setStoryboard(null);
+    setVideoUrl(null);
+    setSubtitleUrl(null);
+    setVideoMeta({});
+    setDirty(false);
+    setRegeneratingMap({});
+    setImgErrorMap({});
+    setImgTsMap({});
+    setError(null);
+    setNotice(null);
+    setRenderTaskId(null);
+    setGenerating(false);
+    setSaving(false);
+    setRendering(false);
+
+    if (!open) {
+      setLoading(false);
+      return;
+    }
+
+    loadStoryboard();
+    return () => {
+      abortAllPending();
+    };
+  }, [open, basePath, loadStoryboard, abortAllPending]);
 
   const handleGenerateStoryboard = async () => {
+    const reqBasePath = basePath;
+    actionAbortRef.current?.abort();
+    const controller = new AbortController();
+    actionAbortRef.current = controller;
+
     setGenerating(true);
     setError(null);
     setNotice(null);
     setRenderTaskId(null);
     try {
       const styleValue = artStyle.trim() || "国风仙侠电影感";
-      const res = await fetch(`${basePath}/generate`, {
+      const res = await fetch(`${reqBasePath}/generate`, {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
           ...getStoredApiKeysHeader(),
@@ -460,7 +548,17 @@ export function StoryboardStudioDrawer({
         throw new Error(await extractErrorDetail(res));
       }
       const json = (await res.json()) as StoryboardApiResponse;
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return;
+      }
       const sb = extractStoryboardFromResponse(json);
+      setVideoUrl(null);
+      setSubtitleUrl(null);
+      setVideoMeta({});
       if (sb) {
         setStoryboard(sb);
         setDirty(false);
@@ -476,14 +574,27 @@ export function StoryboardStudioDrawer({
         setNotice("分镜生成请求已完成，请刷新查看最新分镜表。");
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "提取漫剧分镜失败");
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setError(e instanceof Error ? e.message : "提取漫剧分镜失败");
+      }
     } finally {
-      setGenerating(false);
+      if (actionAbortRef.current === controller) {
+        actionAbortRef.current = null;
+      }
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setGenerating(false);
+      }
     }
   };
 
   const handleSaveStoryboard = async (): Promise<boolean> => {
     if (!storyboard) return false;
+    const reqBasePath = basePath;
+    actionAbortRef.current?.abort();
+    const controller = new AbortController();
+    actionAbortRef.current = controller;
+
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -492,8 +603,9 @@ export function StoryboardStudioDrawer({
         ...storyboard,
         style: artStyle.trim() || storyboard.style || "国风仙侠电影感",
       };
-      const res = await fetch(basePath, {
+      const res = await fetch(reqBasePath, {
         method: "PUT",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
           ...getStoredApiKeysHeader(),
@@ -504,6 +616,13 @@ export function StoryboardStudioDrawer({
         throw new Error(await extractErrorDetail(res));
       }
       const json = (await res.json()) as StoryboardApiResponse;
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return false;
+      }
       const sb = extractStoryboardFromResponse(json);
       if (sb) {
         setStoryboard(sb);
@@ -514,10 +633,18 @@ export function StoryboardStudioDrawer({
       setNotice("分镜表修改已保存。");
       return true;
     } catch (e) {
-      setError(e instanceof Error ? e.message : "保存分镜表失败");
+      if (e instanceof DOMException && e.name === "AbortError") return false;
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setError(e instanceof Error ? e.message : "保存分镜表失败");
+      }
       return false;
     } finally {
-      setSaving(false);
+      if (actionAbortRef.current === controller) {
+        actionAbortRef.current = null;
+      }
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setSaving(false);
+      }
     }
   };
 
@@ -526,6 +653,7 @@ export function StoryboardStudioDrawer({
       setError("当前没有可合成的分镜，请先提取漫剧分镜。");
       return;
     }
+    const reqBasePath = basePath;
     setRendering(true);
     setError(null);
     setNotice(null);
@@ -534,7 +662,9 @@ export function StoryboardStudioDrawer({
     renderAbortRef.current?.abort();
     const controller = new AbortController();
     renderAbortRef.current = controller;
+    let timedOut = false;
     const timeoutId = window.setTimeout(() => {
+      timedOut = true;
       controller.abort();
     }, RENDER_TIMEOUT_MS);
 
@@ -542,11 +672,16 @@ export function StoryboardStudioDrawer({
       // Auto-save unsaved edits before submitting render task
       if (dirty) {
         const savedOk = await handleSaveStoryboard();
-        if (!savedOk) {
+        if (
+          !savedOk ||
+          controller.signal.aborted ||
+          !mountedRef.current ||
+          activeBasePathRef.current !== reqBasePath
+        ) {
           return;
         }
       }
-      const res = await fetch(`${basePath}/render`, {
+      const res = await fetch(`${reqBasePath}/render`, {
         method: "POST",
         signal: controller.signal,
         headers: {
@@ -556,13 +691,20 @@ export function StoryboardStudioDrawer({
         body: JSON.stringify({
           use_multi_role_audio: useMultiRoleAudio,
           use_ai_video: useAiVideo,
-          async_mode: false,
+          async_mode: useAiVideo,
         }),
       });
       if (!res.ok) {
         throw new Error(await extractErrorDetail(res));
       }
       const json = (await res.json()) as RenderTaskResponse;
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return;
+      }
       if (json.video_url) {
         setVideoUrl(json.video_url);
         setSubtitleUrl(json.subtitle_url ?? null);
@@ -596,26 +738,46 @@ export function StoryboardStudioDrawer({
       }
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") {
-        setError("视频合成等待超时（180s），请稍后刷新查看或重试。");
-      } else {
+        if (
+          timedOut &&
+          mountedRef.current &&
+          activeBasePathRef.current === reqBasePath
+        ) {
+          setError("视频合成等待超时（180s），请稍后刷新查看或重试。");
+        }
+      } else if (
+        mountedRef.current &&
+        activeBasePathRef.current === reqBasePath
+      ) {
         setError(e instanceof Error ? e.message : "提交竖屏漫剧合成任务失败");
       }
     } finally {
       window.clearTimeout(timeoutId);
-      setRendering(false);
+      if (renderAbortRef.current === controller) {
+        renderAbortRef.current = null;
+      }
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setRendering(false);
+      }
     }
   };
 
   const handleRegenerateShotImage = async (shot: StoryboardShot) => {
+    const reqBasePath = basePath;
     const key = String(shot.shot_id);
+    regenAbortMapRef.current.get(key)?.abort();
+    const controller = new AbortController();
+    regenAbortMapRef.current.set(key, controller);
+
     setRegeneratingMap((prev) => ({ ...prev, [key]: true }));
     setError(null);
     try {
       const promptText = getShotVisualPrompt(shot);
       const res = await fetch(
-        `${basePath}/shots/${encodeURIComponent(key)}/regenerate-image`,
+        `${reqBasePath}/shots/${encodeURIComponent(key)}/regenerate-image`,
         {
           method: "POST",
+          signal: controller.signal,
           headers: {
             "Content-Type": "application/json",
             ...getStoredApiKeysHeader(),
@@ -639,6 +801,13 @@ export function StoryboardStudioDrawer({
         qc_feedback?: string;
         qc_passed?: boolean;
       };
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return;
+      }
       const updatedShot: Partial<StoryboardShot> = json.shot ?? {
         image_path: json.image_path,
         qc_score: json.qc_score,
@@ -664,15 +833,29 @@ export function StoryboardStudioDrawer({
       });
       setImgErrorMap((prev) => ({ ...prev, [key]: false }));
       setImgTsMap((prev) => ({ ...prev, [key]: Date.now() }));
-      setNotice(`镜头 #${key} 重绘并完成 d1-2B 视觉质检。`);
+      if (typeof updatedShot.qc_score === "number") {
+        setNotice(
+          `镜头 #${key} 重绘完成，d1-2B 视觉质检 ${formatQcScore(updatedShot.qc_score)}/10。`
+        );
+      } else {
+        setNotice(`镜头 #${key} 重绘完成。`);
+      }
     } catch (e) {
-      setError(
-        e instanceof Error
-          ? `镜头 #${key} 重绘失败：${e.message}`
-          : `镜头 #${key} 重绘失败`
-      );
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setError(
+          e instanceof Error
+            ? `镜头 #${key} 重绘失败：${e.message}`
+            : `镜头 #${key} 重绘失败`
+        );
+      }
     } finally {
-      setRegeneratingMap((prev) => ({ ...prev, [key]: false }));
+      if (regenAbortMapRef.current.get(key) === controller) {
+        regenAbortMapRef.current.delete(key);
+      }
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setRegeneratingMap((prev) => ({ ...prev, [key]: false }));
+      }
     }
   };
 
@@ -700,6 +883,7 @@ export function StoryboardStudioDrawer({
     updateShot(shotId, (shot) => {
       const next: StoryboardShot = {
         ...shot,
+        asset_mode: nextMode,
         motion_mode: nextMode,
       };
       if ("motion_type" in shot) {
@@ -1055,7 +1239,7 @@ export function StoryboardStudioDrawer({
                   {/* Download Actions */}
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <a
-                      href={resolveMediaUrl(videoUrl)}
+                      href={resolveMediaUrl(videoUrl, videoTs)}
                       download={`chapter_${chapterNum}_comic.mp4`}
                       target="_blank"
                       rel="noopener noreferrer"
@@ -1066,7 +1250,7 @@ export function StoryboardStudioDrawer({
                     </a>
                     {subtitleUrl && (
                       <a
-                        href={resolveMediaUrl(subtitleUrl)}
+                        href={resolveMediaUrl(subtitleUrl, videoTs)}
                         download={`chapter_${chapterNum}_comic.srt`}
                         target="_blank"
                         rel="noopener noreferrer"
@@ -1249,9 +1433,16 @@ export function StoryboardStudioDrawer({
                 )}/image?t=${imgTs}`;
 
                 const shotTypeLabel =
-                  shot.shot_type || shot.camera_angle || shot.framing || "中景";
+                  shot.camera ||
+                  shot.shot_type ||
+                  shot.camera_angle ||
+                  shot.framing ||
+                  "中景";
                 const hasQc = typeof shot.qc_score === "number";
-                const qcGood = hasQc && (shot.qc_score as number) >= 7;
+                const qcGood =
+                  typeof shot.qc_passed === "boolean"
+                    ? shot.qc_passed
+                    : hasQc && (shot.qc_score as number) >= 7;
 
                 return (
                   <article
@@ -1419,12 +1610,14 @@ export function StoryboardStudioDrawer({
                         </div>
 
                         {/* d1-2B QC Feedback */}
-                        {hasQc && shot.qc_feedback && (
+                        {Boolean(shot.qc_feedback) && (
                           <div
                             className={`rounded-xl px-3 py-2 text-xs leading-relaxed ${
-                              qcGood
-                                ? "border border-emerald-200/70 bg-emerald-50/60 text-emerald-900"
-                                : "border border-amber-200/80 bg-amber-50/70 text-amber-900"
+                              hasQc || typeof shot.qc_passed === "boolean"
+                                ? qcGood
+                                  ? "border border-emerald-200/70 bg-emerald-50/60 text-emerald-900"
+                                  : "border border-amber-200/80 bg-amber-50/70 text-amber-900"
+                                : "border border-slate-200 bg-slate-50 text-slate-700"
                             }`}
                           >
                             <span className="font-semibold">d1 质检反馈：</span>

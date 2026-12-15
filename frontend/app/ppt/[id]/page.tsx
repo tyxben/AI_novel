@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, use } from "react";
+import { useState, use, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -68,19 +68,19 @@ function getStoredApiKeysHeader(): Record<string, string> {
 
 type OutlineItem = {
   page_number?: number;
+  slide_number?: number;
   title?: string;
+  subtitle?: string;
   purpose?: string;
   layout?: string;
   needs_image?: boolean;
+  bullets?: string[];
+  key_points?: string[];
   bullet_points?: string[];
   image_strategy?: string;
 };
 
-type QualityReport = {
-  overall_score?: number;
-  issues?: string[];
-  suggestions?: string[];
-};
+type QualityReport = Record<string, unknown>;
 
 type LayoutQcSlideIssue = {
   slideNumber: number;
@@ -111,7 +111,7 @@ function toStringList(val: unknown): string[] {
       } else if (item && typeof item === "object") {
         const obj = item as Record<string, unknown>;
         const text = String(
-          obj.reason ?? obj.issue ?? obj.message ?? obj.description ?? ""
+          obj.message ?? obj.reason ?? obj.issue ?? obj.description ?? ""
         ).trim();
         if (text) out.push(text);
       }
@@ -142,7 +142,9 @@ function normalizeLayoutQcReport(raw: unknown): LayoutQcReport {
         : 0;
 
   const usedDecisionGate = Boolean(
-    data.used_decision_gate ??
+    data.used_d1_vision ??
+      root.used_d1_vision ??
+      data.used_decision_gate ??
       data.decision_gate_used ??
       data.visual_review_enabled ??
       data.d1_enabled ??
@@ -163,20 +165,31 @@ function normalizeLayoutQcReport(raw: unknown): LayoutQcReport {
     rawSlides.forEach((entry, idx) => {
       if (!entry || typeof entry !== "object") return;
       const s = entry as Record<string, unknown>;
+      const visualObj =
+        s.visual && typeof s.visual === "object"
+          ? (s.visual as Record<string, unknown>)
+          : null;
       const slideNumber = Number(
         s.slide_number ?? s.page_number ?? s.page ?? idx + 1
       );
-      const issues = [
-        ...toStringList(s.issues),
-        ...toStringList(s.reason),
-        ...toStringList(s.problems),
-      ];
-      const suggestions = [
-        ...toStringList(s.suggestions),
-        ...toStringList(s.suggestion),
-        ...toStringList(s.fix),
-        ...toStringList(s.rewrite_suggestion),
-      ];
+      const issues = Array.from(
+        new Set([
+          ...toStringList(s.issues),
+          ...toStringList(s.text_issues),
+          ...toStringList(s.reason),
+          ...toStringList(s.problems),
+          ...toStringList(visualObj?.feedback),
+        ])
+      );
+      const suggestions = Array.from(
+        new Set([
+          ...toStringList(s.suggestions),
+          ...toStringList(s.suggestion),
+          ...toStringList(s.fix),
+          ...toStringList(s.rewrite_suggestion),
+          ...toStringList(visualObj?.suggestions),
+        ])
+      );
       const slidePassed =
         typeof s.passed === "boolean" ? s.passed : issues.length === 0;
       if (issues.length > 0 || suggestions.length > 0 || !slidePassed) {
@@ -194,8 +207,23 @@ function normalizeLayoutQcReport(raw: unknown): LayoutQcReport {
     });
   }
 
-  const topLevelIssues = toStringList(data.issues);
-  const topLevelSuggestions = toStringList(data.suggestions);
+  const textQcObj =
+    data.text_qc && typeof data.text_qc === "object"
+      ? (data.text_qc as Record<string, unknown>)
+      : null;
+
+  const topLevelIssues = Array.from(
+    new Set([
+      ...toStringList(data.issues),
+      ...toStringList(textQcObj?.issues),
+    ])
+  );
+  const topLevelSuggestions = Array.from(
+    new Set([
+      ...toStringList(data.suggestions),
+      ...toStringList(textQcObj?.suggestions),
+    ])
+  );
 
   const passed =
     typeof data.passed === "boolean"
@@ -230,10 +258,17 @@ type PPTProject = {
   id: string;
   name: string;
   status: string;
+  source_type?: string | null;
+  source?: string | null;
+  novel_id?: string | null;
+  theme?: string | null;
+  audience?: string | null;
   outline?: OutlineItem[] | null;
+  slides?: OutlineItem[] | null;
   quality_report?: QualityReport | null;
   output_html?: string;
   output_pptx?: string;
+  pptx_url?: string | null;
   total_pages?: number;
   files?: { name: string; path: string; size: number }[];
 };
@@ -267,14 +302,19 @@ function getThemeLabel(theme?: string): string {
 
 const LAYOUT_OPTIONS = [
   "title_slide",
+  "title_hero",
   "section_header",
   "content",
+  "kpi_overview",
   "two_column",
+  "two_column_cards",
+  "three_columns",
   "image_full",
   "comparison",
   "timeline",
   "chart",
   "quote",
+  "showcase_quote",
   "closing",
 ];
 
@@ -319,6 +359,20 @@ export default function PptDetailPage({
   );
   const [layoutQcError, setLayoutQcError] = useState<string | null>(null);
   const [qcPanelOpen, setQcPanelOpen] = useState(false);
+  const qcAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    qcAbortRef.current?.abort();
+    qcAbortRef.current = null;
+    setLayoutQcReport(null);
+    setLayoutQcError(null);
+    setQcPanelOpen(false);
+    setQcLoading(false);
+    return () => {
+      qcAbortRef.current?.abort();
+      qcAbortRef.current = null;
+    };
+  }, [id]);
 
   // Mutations
   const continueMutation = useContinuePPT(id);
@@ -405,6 +459,10 @@ export default function PptDetailPage({
   };
 
   const handleRunLayoutQc = async () => {
+    qcAbortRef.current?.abort();
+    const controller = new AbortController();
+    qcAbortRef.current = controller;
+
     setQcLoading(true);
     setLayoutQcError(null);
     setQcPanelOpen(true);
@@ -413,6 +471,7 @@ export default function PptDetailPage({
         `${API_BASE}/api/ppt/${encodeURIComponent(id)}/layout-qc`,
         {
           method: "POST",
+          signal: controller.signal,
           headers: {
             "Content-Type": "application/json",
             ...getStoredApiKeysHeader(),
@@ -432,13 +491,21 @@ export default function PptDetailPage({
         throw new Error(msg);
       }
       const json = await res.json();
-      setLayoutQcReport(normalizeLayoutQcReport(json));
+      if (!controller.signal.aborted && qcAbortRef.current === controller) {
+        setLayoutQcReport(normalizeLayoutQcReport(json));
+      }
     } catch (e) {
-      setLayoutQcError(
-        e instanceof Error ? e.message : "执行 d1-2B 排版质检失败"
-      );
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (qcAbortRef.current === controller) {
+        setLayoutQcError(
+          e instanceof Error ? e.message : "执行 d1-2B 排版质检失败"
+        );
+      }
     } finally {
-      setQcLoading(false);
+      if (qcAbortRef.current === controller) {
+        qcAbortRef.current = null;
+        setQcLoading(false);
+      }
     }
   };
 
@@ -483,12 +550,39 @@ export default function PptDetailPage({
 
   const ppt = project as PPTProject;
   const outline = ppt.outline;
+  const displaySlides: OutlineItem[] =
+    Array.isArray(ppt.outline) && ppt.outline.length > 0
+      ? ppt.outline
+      : Array.isArray(ppt.slides) && ppt.slides.length > 0
+        ? ppt.slides
+        : [];
+  const totalPages =
+    ppt.total_pages ?? ppt.slides?.length ?? ppt.outline?.length ?? 0;
   const qualityReport = ppt.quality_report;
-  const hasOutline = outline && Array.isArray(outline) && outline.length > 0;
+  const normalizedQualityReport = qualityReport
+    ? normalizeLayoutQcReport(qualityReport)
+    : null;
+  const hasEditableOutline = Array.isArray(outline) && outline.length > 0;
+  const hasDisplaySlides = displaySlides.length > 0;
   const isOutlineReady = ppt.status === "outline_ready";
   const isCompleted = ppt.status === "completed";
+  const isIpDeck =
+    ppt.source_type === "novel_ip_deck" ||
+    ppt.source === "novel_ip_deck" ||
+    Boolean(ppt.novel_id);
   const hasHtml = !!ppt.output_html;
-  const hasPptx = !!ppt.output_pptx;
+  const hasPptx = Boolean(ppt.pptx_url || ppt.output_pptx);
+  const rawPptxUrl =
+    ppt.pptx_url || `/api/ppt/${encodeURIComponent(id)}/download`;
+  const downloadPptxUrl = /^https?:\/\//i.test(rawPptxUrl)
+    ? rawPptxUrl
+    : `${API_BASE}${rawPptxUrl}`;
+  const headerDescription = [
+    `状态: ${ppt.status}`,
+    totalPages > 0 ? `${totalPages} 页` : null,
+  ]
+    .filter(Boolean)
+    .join(" | ");
 
   // Active task status
   const isTaskRunning =
@@ -501,9 +595,21 @@ export default function PptDetailPage({
       <PageHeader
         eyebrow="PPT 项目"
         title={ppt.name}
-        description={`状态: ${ppt.status} | ${ppt.total_pages ? `${ppt.total_pages} 页` : ""}`}
+        description={headerDescription}
         action={
           <div className="flex flex-wrap items-center gap-3">
+            {hasPptx && (
+              <a
+                href={downloadPptxUrl}
+                download={`${ppt.name || id}.pptx`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-full bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+              >
+                <Download className="h-4 w-4" />
+                下载 .pptx
+              </a>
+            )}
             <button
               type="button"
               onClick={handleRunLayoutQc}
@@ -790,7 +896,19 @@ export default function PptDetailPage({
 
               {isCompleted && (
                 <>
-                  {!hasHtml && (
+                  {hasPptx && (
+                    <a
+                      href={downloadPptxUrl}
+                      download={`${ppt.name || id}.pptx`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 rounded-full bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+                    >
+                      <Download className="h-4 w-4" />
+                      下载 .pptx
+                    </a>
+                  )}
+                  {!hasHtml && !(isIpDeck && hasPptx) && (
                     <button
                       onClick={handleRender}
                       disabled={renderMutation.isPending}
@@ -818,7 +936,7 @@ export default function PptDetailPage({
                       导出 PPTX
                     </button>
                   )}
-                  {hasOutline && !isEditing && (
+                  {hasEditableOutline && !isEditing && (
                     <button
                       onClick={startEditing}
                       className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell"
@@ -1042,44 +1160,60 @@ export default function PptDetailPage({
           )}
 
           {/* Outline display (when not editing) */}
-          {!isEditing && hasOutline && (
+          {!isEditing && hasDisplaySlides && (
             <Panel
               title="大纲结构"
-              description={`共 ${outline!.length} 页幻灯片`}
+              description={`共 ${displaySlides.length} 页幻灯片`}
             >
-              <div className="space-y-2">
-                {outline!.map((item: OutlineItem, idx: number) => (
-                  <div
-                    key={idx}
-                    className="flex items-start gap-3 rounded-[16px] border border-slate-100 p-3 transition hover:bg-shell/50"
-                  >
-                    <span className="mt-0.5 inline-flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-accent/10 text-xs font-semibold text-accent">
-                      {item.page_number ?? idx + 1}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium text-ink">
-                        {item.title ?? `第 ${idx + 1} 页`}
-                      </p>
-                      {item.purpose && (
-                        <p className="mt-0.5 text-xs text-slate-500">
-                          {item.purpose}
+              <div className="space-y-2.5">
+                {displaySlides.map((item: OutlineItem, idx: number) => {
+                  const bullets =
+                    item.bullets ?? item.key_points ?? item.bullet_points ?? [];
+                  return (
+                    <div
+                      key={idx}
+                      className="flex items-start gap-3 rounded-[16px] border border-slate-100 p-3.5 transition hover:bg-shell/50"
+                    >
+                      <span className="mt-0.5 inline-flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-accent/10 text-xs font-semibold text-accent">
+                        {item.page_number ?? item.slide_number ?? idx + 1}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-medium text-ink">
+                          {item.title ?? `第 ${idx + 1} 页`}
                         </p>
-                      )}
-                      <div className="mt-1 flex items-center gap-2">
-                        {item.layout && (
-                          <span className="inline-flex rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
-                            {item.layout}
-                          </span>
+                        {item.subtitle && (
+                          <p className="mt-0.5 text-xs font-medium text-slate-600">
+                            {item.subtitle}
+                          </p>
                         )}
-                        {item.needs_image && (
-                          <span className="inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600">
-                            需要图片
-                          </span>
+                        {item.purpose && (
+                          <p className="mt-0.5 text-xs text-slate-500">
+                            {item.purpose}
+                          </p>
                         )}
+                        {Array.isArray(bullets) && bullets.length > 0 && (
+                          <ul className="mt-2 list-disc space-y-1 pl-4 text-xs leading-relaxed text-slate-600">
+                            {bullets.map((b, bIdx) => (
+                              <li key={bIdx}>{b}</li>
+                            ))}
+                          </ul>
+                        )}
+                        <div className="mt-1.5 flex items-center gap-2">
+                          {item.layout && (
+                            <span className="inline-flex rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
+                              {item.layout}
+                            </span>
+                          )}
+                          {item.needs_image && (
+                            <span className="inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600">
+                              需要图片
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </Panel>
           )}
@@ -1107,28 +1241,83 @@ export default function PptDetailPage({
           )}
 
           {/* Quality Report */}
-          {qualityReport &&
-            (qualityReport.overall_score != null ||
-              (qualityReport.issues && qualityReport.issues.length > 0)) && (
+          {normalizedQualityReport &&
+            (normalizedQualityReport.overallScore > 0 ||
+              normalizedQualityReport.problemSlides.length > 0 ||
+              normalizedQualityReport.topLevelIssues.length > 0) && (
               <Panel title="质量报告">
                 <div className="space-y-3">
-                  {qualityReport.overall_score != null && (
-                    <div className="flex items-center gap-3">
-                      <span className="text-sm text-slate-500">总分</span>
-                      <span className="text-2xl font-semibold text-ink">
-                        {qualityReport.overall_score}
-                      </span>
-                      <span className="text-sm text-slate-400">/ 10</span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-sm text-slate-500">总分</span>
+                    <span className="text-2xl font-semibold text-ink">
+                      {formatQcScore(normalizedQualityReport.overallScore)}
+                    </span>
+                    <span className="text-sm text-slate-400">/ 10</span>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ${
+                        normalizedQualityReport.passed
+                          ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
+                          : "bg-amber-50 text-amber-800 ring-amber-200"
+                      }`}
+                    >
+                      {normalizedQualityReport.passed ? "通过" : "建议优化"}
+                    </span>
+                  </div>
+
+                  {normalizedQualityReport.summary && (
+                    <p className="text-xs leading-relaxed text-slate-600">
+                      {normalizedQualityReport.summary}
+                    </p>
+                  )}
+
+                  {normalizedQualityReport.problemSlides.length > 0 && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-medium text-slate-500">
+                        问题页明细 ({normalizedQualityReport.problemSlides.length} 页)
+                      </p>
+                      {normalizedQualityReport.problemSlides.map((slide, idx) => (
+                        <div
+                          key={`${slide.slideNumber}-${idx}`}
+                          className="rounded-xl border border-amber-200/80 bg-amber-50/40 p-3 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-ink">
+                              第 {slide.slideNumber} 页
+                              {slide.title ? ` · ${slide.title}` : ""}
+                            </span>
+                            {typeof slide.score === "number" && (
+                              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                                {formatQcScore(slide.score)}/10
+                              </span>
+                            )}
+                          </div>
+                          {slide.issues.length > 0 && (
+                            <ul className="mt-1.5 list-disc space-y-1 pl-4 text-amber-950/90">
+                              {slide.issues.map((iss, iIdx) => (
+                                <li key={iIdx}>{iss}</li>
+                              ))}
+                            </ul>
+                          )}
+                          {slide.suggestions.length > 0 && (
+                            <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-700">
+                              {slide.suggestions.map((sug, sIdx) => (
+                                <li key={sIdx}>{sug}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      ))}
                     </div>
                   )}
-                  {qualityReport.issues &&
-                    qualityReport.issues.length > 0 && (
+
+                  {normalizedQualityReport.problemSlides.length === 0 &&
+                    normalizedQualityReport.topLevelIssues.length > 0 && (
                       <div>
                         <p className="mb-2 text-xs font-medium text-slate-500">
                           问题
                         </p>
                         <ul className="space-y-1">
-                          {qualityReport.issues.map(
+                          {normalizedQualityReport.topLevelIssues.map(
                             (issue: string, idx: number) => (
                               <li
                                 key={idx}
@@ -1141,14 +1330,15 @@ export default function PptDetailPage({
                         </ul>
                       </div>
                     )}
-                  {qualityReport.suggestions &&
-                    qualityReport.suggestions.length > 0 && (
+
+                  {normalizedQualityReport.problemSlides.length === 0 &&
+                    normalizedQualityReport.topLevelSuggestions.length > 0 && (
                       <div>
                         <p className="mb-2 text-xs font-medium text-slate-500">
                           改进建议
                         </p>
                         <ul className="space-y-1">
-                          {qualityReport.suggestions.map(
+                          {normalizedQualityReport.topLevelSuggestions.map(
                             (s: string, idx: number) => (
                               <li
                                 key={idx}
@@ -1168,10 +1358,20 @@ export default function PptDetailPage({
           {/* Output files */}
           {hasPptx && (
             <Panel title="输出文件">
-              <div className="rounded-[16px] bg-shell p-3">
-                <p className="break-all font-mono text-sm text-slate-600">
-                  {ppt.output_pptx}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] bg-shell p-3">
+                <p className="min-w-0 flex-1 break-all font-mono text-sm text-slate-600">
+                  {ppt.output_pptx || downloadPptxUrl}
                 </p>
+                <a
+                  href={downloadPptxUrl}
+                  download={`${ppt.name || id}.pptx`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-700"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  下载 .pptx
+                </a>
               </div>
             </Panel>
           )}
@@ -1227,13 +1427,13 @@ export default function PptDetailPage({
                 </div>
               </div>
 
-              {ppt.total_pages != null && ppt.total_pages > 0 && (
+              {totalPages > 0 && (
                 <div className="flex items-center gap-3 rounded-[16px] bg-shell p-3">
                   <Layers className="h-4 w-4 text-accent" />
                   <div>
                     <p className="text-xs text-slate-500">页数</p>
                     <p className="text-sm font-medium text-ink">
-                      {ppt.total_pages} 页
+                      {totalPages} 页
                     </p>
                   </div>
                 </div>
