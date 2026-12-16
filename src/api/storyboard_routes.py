@@ -29,6 +29,7 @@ from src.video.novel_to_storyboard import (
     save_storyboard,
     storyboard_shot_image_path,
 )
+from src.video.storyboard_auto_producer import auto_produce_chapter_storyboard
 from src.video.storyboard_renderer import (
     _probe_duration,
     render_storyboard_to_video,
@@ -81,6 +82,20 @@ class StoryboardRenderRequest(BaseModel):
     budget_mode: bool = False
     quality_threshold: Optional[float] = None
     config: dict[str, Any] = Field(default_factory=dict)
+
+
+class StoryboardAutoProduceRequest(BaseModel):
+    """无人值守全自动章节漫剧生产配置。"""
+
+    target_shots: int = Field(default=8, ge=1, le=24)
+    max_qc_retries: int = Field(default=2, ge=0, le=3)
+    force_regenerate_images: bool = False
+    use_decision_gate: bool = True
+    use_audio_drama: bool = True
+    use_ai_video: bool = False
+    sync_to_asset_bible: bool = True
+    image_provider: Optional[str] = None
+    async_mode: bool = True
 
 
 _LEGACY_RENDER_FIELDS = frozenset({"run_mode", "budget_mode", "quality_threshold", "config"})
@@ -493,6 +508,75 @@ def render_storyboard_endpoint(
         "subtitle_url": f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/subtitle",
         **result,
     }
+
+
+@router.post("/{novel_id}/chapters/{chapter_num}/storyboard/auto-produce")
+def auto_produce_storyboard_endpoint(
+    novel_id: str,
+    chapter_num: int,
+    request: Request,
+    req: Optional[StoryboardAutoProduceRequest] = Body(default=None),
+):
+    """无人值守一键全自动生产章节有声漫剧（分镜 → 逐镜生图+d1质检重试 → 资产圣经同步 → 广播剧 → MP4+SRT）。"""
+    _validate_chapter_num(chapter_num)
+    novel_dir = _novel_dir(novel_id)
+    body = req or StoryboardAutoProduceRequest()
+    keys = extract_api_keys(request)
+
+    if body.async_mode:
+        task_id = submit_to_queue(
+            "storyboard_auto_produce",
+            {
+                "novel_id": novel_id,
+                "chapter_number": chapter_num,
+                "target_shots": body.target_shots,
+                "max_qc_retries": body.max_qc_retries,
+                "force_regenerate_images": body.force_regenerate_images,
+                "use_decision_gate": body.use_decision_gate,
+                "use_audio_drama": body.use_audio_drama,
+                "use_ai_video": body.use_ai_video,
+                "sync_to_asset_bible": body.sync_to_asset_bible,
+                "image_provider": body.image_provider,
+            },
+            keys=keys,
+        )
+        return {
+            "status": "queued",
+            "task_id": task_id,
+            "novel_id": novel_id,
+            "chapter_number": chapter_num,
+        }
+
+    if keys:
+        set_thread_keys(keys)
+    try:
+        return auto_produce_chapter_storyboard(
+            novel_dir,
+            chapter_num,
+            target_shots=body.target_shots,
+            max_qc_retries=body.max_qc_retries,
+            force_regenerate_images=body.force_regenerate_images,
+            use_decision_gate=body.use_decision_gate,
+            use_audio_drama=body.use_audio_drama,
+            use_ai_video=body.use_ai_video,
+            sync_to_asset_bible=body.sync_to_asset_bible,
+            image_provider=body.image_provider,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        if "ffmpeg" in str(exc).lower():
+            raise HTTPException(503, str(exc)) from exc
+        log.warning("全自动漫剧生产失败 novel=%s ch=%d: %s", novel_id, chapter_num, exc)
+        raise HTTPException(503, f"全自动漫剧生产失败：{exc}") from exc
+    except Exception as exc:
+        log.exception("全自动漫剧生产异常 novel=%s ch=%d", novel_id, chapter_num)
+        raise HTTPException(503, f"全自动漫剧生产失败：{exc}") from exc
+    finally:
+        if keys:
+            clear_thread_keys()
 
 
 @router.get("/{novel_id}/chapters/{chapter_num}/storyboard/video")

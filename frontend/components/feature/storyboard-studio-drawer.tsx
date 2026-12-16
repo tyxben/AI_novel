@@ -29,6 +29,7 @@ import {
   Film as FilmIcon,
   PlayCircle,
   Palette,
+  Zap,
 } from "lucide-react";
 
 const API_BASE =
@@ -124,7 +125,71 @@ interface RenderedVideoMeta {
   sizeBytes?: number;
 }
 
+interface AutoProduceQueueResponse {
+  status?: string;
+  task_id?: string;
+  novel_id?: string;
+  chapter_number?: number;
+}
+
+interface TaskPollResponse {
+  task_id?: string;
+  task_type?: string;
+  status?: "pending" | "running" | "completed" | "failed" | "cancelled" | string;
+  progress?: number;
+  progress_msg?: string;
+  result?: string | Record<string, unknown> | null;
+  error?: string | null;
+}
+
+interface AutoProduceResultPayload {
+  shot_count?: number;
+  images_generated?: number;
+  qc_retries_total?: number;
+  qc_passed_count?: number;
+  image_fallback_count?: number;
+  synced_stills_filled?: number;
+  audio_drama_ready?: boolean;
+  video_url?: string | null;
+  subtitle_url?: string | null;
+  duration_sec?: number;
+  size_bytes?: number;
+  warnings?: string[];
+}
+
 const RENDER_TIMEOUT_MS = 180_000;
+const AUTO_PRODUCE_POLL_INTERVAL_MS = 1500;
+const MAX_POLL_RETRIES = 3;
+
+function parseTaskResult<T>(raw: TaskPollResponse["result"]): T | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? (parsed as T) : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === "object") {
+    return raw as T;
+  }
+  return null;
+}
+
+function formatTaskError(raw: string | null | undefined, fallback: string): string {
+  if (!raw || !raw.trim()) return fallback;
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return fallback;
+  const firstLine = lines[0];
+  if (firstLine.startsWith("Traceback") && lines.length > 1) {
+    return lines[lines.length - 1];
+  }
+  return firstLine;
+}
 
 function resolveMediaUrl(url: string | null | undefined, ts?: number): string {
   if (!url) return "";
@@ -345,12 +410,24 @@ export function StoryboardStudioDrawer({
   const [videoTs, setVideoTs] = useState<number>(() => Date.now());
   const [videoMeta, setVideoMeta] = useState<RenderedVideoMeta>({});
 
+  // Unattended auto-produce state
+  const [autoMaxQcRetries, setAutoMaxQcRetries] = useState<number>(2);
+  const [autoSyncAssetBible, setAutoSyncAssetBible] = useState<boolean>(true);
+  const [autoForceRegenerate, setAutoForceRegenerate] = useState<boolean>(false);
+  const [autoProducing, setAutoProducing] = useState<boolean>(false);
+  const [autoTaskId, setAutoTaskId] = useState<string | null>(null);
+  const [autoProgress, setAutoProgress] = useState<number>(0);
+  const [autoProgressMsg, setAutoProgressMsg] = useState<string>("");
+
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const renderAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
+  const autoAbortRef = useRef<AbortController | null>(null);
+  const autoPollTimerRef = useRef<number | null>(null);
+  const autoRunSeqRef = useRef<number>(0);
   const regenAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const promoteAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const onCloseRef = useRef(onClose);
@@ -368,7 +445,18 @@ export function StoryboardStudioDrawer({
   const activeBasePathRef = useRef(basePath);
   activeBasePathRef.current = basePath;
 
+  const stopAutoProducePolling = useCallback(() => {
+    autoRunSeqRef.current += 1;
+    if (autoPollTimerRef.current !== null) {
+      window.clearTimeout(autoPollTimerRef.current);
+      autoPollTimerRef.current = null;
+    }
+    autoAbortRef.current?.abort();
+    autoAbortRef.current = null;
+  }, []);
+
   const abortAllPending = useCallback(() => {
+    stopAutoProducePolling();
     abortRef.current?.abort();
     abortRef.current = null;
     renderAbortRef.current?.abort();
@@ -379,7 +467,7 @@ export function StoryboardStudioDrawer({
     regenAbortMapRef.current.clear();
     promoteAbortMapRef.current.forEach((ctrl) => ctrl.abort());
     promoteAbortMapRef.current.clear();
-  }, []);
+  }, [stopAutoProducePolling]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -529,6 +617,10 @@ export function StoryboardStudioDrawer({
     setGenerating(false);
     setSaving(false);
     setRendering(false);
+    setAutoProducing(false);
+    setAutoTaskId(null);
+    setAutoProgress(0);
+    setAutoProgressMsg("");
 
     if (!open) {
       setLoading(false);
@@ -784,6 +876,219 @@ export function StoryboardStudioDrawer({
       }
       if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
         setRendering(false);
+      }
+    }
+  };
+
+  const handleAutoProduce = async () => {
+    const reqBasePath = basePath;
+    stopAutoProducePolling();
+    const runSeq = autoRunSeqRef.current;
+
+    const controller = new AbortController();
+    autoAbortRef.current = controller;
+
+    setAutoProducing(true);
+    setAutoTaskId(null);
+    setAutoProgress(0.02);
+    setAutoProgressMsg("正在提交全自动出片任务...");
+    setError(null);
+    setNotice(null);
+    setRenderTaskId(null);
+
+    const isStale = () =>
+      controller.signal.aborted ||
+      !mountedRef.current ||
+      activeBasePathRef.current !== reqBasePath ||
+      autoRunSeqRef.current !== runSeq;
+
+    try {
+      // Auto-save unsaved edits before starting unattended production
+      if (storyboard && dirty) {
+        const savedOk = await handleSaveStoryboard();
+        if (!savedOk || isStale()) {
+          if (mountedRef.current && activeBasePathRef.current === reqBasePath && autoRunSeqRef.current === runSeq) {
+            setAutoProducing(false);
+          }
+          return;
+        }
+      }
+
+      const res = await fetch(`${reqBasePath}/auto-produce`, {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          ...getStoredApiKeysHeader(),
+        },
+        body: JSON.stringify({
+          target_shots: shotCount,
+          max_qc_retries: autoMaxQcRetries,
+          force_regenerate_images: autoForceRegenerate,
+          use_decision_gate: true,
+          use_audio_drama: useMultiRoleAudio,
+          use_ai_video: useAiVideo,
+          sync_to_asset_bible: autoSyncAssetBible,
+          async_mode: true,
+        }),
+      });
+
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+
+      const queued = (await res.json()) as AutoProduceQueueResponse;
+      if (isStale()) return;
+
+      const taskId = queued.task_id ? String(queued.task_id) : "";
+      if (!taskId) {
+        throw new Error("全自动出片任务提交成功，但未返回有效的 task_id");
+      }
+
+      setAutoTaskId(taskId);
+      setAutoProgress(0.05);
+      setAutoProgressMsg("任务已入队，准备执行分镜出图、d1 质检与 MP4 合成...");
+
+      let consecutivePollErrors = 0;
+
+      const pollTask = async () => {
+        if (isStale()) return;
+        const pollCtrl = new AbortController();
+        autoAbortRef.current = pollCtrl;
+
+        const isPollStale = () =>
+          pollCtrl.signal.aborted ||
+          !mountedRef.current ||
+          activeBasePathRef.current !== reqBasePath ||
+          autoRunSeqRef.current !== runSeq;
+
+        try {
+          const pollRes = await fetch(
+            `${API_BASE}/api/tasks/${encodeURIComponent(taskId)}`,
+            {
+              signal: pollCtrl.signal,
+              headers: {
+                ...getStoredApiKeysHeader(),
+              },
+              cache: "no-store",
+            }
+          );
+          if (isPollStale()) return;
+
+          if (!pollRes.ok) {
+            throw new Error(await extractErrorDetail(pollRes));
+          }
+
+          const task = (await pollRes.json()) as TaskPollResponse;
+          if (isPollStale()) return;
+
+          consecutivePollErrors = 0;
+
+          if (typeof task.progress === "number" && Number.isFinite(task.progress)) {
+            setAutoProgress(Math.max(0, Math.min(1, task.progress)));
+          }
+          if (typeof task.progress_msg === "string" && task.progress_msg.trim()) {
+            setAutoProgressMsg(task.progress_msg);
+          }
+
+          if (task.status === "completed") {
+            const result = parseTaskResult<AutoProduceResultPayload>(task.result);
+            setAutoProgress(1);
+            setAutoProgressMsg("全自动出片完成，正在刷新分镜与成片预览...");
+            await loadStoryboard();
+            if (isPollStale()) return;
+
+            setAutoProducing(false);
+            setAutoTaskId(null);
+
+            const renderedCount =
+              typeof result?.images_generated === "number"
+                ? result.images_generated
+                : typeof result?.shot_count === "number"
+                  ? result.shot_count
+                  : shotCount;
+            const qcRetries =
+              typeof result?.qc_retries_total === "number"
+                ? result.qc_retries_total
+                : 0;
+            const fallbackCount =
+              typeof result?.image_fallback_count === "number"
+                ? result.image_fallback_count
+                : 0;
+            const syncedStills =
+              typeof result?.synced_stills_filled === "number"
+                ? result.synced_stills_filled
+                : 0;
+
+            const extras: string[] = [];
+            if (fallbackCount > 0) {
+              extras.push(`降级分镜卡 ${fallbackCount} 镜`);
+            }
+            if (syncedStills > 0) {
+              extras.push(`回填资产圣经 ${syncedStills} 槽位`);
+            }
+            const extraText = extras.length > 0 ? `（${extras.join(" · ")}）` : "";
+
+            setNotice(
+              `全自动出片完成：出图 ${renderedCount} 镜 · 质检重绘 ${qcRetries} 次 · 已生成成片 MP4${extraText}`
+            );
+            return;
+          }
+
+          if (task.status === "failed" || task.status === "cancelled") {
+            setAutoProducing(false);
+            setAutoTaskId(null);
+            setError(
+              task.status === "cancelled"
+                ? "全自动出片任务已被取消。"
+                : formatTaskError(task.error, "全自动出片任务执行失败")
+            );
+            return;
+          }
+
+          autoPollTimerRef.current = window.setTimeout(
+            pollTask,
+            AUTO_PRODUCE_POLL_INTERVAL_MS
+          );
+        } catch (pollErr) {
+          if (pollErr instanceof DOMException && pollErr.name === "AbortError") {
+            return;
+          }
+          if (isPollStale()) return;
+
+          consecutivePollErrors += 1;
+          if (consecutivePollErrors < MAX_POLL_RETRIES) {
+            autoPollTimerRef.current = window.setTimeout(
+              pollTask,
+              AUTO_PRODUCE_POLL_INTERVAL_MS * 2
+            );
+            return;
+          }
+
+          setAutoProducing(false);
+          setAutoTaskId(null);
+          setError(
+            pollErr instanceof Error
+              ? `查询全自动出片任务进度失败：${pollErr.message}`
+              : "查询全自动出片任务进度失败"
+          );
+        }
+      };
+
+      autoPollTimerRef.current = window.setTimeout(
+        pollTask,
+        AUTO_PRODUCE_POLL_INTERVAL_MS
+      );
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (
+        mountedRef.current &&
+        activeBasePathRef.current === reqBasePath &&
+        autoRunSeqRef.current === runSeq
+      ) {
+        setAutoProducing(false);
+        setAutoTaskId(null);
+        setError(e instanceof Error ? e.message : "提交全自动出片任务失败");
       }
     }
   };
@@ -1079,7 +1384,7 @@ export function StoryboardStudioDrawer({
             <button
               type="button"
               onClick={loadStoryboard}
-              disabled={loading || generating || saving || rendering}
+              disabled={loading || generating || saving || rendering || autoProducing}
               className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink disabled:opacity-50"
               title="重新加载分镜表"
             >
@@ -1106,7 +1411,7 @@ export function StoryboardStudioDrawer({
                 aria-label="目标镜头数"
                 value={shotCount}
                 onChange={(e) => setShotCount(Number(e.target.value))}
-                disabled={generating}
+                disabled={generating || autoProducing}
                 className="bg-transparent text-xs font-semibold text-ink outline-none"
               >
                 {SHOT_COUNT_OPTIONS.map((n) => (
@@ -1139,7 +1444,7 @@ export function StoryboardStudioDrawer({
             <button
               type="button"
               onClick={handleGenerateStoryboard}
-              disabled={generating || rendering}
+              disabled={generating || rendering || autoProducing}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-ink shadow-sm transition hover:bg-shell disabled:cursor-not-allowed disabled:opacity-50"
             >
               {generating ? (
@@ -1154,7 +1459,7 @@ export function StoryboardStudioDrawer({
             <button
               type="button"
               onClick={handleSaveStoryboard}
-              disabled={!storyboard || saving || generating || rendering}
+              disabled={!storyboard || saving || generating || rendering || autoProducing}
               className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
                 dirty
                   ? "border-accent/40 bg-accent/10 text-accent hover:bg-accent/15"
@@ -1174,7 +1479,11 @@ export function StoryboardStudioDrawer({
               type="button"
               onClick={handleRenderVideo}
               disabled={
-                !storyboard || shots.length === 0 || rendering || generating
+                !storyboard ||
+                shots.length === 0 ||
+                rendering ||
+                generating ||
+                autoProducing
               }
               className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -1184,6 +1493,23 @@ export function StoryboardStudioDrawer({
                 <Film className="h-3.5 w-3.5" />
               )}
               {rendering ? "正在合成竖屏 MP4..." : "一键合成竖屏漫剧 MP4"}
+            </button>
+
+            {/* Unattended Auto-Produce */}
+            <button
+              type="button"
+              onClick={handleAutoProduce}
+              disabled={loading || generating || saving || rendering || autoProducing}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-highlight px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-highlight/90 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {autoProducing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Zap className="h-3.5 w-3.5" />
+              )}
+              {autoProducing
+                ? `全自动出片中 ${Math.round(autoProgress * 100)}%...`
+                : "一键全自动出片（出图 + d1 质检 + 配音 + MP4）"}
             </button>
           </div>
 
@@ -1197,7 +1523,7 @@ export function StoryboardStudioDrawer({
                 type="checkbox"
                 checked={useMultiRoleAudio}
                 onChange={(e) => setUseMultiRoleAudio(e.target.checked)}
-                disabled={rendering}
+                disabled={rendering || autoProducing}
                 className="h-3.5 w-3.5 rounded border-slate-300 accent-accent"
               />
               <span className="font-medium">🎙️ 融合多角色情绪配音</span>
@@ -1210,7 +1536,7 @@ export function StoryboardStudioDrawer({
                 type="checkbox"
                 checked={useAiVideo}
                 onChange={(e) => setUseAiVideo(e.target.checked)}
-                disabled={rendering}
+                disabled={rendering || autoProducing}
                 className="h-3.5 w-3.5 rounded border-slate-300 accent-highlight"
               />
               <span className="font-medium">🎬 高燃镜调 AI 视频</span>
@@ -1219,6 +1545,82 @@ export function StoryboardStudioDrawer({
               </span>
             </label>
           </div>
+
+          {/* Unattended Auto-Produce Options Strip */}
+          <div className="mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-highlight/20 bg-highlight/[0.04] px-3 py-2 text-xs">
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-highlight">
+              <Zap className="h-3 w-3" />
+              全自动出片选项
+            </span>
+            <label className="inline-flex items-center gap-1.5 text-ink select-none">
+              <span className="text-[11px] text-slate-600">
+                d1 质检不通过自动重绘次数
+              </span>
+              <select
+                aria-label="d1 质检不通过自动重绘次数"
+                value={autoMaxQcRetries}
+                onChange={(e) => setAutoMaxQcRetries(Number(e.target.value))}
+                disabled={autoProducing}
+                className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-xs font-semibold text-ink outline-none focus:border-highlight disabled:opacity-50"
+              >
+                <option value={0}>0 次</option>
+                <option value={1}>1 次</option>
+                <option value={2}>2 次</option>
+              </select>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink select-none">
+              <input
+                type="checkbox"
+                checked={autoSyncAssetBible}
+                onChange={(e) => setAutoSyncAssetBible(e.target.checked)}
+                disabled={autoProducing}
+                className="h-3.5 w-3.5 rounded border-slate-300 accent-highlight"
+              />
+              <span className="font-medium">同步精选剧照到资产圣经</span>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink select-none">
+              <input
+                type="checkbox"
+                checked={autoForceRegenerate}
+                onChange={(e) => setAutoForceRegenerate(e.target.checked)}
+                disabled={autoProducing}
+                className="h-3.5 w-3.5 rounded border-slate-300 accent-highlight"
+              />
+              <span className="font-medium">强制重绘已有镜头</span>
+            </label>
+          </div>
+
+          {/* Live Auto-Produce Progress Bar */}
+          {autoProducing && (
+            <div className="mt-2.5 rounded-xl border border-highlight/25 bg-white px-3.5 py-3 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2 text-ink">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-highlight" />
+                  <span className="truncate font-medium">
+                    {autoProgressMsg || "正在执行全自动漫剧生产..."}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {autoTaskId && (
+                    <code className="hidden rounded bg-shell px-1.5 py-0.5 font-mono text-[10px] text-slate-500 sm:inline">
+                      {autoTaskId.slice(0, 8)}
+                    </code>
+                  )}
+                  <span className="font-mono text-xs font-semibold text-highlight">
+                    {Math.round(autoProgress * 100)}%
+                  </span>
+                </div>
+              </div>
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                <div
+                  className="h-full rounded-full bg-highlight transition-all duration-300"
+                  style={{
+                    width: `${Math.max(4, Math.min(100, Math.round(autoProgress * 100)))}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
 
           {/* Render Task Submitted Callout */}
           {renderTaskId && (
@@ -1385,19 +1787,36 @@ export function StoryboardStudioDrawer({
                 </code>{" "}
                 角色定妆外貌锚点（确保跨镜头不换脸），并按镜头动态复杂度智能分配「免费静态图 Ken Burns」或「AI 动态视频」。
               </p>
-              <button
-                type="button"
-                onClick={handleGenerateStoryboard}
-                disabled={generating}
-                className="mt-5 inline-flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:opacity-50"
-              >
-                {generating ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Sparkles className="h-4 w-4" />
-                )}
-                {generating ? "正在提取分镜表..." : `一键提取 ${shotCount} 镜漫剧分镜`}
-              </button>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleGenerateStoryboard}
+                  disabled={generating || autoProducing}
+                  className="inline-flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:opacity-50"
+                >
+                  {generating ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-4 w-4" />
+                  )}
+                  {generating ? "正在提取分镜表..." : `一键提取 ${shotCount} 镜漫剧分镜`}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAutoProduce}
+                  disabled={generating || autoProducing}
+                  className="inline-flex items-center gap-2 rounded-xl bg-highlight px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-highlight/90 disabled:opacity-50"
+                >
+                  {autoProducing ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Zap className="h-4 w-4" />
+                  )}
+                  {autoProducing
+                    ? `全自动出片中 ${Math.round(autoProgress * 100)}%...`
+                    : "直接一键全自动出片"}
+                </button>
+              </div>
             </div>
           )}
 
@@ -1589,7 +2008,7 @@ export function StoryboardStudioDrawer({
                         <button
                           type="button"
                           onClick={() => handleRegenerateShotImage(shot)}
-                          disabled={isRegenerating || generating || rendering}
+                          disabled={isRegenerating || generating || rendering || autoProducing}
                           className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-accent/5 hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           {isRegenerating ? (

@@ -23,6 +23,7 @@ from src.novel.services.asset_bible import (
     sync_from_workshops,
     sync_voices_to_asset_bible,
 )
+from src.novel.services.ip_bundle_exporter import build_ip_delivery_bundle
 from src.tts.audio_drama import AVAILABLE_ZH_VOICES
 
 log = logging.getLogger("api.asset_bible")
@@ -46,6 +47,16 @@ class AssignStillRequest(BaseModel):
     rel_path: str
     target: Literal["cover", "protagonist", "world", "highlight", "character"]
     character_name: Optional[str] = None
+
+
+class ExportBundleRequest(BaseModel):
+    """一键导出完整 IP 交付压缩包配置。"""
+
+    include_novel: bool = True
+    include_audio_drama: bool = True
+    include_storyboards: bool = True
+    include_ppt: bool = True
+    auto_generate_ppt: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -218,3 +229,61 @@ def get_asset_bible_media(
 
     media_type = MEDIA_TYPE_BY_EXT.get(resolved.suffix.lower(), "application/octet-stream")
     return FileResponse(str(resolved), media_type=media_type)
+
+
+@router.post("/{novel_id}/export-bundle")
+def export_ip_delivery_bundle(
+    novel_id: str,
+    req: Optional[ExportBundleRequest] = Body(default=None),
+):
+    """一键打包导出完整 IP 交付压缩包（正文+资产圣经+广播剧+漫剧视频+路演PPT+MANIFEST）。"""
+    novel_dir = _novel_dir(novel_id)
+    body = req or ExportBundleRequest()
+    workspace = Path(get_workspace())
+
+    try:
+        bundle_path, manifest = build_ip_delivery_bundle(
+            novel_dir,
+            workspace,
+            include_novel=body.include_novel,
+            include_audio_drama=body.include_audio_drama,
+            include_storyboards=body.include_storyboards,
+            include_ppt=body.include_ppt,
+            auto_generate_ppt=body.auto_generate_ppt,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        log.exception("导出 IP 交付资产包失败 novel=%s", novel_id)
+        raise HTTPException(500, f"导出 IP 交付资产包失败: {exc}") from exc
+
+    return {
+        "status": "ok",
+        "bundle_filename": bundle_path.name,
+        "download_url": f"/api/novels/{novel_id}/export-bundle/download",
+        "size_bytes": bundle_path.stat().st_size if bundle_path.is_file() else 0,
+        "manifest": manifest,
+    }
+
+
+@router.get("/{novel_id}/export-bundle/download")
+def download_ip_delivery_bundle(novel_id: str):
+    """下载已打包的完整 IP 交付 ZIP 压缩包。"""
+    novel_dir = _novel_dir(novel_id)
+    exports_dir = (novel_dir / "exports").resolve()
+    cand = exports_dir / f"{novel_id}_ip_bundle.zip"
+    if cand.is_symlink():
+        raise HTTPException(400, "Invalid bundle path")
+    resolved = cand.resolve()
+    if not resolved.is_relative_to(exports_dir) or resolved == exports_dir:
+        raise HTTPException(400, "Invalid bundle path")
+    if not resolved.is_file():
+        raise HTTPException(404, f"IP delivery bundle not built yet for novel: {novel_id}")
+
+    return FileResponse(
+        path=str(resolved),
+        media_type="application/zip",
+        filename=resolved.name,
+    )
