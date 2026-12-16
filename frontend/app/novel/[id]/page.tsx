@@ -47,6 +47,7 @@ import { AudioDramaDrawer } from "@/components/feature/audio-drama-drawer";
 import { StoryboardStudioDrawer } from "@/components/feature/storyboard-studio-drawer";
 import { IpDeckDrawer } from "@/components/feature/ip-deck-drawer";
 import { AssetBiblePanel } from "@/components/feature/asset-bible-panel";
+import { EditorialStudioPanel } from "@/components/feature/editorial-studio-panel";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
 import type { TaskDetail } from "@/lib/types";
@@ -87,6 +88,7 @@ import {
   Clapperboard,
   Presentation,
   Palette,
+  Activity,
 } from "lucide-react";
 
 const btnCls =
@@ -133,7 +135,7 @@ export default function NovelDetailPage({
   }, []);
   const { data: novel, isLoading, isError, error } = useNovel(id);
   const [activeTab, setActiveTab] = useState<
-    "overview" | "chapters" | "settings" | "assets" | "feedback" | "edit" | "agent" | "narrative"
+    "overview" | "chapters" | "settings" | "assets" | "editorial" | "feedback" | "edit" | "agent" | "narrative"
   >("overview");
 
   if (isLoading) {
@@ -185,6 +187,7 @@ export default function NovelDetailPage({
           { key: "chapters" as const, label: "章节", icon: FileText },
           { key: "settings" as const, label: "设定", icon: Settings2 },
           { key: "assets" as const, label: "资产圣经", icon: Palette },
+          { key: "editorial" as const, label: "主编体检", icon: Activity },
           { key: "feedback" as const, label: "反馈", icon: MessageSquare },
           { key: "edit" as const, label: "AI编辑", icon: Pencil },
           { key: "agent" as const, label: "Agent 对话", icon: Bot },
@@ -278,7 +281,7 @@ export default function NovelDetailPage({
         onClose={handleCloseIpDeck}
       />
 
-      <div className={`grid gap-5 px-6 py-4 md:px-8 overflow-hidden ${activeTab === "agent" || activeTab === "assets" ? "" : "xl:grid-cols-[minmax(0,1.45fr)_360px]"}`}>
+      <div className={`grid gap-5 px-6 py-4 md:px-8 overflow-hidden ${activeTab === "agent" || activeTab === "assets" || activeTab === "editorial" ? "" : "xl:grid-cols-[minmax(0,1.45fr)_360px]"}`}>
         {/* Left column — CSS display toggle keeps components mounted across tab switches */}
         <div className="min-w-0 space-y-5">
           <div style={{ display: activeTab === "overview" ? "block" : "none" }}>
@@ -308,6 +311,13 @@ export default function NovelDetailPage({
               onGoToChapters={() => setActiveTab("chapters")}
             />
           )}
+          {activeTab === "editorial" && (
+            <EditorialStudioPanel
+              novelId={id}
+              novelTitle={novel.title}
+              totalChapters={novel.chapters?.length ?? 0}
+            />
+          )}
           <div style={{ display: activeTab === "feedback" ? "block" : "none" }}>
             <FeedbackSection novelId={id} totalChapters={novel.total_chapters ?? 0} />
           </div>
@@ -322,8 +332,8 @@ export default function NovelDetailPage({
           </div>
         </div>
 
-        {/* Right column — hidden on agent & assets tabs to give full width */}
-        {activeTab !== "agent" && activeTab !== "assets" && (
+        {/* Right column — hidden on agent, assets & editorial tabs to give full width */}
+        {activeTab !== "agent" && activeTab !== "assets" && activeTab !== "editorial" && (
           <div className="space-y-5">
             <ActiveTaskPanel novelId={id} />
           </div>

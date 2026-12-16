@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v3.3-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v3.4-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -36,6 +36,14 @@
 - **Phase 4 三段式工具层** — `propose / accept / regenerate` 覆盖 9 类实体，MCP / CLI / `agent_chat` 三层共享 `NovelToolFacade`
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
+
+### 无人值守全自动出片、整卷批产 & IP 资产包一键交付（v3.4） `NEW`
+- **漫剧整章一键全自动出片（`src/video/storyboard_auto_producer.py`）** — 通过任务队列（`TaskType.storyboard_auto_produce`）无人值守完成「全镜出图 → `d1-2B` 视觉质检不通过自动修正提示词重绘（最多 2 次，离线自动降级电影感分镜卡）→ 自动回填资产圣经剧照槽 → 自动挂接多角色情绪配音 → 直出 9:16 H.264/AAC MP4 + 竖屏 SRT」
+- **整卷多角色广播剧批量生成 & 完整 IP 交付包 `.zip` 导出（`src/novel/services/ip_bundle_exporter.py`）** — 支持按章段/全书后台批产有声广播剧（`TaskType.audio_drama_batch`，断点跳过已合成章）；并一键将小说全本 `.txt/.md`、资产圣经与剧照、广播剧合集、漫剧 MP4/SRT、带原画 10 页路演 `.pptx` 与 `MANIFEST.json` 打包为标准 `.zip` 下载
+
+### 主编体检台：128K 整卷全局体检 & 黄金三章 A/B 精修（v3.4） `NEW`
+- **128K 整卷全局体检仪（`src/novel/services/volume_health_audit.py`）** — 结合确定性指标与本地 `LiquidAI/d1-2B`（128K 上下文）单次前向审查整卷，前端全宽渲染纯 SVG **情绪张力 & 章末钩子双折线图**、配角掉线预警（连续缺席 ≥4 章）、亡者复活/平淡连章/AI 味尖峰告警与未兑现伏笔债务清单
+- **黄金三章精修台（`src/novel/services/golden_three_polish.py`）** — 围绕开篇钩子、冲突前置、主角记忆点、章末留存钩、文风反 AI 味五维诊断第 1–3 章，支持一键生成 **版本 A（强冲突快节奏）** vs **版本 B（高沉浸悬念）** 并排评分对比，采纳写回前自动生成 `.bak.json` 原稿备份
 
 ### 统一「IP 资产圣经（Asset Bible）」跨工坊联动 `NEW`
 - **项目级统一资产中心（`src/novel/services/asset_bible.py` + `src/api/asset_bible_routes.py`）** — 在小说工作台「资产圣经」Tab 中一次性锁定全书**全局视觉定调、角色配音音色、跨镜外貌定妆提示词、核心场景锚点**与 **4 个 IP 路演原画槽位**（原子落盘 `asset_bible.json`，严格路径白名单隔离），支持与广播剧/分镜双向一键同步

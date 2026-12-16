@@ -87,6 +87,10 @@ def _dispatch(task_type: TaskType, params: dict, progress_cb) -> dict:
         return _run_video_generate(params, progress_cb)
     elif task_type == TaskType.storyboard_render:
         return _run_storyboard_render(params, progress_cb)
+    elif task_type == TaskType.storyboard_auto_produce:
+        return _run_storyboard_auto_produce(params, progress_cb)
+    elif task_type == TaskType.audio_drama_batch:
+        return _run_audio_drama_batch(params, progress_cb)
     elif task_type == TaskType.ppt_generate:
         return _run_ppt_generate(params, progress_cb)
     elif task_type == TaskType.ppt_outline:
@@ -315,6 +319,75 @@ def _run_storyboard_render(params: dict, progress_cb) -> dict:
     result["video_url"] = f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/video"
     result["subtitle_url"] = f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/subtitle"
     return result
+
+
+def _resolve_worker_novel_dir(novel_id: str) -> tuple[Path, Path]:
+    """根据已校验 novel_id 推导受控服务端 workspace 与 novel_dir，绝不信任调用方传入路径。"""
+    from src.api.helpers import get_workspace, validate_id
+
+    validate_id(novel_id)
+    workspace_root = Path(get_workspace()).resolve()
+    novels_base = (workspace_root / "novels").resolve()
+    novel_dir = (novels_base / novel_id).resolve()
+    if not novel_dir.is_relative_to(novels_base) or novel_dir == novels_base:
+        raise ValueError(f"Invalid novel_dir for novel_id: {novel_id!r}")
+    return workspace_root, novel_dir
+
+
+def _run_storyboard_auto_produce(params: dict, progress_cb) -> dict:
+    """Worker: 无人值守全自动生产单章有声漫剧（严格使用服务端受控路径）。"""
+    from src.video.storyboard_auto_producer import auto_produce_chapter_storyboard
+
+    novel_id = str(params["novel_id"])
+    _, novel_dir = _resolve_worker_novel_dir(novel_id)
+
+    chapter_num = int(params["chapter_number"])
+    if chapter_num < 1:
+        raise ValueError(f"Invalid chapter_number: {chapter_num}")
+
+    return auto_produce_chapter_storyboard(
+        novel_dir,
+        chapter_num,
+        target_shots=int(params.get("target_shots", 8)),
+        max_qc_retries=int(params.get("max_qc_retries", 2)),
+        force_regenerate_images=bool(params.get("force_regenerate_images", False)),
+        use_decision_gate=bool(params.get("use_decision_gate", True)),
+        use_audio_drama=bool(params.get("use_audio_drama", True)),
+        use_ai_video=bool(params.get("use_ai_video", False)),
+        sync_to_asset_bible=bool(params.get("sync_to_asset_bible", True)),
+        image_provider=params.get("image_provider"),
+        progress_cb=progress_cb,
+    )
+
+
+def _run_audio_drama_batch(params: dict, progress_cb) -> dict:
+    """Worker: 批量合成多章多角色广播剧（严格使用服务端受控路径）。"""
+    from src.api.audio_drama_routes import batch_render_audio_drama
+    from src.tts.audio_drama import resolve_safe_bgm_path
+
+    novel_id = str(params["novel_id"])
+    workspace_root, novel_dir = _resolve_worker_novel_dir(novel_id)
+
+    allowed_bgm_roots = [
+        novel_dir / "bgm",
+        novel_dir / "audio_drama",
+        workspace_root / "assets" / "bgm",
+    ]
+    safe_bgm = resolve_safe_bgm_path(params.get("bgm_path"), allowed_bgm_roots)
+
+    raw_chapters = params.get("chapters")
+    chapters = [int(c) for c in raw_chapters] if raw_chapters else None
+
+    return batch_render_audio_drama(
+        novel_dir,
+        novel_id,
+        chapters,
+        use_decision_gate=bool(params.get("use_decision_gate", True)),
+        skip_existing=bool(params.get("skip_existing", True)),
+        bgm_path=str(safe_bgm) if safe_bgm is not None else None,
+        bgm_volume=float(params.get("bgm_volume", 0.12)),
+        progress_cb=progress_cb,
+    )
 
 
 def _run_ppt_generate(params: dict, progress_cb) -> dict:

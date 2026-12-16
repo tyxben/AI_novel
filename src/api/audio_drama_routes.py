@@ -5,16 +5,22 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import tempfile
 import wave
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Sequence
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from src.api.helpers import get_workspace, validate_id
+from src.api.helpers import (
+    extract_api_keys,
+    get_workspace,
+    submit_to_queue,
+    validate_id,
+)
 from src.novel.services.asset_bible import (
     get_global_voice_map,
     sync_voices_to_asset_bible,
@@ -28,6 +34,7 @@ from src.tts.audio_drama import (
     render_audio_drama,
     resolve_safe_bgm_path,
 )
+from src.utils.api_keys import clear_thread_keys, set_thread_keys
 
 log = logging.getLogger("api.audio_drama")
 
@@ -50,6 +57,20 @@ class RenderAudioDramaRequest(BaseModel):
     bgm_path: Optional[str] = None
     bgm_volume: float = Field(default=0.12, ge=0.0, le=1.0)
     sync_to_asset_bible: bool = False
+
+
+class BatchAudioDramaRequest(BaseModel):
+    """批量合成多章广播剧请求参数（chapters 为空表示自动扫描全部已写章节）。"""
+
+    chapters: list[int] = Field(default_factory=list)
+    use_decision_gate: bool = True
+    skip_existing: bool = True
+    bgm_path: Optional[str] = None
+    bgm_volume: float = Field(default=0.12, ge=0.0, le=1.0)
+    async_mode: bool = True
+
+
+_CHAPTER_FILENAME_RE = re.compile(r"^chapter_(\d+)\.(json|txt)$", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -423,3 +444,293 @@ def get_audio_drama_file(novel_id: str, chapter_num: int):
         media_type=media_type,
         filename=filename,
     )
+
+
+# ---------------------------------------------------------------------------
+# Batch Audio Drama Helpers & Endpoint
+# ---------------------------------------------------------------------------
+
+
+def _discover_written_chapters(novel_dir: Path) -> list[int]:
+    """扫描 ``{novel_dir}/chapters`` 中已写章节编号（按升序去重，>=1）。"""
+    chapters_dir = Path(novel_dir) / "chapters"
+    if not chapters_dir.is_dir():
+        return []
+    found: set[int] = set()
+    for p in chapters_dir.iterdir():
+        if not p.is_file() or p.is_symlink():
+            continue
+        m = _CHAPTER_FILENAME_RE.match(p.name)
+        if not m:
+            continue
+        ch_num = int(m.group(1))
+        if ch_num >= 1 and p.stat().st_size > 0:
+            found.add(ch_num)
+    return sorted(found)
+
+
+def _load_chapter_content_from_dir(novel_dir: Path, chapter_num: int) -> tuple[str, str]:
+    """从指定 novel_dir 读取章节正文与标题，不存在或为空时抛 FileNotFoundError。"""
+    chapters_dir = Path(novel_dir) / "chapters"
+    ch_json = chapters_dir / f"chapter_{chapter_num:03d}.json"
+    ch_txt = chapters_dir / f"chapter_{chapter_num:03d}.txt"
+
+    title = f"第{chapter_num}章"
+    text = ""
+    if ch_json.is_file():
+        try:
+            data = json.loads(ch_json.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                title = str(data.get("title") or title)
+                text = str(data.get("full_text") or data.get("text") or "")
+        except Exception as exc:
+            log.warning("读取章节 JSON 失败 %s: %s", ch_json, exc)
+
+    if not text and ch_txt.is_file():
+        try:
+            text = ch_txt.read_text(encoding="utf-8")
+        except Exception as exc:
+            log.warning("读取章节 TXT 失败 %s: %s", ch_txt, exc)
+
+    if not text.strip():
+        raise FileNotFoundError(f"Chapter {chapter_num} not found or empty")
+
+    return text, title
+
+
+def _save_script_to_dir(novel_dir: Path, chapter_num: int, script: AudioDramaScript) -> Path:
+    path = Path(novel_dir) / "audio_drama" / f"chapter_{chapter_num:03d}_script.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(json.dumps(script.to_dict(), ensure_ascii=False, indent=2))
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    return path
+
+
+def batch_render_audio_drama(
+    novel_dir: Path,
+    novel_id: str,
+    chapters: Sequence[int] | None = None,
+    *,
+    use_decision_gate: bool = True,
+    skip_existing: bool = True,
+    bgm_path: str | None = None,
+    bgm_volume: float = 0.12,
+    tts_fn: Callable[..., Any] | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> dict[str, Any]:
+    """批量合成多章多角色广播剧（继承资产圣经全局音色，单章失败不中断整批）。"""
+    novel_path = Path(novel_dir)
+    novel_json = novel_path / "novel.json"
+    if not novel_json.is_file():
+        raise FileNotFoundError(f"Novel not found: {novel_id}")
+
+    novel_data = json.loads(novel_json.read_text(encoding="utf-8"))
+    characters = novel_data.get("characters") or []
+
+    if chapters:
+        target_chapters = sorted({int(c) for c in chapters if int(c) >= 1})
+    else:
+        target_chapters = _discover_written_chapters(novel_path)
+
+    # 校验 BGM 路径边界
+    safe_bgm_str: str | None = None
+    if bgm_path and str(bgm_path).strip():
+        workspace_root = novel_path.parent.parent
+        allowed_roots = [
+            novel_path / "bgm",
+            novel_path / "audio_drama",
+            workspace_root / "assets" / "bgm",
+        ]
+        safe_bgm = resolve_safe_bgm_path(bgm_path, allowed_roots)
+        safe_bgm_str = str(safe_bgm) if safe_bgm is not None else None
+
+    global_voices = get_global_voice_map(novel_path)
+    gate = _try_load_decision_gate() if use_decision_gate else None
+
+    completed_chapters: list[int] = []
+    skipped_chapters: list[int] = []
+    failed_chapters: list[dict[str, Any]] = []
+    total_duration_sec = 0.0
+
+    def _report(pct: float, msg: str) -> None:
+        if progress_cb is not None:
+            # 不捕获异常，允许任务队列协作取消（TaskCancelled）立即生效
+            progress_cb(max(0.0, min(1.0, float(pct))), msg)
+
+    total = len(target_chapters)
+    if total == 0:
+        _report(1.0, "没有需要合成的章节")
+        return {
+            "status": "ok",
+            "novel_id": novel_id,
+            "requested_chapters": [],
+            "completed_chapters": [],
+            "skipped_chapters": [],
+            "failed_chapters": [],
+            "total_duration_sec": 0.0,
+        }
+
+    for idx, ch_num in enumerate(target_chapters):
+        _report(
+            idx / float(total),
+            f"正在批量处理第 {ch_num} 章广播剧（{idx + 1}/{total}）...",
+        )
+        drama_dir = novel_path / "audio_drama"
+        script_file = drama_dir / f"chapter_{ch_num:03d}_script.json"
+        out_mp3 = drama_dir / f"chapter_{ch_num:03d}.mp3"
+
+        if skip_existing and out_mp3.is_file() and out_mp3.stat().st_size > 0:
+            dur = _probe_audio_duration_safe(out_mp3) or 0.0
+            total_duration_sec += float(dur)
+            skipped_chapters.append(ch_num)
+            continue
+
+        try:
+            script: AudioDramaScript | None = None
+            if script_file.is_file():
+                try:
+                    raw = json.loads(script_file.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        script = AudioDramaScript.from_dict(raw)
+                except Exception as exc:
+                    log.warning("读取已有台本失败，将重新解析 ch=%d: %s", ch_num, exc)
+
+            if script is None:
+                ch_text, ch_title = _load_chapter_content_from_dir(novel_path, ch_num)
+                script = parse_chapter_to_script(
+                    chapter_text=ch_text,
+                    characters=characters,
+                    novel_id=novel_id,
+                    chapter_number=ch_num,
+                    title=ch_title,
+                    decision_gate=gate,
+                    custom_cast=global_voices or None,
+                )
+                _save_script_to_dir(novel_path, ch_num, script)
+
+            if not script.lines:
+                raise ValueError(f"第 {ch_num} 章台本中没有任何有效台词")
+
+            info = render_audio_drama(
+                script,
+                out_mp3,
+                bgm_path=safe_bgm_str,
+                bgm_volume=bgm_volume,
+                tts_fn=tts_fn,
+            )
+            total_duration_sec += float(info.get("duration_sec") or 0.0)
+            completed_chapters.append(ch_num)
+        except Exception as exc:
+            log.warning("批量广播剧第 %d 章合成失败（继续下一章）: %s", ch_num, exc)
+            failed_chapters.append(
+                {
+                    "chapter_number": ch_num,
+                    "error": str(exc),
+                }
+            )
+
+    _report(
+        1.0,
+        f"批量广播剧完成：成功 {len(completed_chapters)} 章，跳过 {len(skipped_chapters)} 章，失败 {len(failed_chapters)} 章",
+    )
+
+    return {
+        "status": "ok",
+        "novel_id": novel_id,
+        "requested_chapters": target_chapters,
+        "completed_chapters": completed_chapters,
+        "skipped_chapters": skipped_chapters,
+        "failed_chapters": failed_chapters,
+        "total_duration_sec": round(total_duration_sec, 2),
+    }
+
+
+@router.post("/{novel_id}/audio-drama/batch-render")
+def batch_render_audio_drama_endpoint(
+    novel_id: str,
+    request: Request,
+    req: BatchAudioDramaRequest = Body(default_factory=BatchAudioDramaRequest),
+):
+    """批量合成多章多角色广播剧（支持同步直出与后台队列异步执行）。"""
+    _load_novel_json(novel_id)
+    novel_dir = _novel_dir(novel_id)
+
+    # 提前校验 bgm_path（越权路径直接返回 HTTP 400）
+    safe_bgm_str: str | None = None
+    if req.bgm_path:
+        try:
+            safe_bgm = resolve_safe_bgm_path(req.bgm_path, _bgm_allowed_roots(novel_id))
+            safe_bgm_str = str(safe_bgm) if safe_bgm is not None else None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    if req.chapters:
+        invalid = [c for c in req.chapters if int(c) < 1]
+        if invalid:
+            raise HTTPException(400, f"Invalid chapter numbers: {invalid}")
+        target_chapters = sorted({int(c) for c in req.chapters})
+    else:
+        target_chapters = _discover_written_chapters(novel_dir)
+
+    if not target_chapters:
+        raise HTTPException(400, "未找到可合成的已写章节")
+
+    keys = extract_api_keys(request)
+
+    if req.async_mode:
+        task_id = submit_to_queue(
+            "audio_drama_batch",
+            {
+                "novel_id": novel_id,
+                "chapters": target_chapters,
+                "use_decision_gate": req.use_decision_gate,
+                "skip_existing": req.skip_existing,
+                "bgm_path": safe_bgm_str,
+                "bgm_volume": req.bgm_volume,
+            },
+            keys=keys,
+        )
+        return {
+            "status": "queued",
+            "task_id": task_id,
+            "novel_id": novel_id,
+            "chapters": target_chapters,
+        }
+
+    if keys:
+        set_thread_keys(keys)
+    try:
+        return batch_render_audio_drama(
+            novel_dir,
+            novel_id,
+            target_chapters,
+            use_decision_gate=req.use_decision_gate,
+            skip_existing=req.skip_existing,
+            bgm_path=safe_bgm_str,
+            bgm_volume=req.bgm_volume,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        log.error("批量广播剧合成失败 (%s): %s", novel_id, exc)
+        raise HTTPException(500, f"Batch audio drama render failed: {exc}") from exc
+    finally:
+        if keys:
+            clear_thread_keys()

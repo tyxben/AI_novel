@@ -24,6 +24,10 @@ import {
   ShieldAlert,
   ArrowRight,
   Mic,
+  Package,
+  Download,
+  Layers,
+  Archive,
 } from "lucide-react";
 
 const API_BASE =
@@ -106,6 +110,114 @@ interface AssetBibleApiResponse {
     visuals_updated?: number;
     stills_filled?: number;
   };
+}
+
+interface BatchAudioDramaQueueResponse {
+  status?: string;
+  task_id?: string;
+  novel_id?: string;
+  chapters?: number[];
+}
+
+interface TaskPollResponse {
+  task_id?: string;
+  task_type?: string;
+  status?: "pending" | "running" | "completed" | "failed" | "cancelled" | string;
+  progress?: number;
+  progress_msg?: string;
+  result?: string | Record<string, unknown> | null;
+  error?: string | null;
+}
+
+interface BatchAudioDramaResult {
+  status?: string;
+  novel_id?: string;
+  requested_chapters?: number[];
+  completed_chapters?: number[];
+  skipped_chapters?: number[];
+  failed_chapters?: Array<{ chapter_number: number; error: string }>;
+  total_duration_sec?: number;
+}
+
+interface ExportBundleSectionMeta {
+  included: boolean;
+  file_count: number;
+}
+
+interface ExportBundleManifest {
+  novel_id?: string;
+  title?: string;
+  exported_at?: string;
+  sections?: {
+    novel?: ExportBundleSectionMeta;
+    asset_bible?: ExportBundleSectionMeta;
+    audio_drama?: ExportBundleSectionMeta;
+    storyboards?: ExportBundleSectionMeta;
+    ppt?: ExportBundleSectionMeta;
+  };
+  total_files?: number;
+  total_bytes?: number;
+}
+
+interface ExportBundleResponse {
+  status?: string;
+  bundle_filename: string;
+  download_url: string;
+  size_bytes: number;
+  manifest?: ExportBundleManifest;
+}
+
+const BATCH_POLL_INTERVAL_MS = 1500;
+const MAX_BATCH_POLL_RETRIES = 3;
+
+const BUNDLE_SECTION_LABELS: Array<{
+  key: keyof NonNullable<ExportBundleManifest["sections"]>;
+  label: string;
+}> = [
+  { key: "novel", label: "小说正文" },
+  { key: "asset_bible", label: "资产圣经与剧照" },
+  { key: "audio_drama", label: "广播剧音频" },
+  { key: "storyboards", label: "漫剧分镜与成片" },
+  { key: "ppt", label: "IP 路演 PPT" },
+];
+
+function parseTaskResult<T>(raw: TaskPollResponse["result"]): T | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? (parsed as T) : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === "object") {
+    return raw as T;
+  }
+  return null;
+}
+
+function formatTaskError(raw: string | null | undefined, fallback: string): string {
+  if (!raw || !raw.trim()) return fallback;
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return fallback;
+  const firstLine = lines[0];
+  if (firstLine.startsWith("Traceback") && lines.length > 1) {
+    return lines[lines.length - 1];
+  }
+  return firstLine;
+}
+
+function formatBundleSize(bytes?: number): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) {
+    return "0 B";
+  }
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
 }
 
 export interface AssetBiblePanelProps {
@@ -315,8 +427,35 @@ export function AssetBiblePanel({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Section 5 Card A: Batch Audio Drama state
+  const [batchStartChapter, setBatchStartChapter] = useState<string>("");
+  const [batchEndChapter, setBatchEndChapter] = useState<string>("");
+  const [batchSkipExisting, setBatchSkipExisting] = useState<boolean>(true);
+  const [batchUseDecisionGate, setBatchUseDecisionGate] = useState<boolean>(true);
+  const [batchRunning, setBatchRunning] = useState<boolean>(false);
+  const [batchTaskId, setBatchTaskId] = useState<string | null>(null);
+  const [batchProgress, setBatchProgress] = useState<number>(0);
+  const [batchProgressMsg, setBatchProgressMsg] = useState<string>("");
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [batchResult, setBatchResult] = useState<BatchAudioDramaResult | null>(null);
+
+  // Section 5 Card B: One-Click IP Delivery Bundle state
+  const [bundleIncludeNovel, setBundleIncludeNovel] = useState<boolean>(true);
+  const [bundleIncludeAudioDrama, setBundleIncludeAudioDrama] = useState<boolean>(true);
+  const [bundleIncludeStoryboards, setBundleIncludeStoryboards] = useState<boolean>(true);
+  const [bundleIncludePpt, setBundleIncludePpt] = useState<boolean>(true);
+  const [bundleAutoGeneratePpt, setBundleAutoGeneratePpt] = useState<boolean>(true);
+  const [bundleBuilding, setBundleBuilding] = useState<boolean>(false);
+  const [bundleError, setBundleError] = useState<string | null>(null);
+  const [bundleResult, setBundleResult] = useState<ExportBundleResponse | null>(null);
+  const [bundleTs, setBundleTs] = useState<number>(() => Date.now());
+
   const loadAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const batchPollTimerRef = useRef<number | null>(null);
+  const batchRunSeqRef = useRef<number>(0);
+  const bundleAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const activeNovelIdRef = useRef(novelId);
   activeNovelIdRef.current = novelId;
@@ -326,12 +465,25 @@ export function AssetBiblePanel({
     [novelId]
   );
 
+  const stopBatchAudioPolling = useCallback(() => {
+    batchRunSeqRef.current += 1;
+    if (batchPollTimerRef.current !== null) {
+      window.clearTimeout(batchPollTimerRef.current);
+      batchPollTimerRef.current = null;
+    }
+    batchAbortRef.current?.abort();
+    batchAbortRef.current = null;
+  }, []);
+
   const abortAll = useCallback(() => {
+    stopBatchAudioPolling();
     loadAbortRef.current?.abort();
     loadAbortRef.current = null;
     actionAbortRef.current?.abort();
     actionAbortRef.current = null;
-  }, []);
+    bundleAbortRef.current?.abort();
+    bundleAbortRef.current = null;
+  }, [stopBatchAudioPolling]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -419,6 +571,17 @@ export function AssetBiblePanel({
     setDirty(false);
     setError(null);
     setNotice(null);
+    setBatchStartChapter("");
+    setBatchEndChapter("");
+    setBatchRunning(false);
+    setBatchTaskId(null);
+    setBatchProgress(0);
+    setBatchProgressMsg("");
+    setBatchError(null);
+    setBatchResult(null);
+    setBundleBuilding(false);
+    setBundleError(null);
+    setBundleResult(null);
     loadAssetBible();
     return () => {
       abortAll();
@@ -675,6 +838,272 @@ export function AssetBiblePanel({
         [slotKey]: null,
       },
     }));
+  };
+
+  const handleBatchRenderAudioDrama = async () => {
+    const reqNovelId = novelId;
+    setBatchError(null);
+    setBatchResult(null);
+
+    // Parse optional chapter range
+    const startRaw = batchStartChapter.trim();
+    const endRaw = batchEndChapter.trim();
+    let chapters: number[] = [];
+
+    if (startRaw || endRaw) {
+      const startNum = startRaw ? Number.parseInt(startRaw, 10) : 1;
+      const endNum = endRaw ? Number.parseInt(endRaw, 10) : startNum;
+      if (
+        !Number.isInteger(startNum) ||
+        !Number.isInteger(endNum) ||
+        startNum < 1 ||
+        endNum < 1 ||
+        (startRaw && !/^\d+$/.test(startRaw)) ||
+        (endRaw && !/^\d+$/.test(endRaw))
+      ) {
+        setBatchError("请输入有效的正整数章节范围，或留空以自动处理全部已写章节。");
+        return;
+      }
+      if (startNum > endNum) {
+        setBatchError("起始章不能大于结束章，请检查章节范围。");
+        return;
+      }
+      if (endNum - startNum + 1 > 500) {
+        setBatchError("单次批量范围建议不超过 500 章，请分段提交。");
+        return;
+      }
+      chapters = Array.from(
+        { length: endNum - startNum + 1 },
+        (_, i) => startNum + i
+      );
+    }
+
+    stopBatchAudioPolling();
+    const runSeq = batchRunSeqRef.current;
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
+
+    setBatchRunning(true);
+    setBatchTaskId(null);
+    setBatchProgress(0.02);
+    setBatchProgressMsg("正在提交整卷多角色广播剧批量合成任务...");
+
+    const isStale = () =>
+      controller.signal.aborted ||
+      !mountedRef.current ||
+      activeNovelIdRef.current !== reqNovelId ||
+      batchRunSeqRef.current !== runSeq;
+
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/novels/${encodeURIComponent(reqNovelId)}/audio-drama/batch-render`,
+        {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            ...getStoredApiKeysHeader(),
+          },
+          body: JSON.stringify({
+            chapters,
+            skip_existing: batchSkipExisting,
+            use_decision_gate: batchUseDecisionGate,
+            async_mode: true,
+          }),
+        }
+      );
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const queued = (await res.json()) as BatchAudioDramaQueueResponse;
+      if (isStale()) return;
+
+      const taskId = queued.task_id ? String(queued.task_id) : "";
+      if (!taskId) {
+        throw new Error("批量广播剧任务提交成功，但未返回有效的 task_id");
+      }
+
+      setBatchTaskId(taskId);
+      setBatchProgress(0.05);
+      const countHint =
+        Array.isArray(queued.chapters) && queued.chapters.length > 0
+          ? `共 ${queued.chapters.length} 章，`
+          : "";
+      setBatchProgressMsg(`任务已入队（${countHint}正在准备合成）...`);
+
+      let consecutivePollErrors = 0;
+
+      const pollTask = async () => {
+        if (isStale()) return;
+        const pollCtrl = new AbortController();
+        batchAbortRef.current = pollCtrl;
+
+        const isPollStale = () =>
+          pollCtrl.signal.aborted ||
+          !mountedRef.current ||
+          activeNovelIdRef.current !== reqNovelId ||
+          batchRunSeqRef.current !== runSeq;
+
+        try {
+          const pollRes = await fetch(
+            `${API_BASE}/api/tasks/${encodeURIComponent(taskId)}`,
+            {
+              signal: pollCtrl.signal,
+              headers: {
+                ...getStoredApiKeysHeader(),
+              },
+              cache: "no-store",
+            }
+          );
+          if (isPollStale()) return;
+
+          if (!pollRes.ok) {
+            throw new Error(await extractErrorDetail(pollRes));
+          }
+
+          const task = (await pollRes.json()) as TaskPollResponse;
+          if (isPollStale()) return;
+
+          consecutivePollErrors = 0;
+
+          if (typeof task.progress === "number" && Number.isFinite(task.progress)) {
+            setBatchProgress(Math.max(0, Math.min(1, task.progress)));
+          }
+          if (typeof task.progress_msg === "string" && task.progress_msg.trim()) {
+            setBatchProgressMsg(task.progress_msg);
+          }
+
+          if (task.status === "completed") {
+            const parsed = parseTaskResult<BatchAudioDramaResult>(task.result);
+            setBatchProgress(1);
+            setBatchRunning(false);
+            setBatchTaskId(null);
+            setBatchResult(
+              parsed ?? {
+                completed_chapters: [],
+                skipped_chapters: [],
+                failed_chapters: [],
+                total_duration_sec: 0,
+              }
+            );
+            return;
+          }
+
+          if (task.status === "failed" || task.status === "cancelled") {
+            setBatchRunning(false);
+            setBatchTaskId(null);
+            setBatchError(
+              task.status === "cancelled"
+                ? "整卷广播剧批量生成任务已被取消。"
+                : formatTaskError(task.error, "整卷广播剧批量生成失败")
+            );
+            return;
+          }
+
+          batchPollTimerRef.current = window.setTimeout(
+            pollTask,
+            BATCH_POLL_INTERVAL_MS
+          );
+        } catch (pollErr) {
+          if (pollErr instanceof DOMException && pollErr.name === "AbortError") {
+            return;
+          }
+          if (isPollStale()) return;
+
+          consecutivePollErrors += 1;
+          if (consecutivePollErrors < MAX_BATCH_POLL_RETRIES) {
+            batchPollTimerRef.current = window.setTimeout(
+              pollTask,
+              BATCH_POLL_INTERVAL_MS * 2
+            );
+            return;
+          }
+
+          setBatchRunning(false);
+          setBatchTaskId(null);
+          setBatchError(
+            pollErr instanceof Error
+              ? `查询批量广播剧任务进度失败：${pollErr.message}`
+              : "查询批量广播剧任务进度失败"
+          );
+        }
+      };
+
+      batchPollTimerRef.current = window.setTimeout(
+        pollTask,
+        BATCH_POLL_INTERVAL_MS
+      );
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (
+        mountedRef.current &&
+        activeNovelIdRef.current === reqNovelId &&
+        batchRunSeqRef.current === runSeq
+      ) {
+        setBatchRunning(false);
+        setBatchTaskId(null);
+        setBatchError(
+          e instanceof Error ? e.message : "提交整卷广播剧批量合成任务失败"
+        );
+      }
+    }
+  };
+
+  const handleExportBundle = async () => {
+    const reqNovelId = novelId;
+    bundleAbortRef.current?.abort();
+    const controller = new AbortController();
+    bundleAbortRef.current = controller;
+
+    setBundleBuilding(true);
+    setBundleError(null);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/novels/${encodeURIComponent(reqNovelId)}/export-bundle`,
+        {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            ...getStoredApiKeysHeader(),
+          },
+          body: JSON.stringify({
+            include_novel: bundleIncludeNovel,
+            include_audio_drama: bundleIncludeAudioDrama,
+            include_storyboards: bundleIncludeStoryboards,
+            include_ppt: bundleIncludePpt,
+            auto_generate_ppt: bundleIncludePpt ? bundleAutoGeneratePpt : false,
+          }),
+        }
+      );
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as ExportBundleResponse;
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeNovelIdRef.current !== reqNovelId
+      ) {
+        return;
+      }
+      setBundleResult(json);
+      setBundleTs(Date.now());
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (mountedRef.current && activeNovelIdRef.current === reqNovelId) {
+        setBundleError(
+          e instanceof Error ? e.message : "打包 IP 交付压缩包失败"
+        );
+      }
+    } finally {
+      if (bundleAbortRef.current === controller) {
+        bundleAbortRef.current = null;
+      }
+      if (mountedRef.current && activeNovelIdRef.current === reqNovelId) {
+        setBundleBuilding(false);
+      }
+    }
   };
 
   const computedStats = useMemo<AssetBibleStats>(() => {
@@ -1507,6 +1936,406 @@ export function AssetBiblePanel({
                   })}
                 </div>
               )}
+            </div>
+          </section>
+
+          {/* Section 5: 无人值守批产与 IP 交付中心 */}
+          <section className="rounded-[20px] border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Layers className="h-4 w-4 text-accent" />
+                <h3 className="text-sm font-semibold text-ink">
+                  五、无人值守批产与 IP 交付中心
+                </h3>
+              </div>
+              <span className="text-[11px] text-slate-400">
+                自动继承本页全局音色与原画槽位，实现整卷广播剧批产与整套 IP 资产一键交付
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+              {/* Card A: 整卷多角色广播剧批量生成 */}
+              <div className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-shell/25 p-4">
+                <div className="space-y-3.5">
+                  <div className="flex items-start gap-2.5">
+                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-100/80 text-emerald-700">
+                      <Headphones className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-semibold text-ink">
+                        整卷多角色广播剧批量生成
+                      </h4>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
+                        自动复用上方锁定的角色音色映射，后台逐章解析台本并合成多角色有声剧 MP3，单章异常不中断整批。
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Chapter Range Input */}
+                  <div className="rounded-xl border border-slate-200/80 bg-white p-3">
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-500">
+                        章节范围（可选）
+                      </span>
+                      <span className="text-[10px] text-slate-400">
+                        留空表示自动扫描全部已写章节
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="batch-audio-start-ch"
+                          className="mb-1 block text-[11px] font-medium text-slate-600"
+                        >
+                          起始章
+                        </label>
+                        <input
+                          id="batch-audio-start-ch"
+                          type="number"
+                          min={1}
+                          inputMode="numeric"
+                          value={batchStartChapter}
+                          onChange={(e) => setBatchStartChapter(e.target.value)}
+                          disabled={batchRunning}
+                          placeholder="留空=第 1 章"
+                          className={inputCls}
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="batch-audio-end-ch"
+                          className="mb-1 block text-[11px] font-medium text-slate-600"
+                        >
+                          结束章
+                        </label>
+                        <input
+                          id="batch-audio-end-ch"
+                          type="number"
+                          min={1}
+                          inputMode="numeric"
+                          value={batchEndChapter}
+                          onChange={(e) => setBatchEndChapter(e.target.value)}
+                          disabled={batchRunning}
+                          placeholder="留空=全部已写"
+                          className={inputCls}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Toggles */}
+                  <div className="flex flex-col gap-2 rounded-xl border border-slate-200/80 bg-white p-3 text-xs">
+                    <label className="inline-flex cursor-pointer items-center justify-between gap-2 select-none">
+                      <span className="font-medium text-ink">
+                        跳过已合成章节
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={batchSkipExisting}
+                        onChange={(e) => setBatchSkipExisting(e.target.checked)}
+                        disabled={batchRunning}
+                        className="h-4 w-4 rounded border-slate-300 accent-accent"
+                      />
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center justify-between gap-2 border-t border-slate-100 pt-2 select-none">
+                      <span className="font-medium text-ink">
+                        启用本地 d1-2B 情绪归因
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={batchUseDecisionGate}
+                        onChange={(e) =>
+                          setBatchUseDecisionGate(e.target.checked)
+                        }
+                        disabled={batchRunning}
+                        className="h-4 w-4 rounded border-slate-300 accent-accent"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Live Batch Progress */}
+                  {batchRunning && (
+                    <div className="rounded-xl border border-emerald-200 bg-white p-3">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex min-w-0 items-center gap-2 text-ink">
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-600" />
+                          <span className="truncate font-medium">
+                            {batchProgressMsg || "正在批量合成广播剧..."}
+                          </span>
+                        </div>
+                        <span className="shrink-0 font-mono text-xs font-semibold text-emerald-700">
+                          {Math.round(batchProgress * 100)}%
+                        </span>
+                      </div>
+                      <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                        <div
+                          className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                          style={{
+                            width: `${Math.max(4, Math.min(100, Math.round(batchProgress * 100)))}%`,
+                          }}
+                        />
+                      </div>
+                      {batchTaskId && (
+                        <p className="mt-1.5 text-[10px] text-slate-400">
+                          任务 ID：<code className="font-mono">{batchTaskId}</code>
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Batch Error */}
+                  {batchError && (
+                    <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <div className="flex-1 leading-relaxed">{batchError}</div>
+                    </div>
+                  )}
+
+                  {/* Batch Completed Result */}
+                  {batchResult && !batchRunning && (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-900">
+                      <div className="flex items-center gap-1.5 font-semibold text-emerald-800">
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                        <span>
+                          完成 {batchResult.completed_chapters?.length ?? 0} 章 · 跳过{" "}
+                          {batchResult.skipped_chapters?.length ?? 0} 章 · 失败{" "}
+                          {batchResult.failed_chapters?.length ?? 0} 章 · 总时长{" "}
+                          {typeof batchResult.total_duration_sec === "number"
+                            ? Math.round(batchResult.total_duration_sec)
+                            : 0}{" "}
+                          秒
+                        </span>
+                      </div>
+                      {Array.isArray(batchResult.failed_chapters) &&
+                        batchResult.failed_chapters.length > 0 && (
+                          <div className="mt-2 space-y-1 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-900">
+                            <p className="font-semibold">以下章节合成失败：</p>
+                            {batchResult.failed_chapters.slice(0, 5).map((item) => (
+                              <p key={item.chapter_number} className="truncate">
+                                第 {item.chapter_number} 章：{item.error}
+                              </p>
+                            ))}
+                            {batchResult.failed_chapters.length > 5 && (
+                              <p className="text-amber-700">
+                                另有 {batchResult.failed_chapters.length - 5} 章失败...
+                              </p>
+                            )}
+                          </div>
+                        )}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleBatchRenderAudioDrama}
+                  disabled={batchRunning}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {batchRunning ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Headphones className="h-4 w-4" />
+                  )}
+                  {batchRunning
+                    ? `批产进行中 (${Math.round(batchProgress * 100)}%)...`
+                    : "一键批产整卷广播剧"}
+                </button>
+              </div>
+
+              {/* Card B: 整套 IP 资产包一键打包交付 (.zip) */}
+              <div className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-shell/25 p-4">
+                <div className="space-y-3.5">
+                  <div className="flex items-start gap-2.5">
+                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-100/80 text-indigo-700">
+                      <Package className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-semibold text-ink">
+                        整套 IP 资产包一键打包交付（.zip）
+                      </h4>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
+                        将小说正文、资产圣经与剧照、广播剧音频、漫剧分镜成片及路演提案 PPTX 汇总打包，并附带完整 MANIFEST.json 清单。
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Bundle Content Checkboxes */}
+                  <div className="space-y-2 rounded-xl border border-slate-200/80 bg-white p-3 text-xs">
+                    <label className="flex cursor-pointer items-center justify-between gap-2 select-none">
+                      <span className="font-medium text-ink">
+                        小说全本 (.txt / .md)
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={bundleIncludeNovel}
+                        onChange={(e) => setBundleIncludeNovel(e.target.checked)}
+                        disabled={bundleBuilding}
+                        className="h-4 w-4 rounded border-slate-300 accent-accent"
+                      />
+                    </label>
+
+                    <label className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2 select-none">
+                      <span className="flex items-center gap-1.5 font-medium text-ink">
+                        资产圣经与剧照
+                        <span className="rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
+                          必含
+                        </span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked
+                        disabled
+                        readOnly
+                        className="h-4 w-4 rounded border-slate-300 accent-accent opacity-70"
+                      />
+                    </label>
+
+                    <label className="flex cursor-pointer items-center justify-between gap-2 border-t border-slate-100 pt-2 select-none">
+                      <span className="font-medium text-ink">
+                        广播剧音频合集
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={bundleIncludeAudioDrama}
+                        onChange={(e) =>
+                          setBundleIncludeAudioDrama(e.target.checked)
+                        }
+                        disabled={bundleBuilding}
+                        className="h-4 w-4 rounded border-slate-300 accent-accent"
+                      />
+                    </label>
+
+                    <label className="flex cursor-pointer items-center justify-between gap-2 border-t border-slate-100 pt-2 select-none">
+                      <span className="font-medium text-ink">
+                        漫剧分镜与成片 MP4/SRT
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={bundleIncludeStoryboards}
+                        onChange={(e) =>
+                          setBundleIncludeStoryboards(e.target.checked)
+                        }
+                        disabled={bundleBuilding}
+                        className="h-4 w-4 rounded border-slate-300 accent-accent"
+                      />
+                    </label>
+
+                    <div className="space-y-1.5 border-t border-slate-100 pt-2">
+                      <label className="flex cursor-pointer items-center justify-between gap-2 select-none">
+                        <span className="font-medium text-ink">
+                          IP 路演商业提案 .pptx
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={bundleIncludePpt}
+                          onChange={(e) => setBundleIncludePpt(e.target.checked)}
+                          disabled={bundleBuilding}
+                          className="h-4 w-4 rounded border-slate-300 accent-accent"
+                        />
+                      </label>
+                      <label
+                        className={`flex items-center justify-between gap-2 pl-4 text-[11px] select-none ${
+                          bundleIncludePpt
+                            ? "cursor-pointer text-slate-600"
+                            : "cursor-not-allowed text-slate-400"
+                        }`}
+                      >
+                        <span>无现成提案时自动带图生成</span>
+                        <input
+                          type="checkbox"
+                          checked={bundleIncludePpt && bundleAutoGeneratePpt}
+                          onChange={(e) =>
+                            setBundleAutoGeneratePpt(e.target.checked)
+                          }
+                          disabled={bundleBuilding || !bundleIncludePpt}
+                          className="h-3.5 w-3.5 rounded border-slate-300 accent-accent"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Bundle Error */}
+                  {bundleError && (
+                    <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <div className="flex-1 leading-relaxed">{bundleError}</div>
+                    </div>
+                  )}
+
+                  {/* Built Bundle Summary Card */}
+                  {bundleResult && (
+                    <div className="space-y-3 rounded-xl border border-indigo-200/80 bg-white p-3.5 shadow-sm">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Archive className="h-4 w-4 shrink-0 text-indigo-600" />
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-semibold text-ink">
+                              {bundleResult.bundle_filename}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              共 {bundleResult.manifest?.total_files ?? 0} 个交付文件 ·{" "}
+                              {formatBundleSize(bundleResult.size_bytes)}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="shrink-0 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                          打包就绪
+                        </span>
+                      </div>
+
+                      {bundleResult.manifest?.sections && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {BUNDLE_SECTION_LABELS.map(({ key, label }) => {
+                            const sec = bundleResult.manifest?.sections?.[key];
+                            if (!sec) return null;
+                            return (
+                              <span
+                                key={key}
+                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                  sec.included && sec.file_count > 0
+                                    ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200/80"
+                                    : "bg-slate-100 text-slate-500"
+                                }`}
+                              >
+                                {label}
+                                <span className="font-mono font-semibold">
+                                  {sec.included ? `${sec.file_count}` : "跳过"}
+                                </span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <a
+                        href={`${API_BASE}${bundleResult.download_url}?t=${bundleTs}`}
+                        download={bundleResult.bundle_filename}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        下载完整 IP 交付包 (.zip)
+                      </a>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleExportBundle}
+                  disabled={bundleBuilding}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-ink px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {bundleBuilding ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Package className="h-4 w-4" />
+                  )}
+                  {bundleBuilding
+                    ? "正在打包完整 IP 资产包..."
+                    : "一键打包 IP 交付包 (.zip)"}
+                </button>
+              </div>
             </div>
           </section>
         </>

@@ -93,6 +93,7 @@ def create_app() -> FastAPI:
     from src.api.settings_routes import router as settings_router
     from src.api.prompts_routes import router as prompts_router
     from src.api.narrative_routes import router as narrative_router
+    from src.api.editorial_routes import router as editorial_router
 
     app.include_router(novel_router)
     app.include_router(asset_bible_router)
@@ -104,6 +105,7 @@ def create_app() -> FastAPI:
     app.include_router(settings_router)
     app.include_router(prompts_router)
     app.include_router(narrative_router)
+    app.include_router(editorial_router)
 
     return app
 

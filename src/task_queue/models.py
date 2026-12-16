@@ -14,6 +14,8 @@ class TaskType(str, enum.Enum):
     novel_feedback = "novel_feedback"
     video_generate = "video_generate"
     storyboard_render = "storyboard_render"
+    storyboard_auto_produce = "storyboard_auto_produce"
+    audio_drama_batch = "audio_drama_batch"
     director_generate = "director_generate"
     ppt_generate = "ppt_generate"
     ppt_outline = "ppt_outline"
