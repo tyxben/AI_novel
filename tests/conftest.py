@@ -42,3 +42,17 @@ def pytest_collection_modifyitems(
         keywords = item.keywords
         if any(marker in keywords for marker in _REAL_RUN_MARKERS):
             item.add_marker(skip_real)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_usage_tracker_db(tmp_path_factory: pytest.TempPathFactory):
+    """Prevent unit tests from writing mock/fake LLM/d1 events into ~/.novel-video/usage.db."""
+    from src.utils.usage_tracker import get_usage_db_path, set_usage_db_path
+
+    prev_path = get_usage_db_path()
+    isolated_db = tmp_path_factory.mktemp("usage_tracker") / "pytest_usage.db"
+    set_usage_db_path(isolated_db)
+    try:
+        yield isolated_db
+    finally:
+        set_usage_db_path(prev_path)

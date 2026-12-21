@@ -1,6 +1,7 @@
 """Google Gemini 后端 (免费 1000次/天)。"""
 
 import logging
+import time
 
 from src.llm.llm_client import LLMClient, LLMResponse
 from src.utils.api_keys import get_api_key
@@ -65,6 +66,7 @@ class GeminiBackend(LLMClient):
             system_instruction="\n".join(system_parts) if system_parts else None,
         )
 
+        t0 = time.perf_counter()
         try:
             response = client.models.generate_content(
                 model=self._model,
@@ -73,6 +75,7 @@ class GeminiBackend(LLMClient):
             )
         except Exception as exc:
             raise RuntimeError(f"Gemini API 调用失败: {exc}") from exc
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         # 安全获取文本（response.text 在内容被安全过滤时可能抛出 ValueError）
         text = ""
@@ -91,6 +94,20 @@ class GeminiBackend(LLMClient):
                 "completion_tokens": response.usage_metadata.candidates_token_count,
                 "total_tokens": response.usage_metadata.total_token_count,
             }
+
+        try:
+            from src.utils.usage_tracker import record_llm_usage
+
+            record_llm_usage(
+                provider="gemini",
+                model=self._model,
+                prompt_tokens=(usage or {}).get("prompt_tokens", 0) or 0,
+                completion_tokens=(usage or {}).get("completion_tokens", 0) or 0,
+                total_tokens=(usage or {}).get("total_tokens"),
+                latency_ms=elapsed_ms,
+            )
+        except Exception:
+            pass
 
         # Gemini finish_reason: STOP / MAX_TOKENS / SAFETY / ...
         finish_reason = None

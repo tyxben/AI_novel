@@ -831,6 +831,18 @@ class LocalD1DecisionBackend:
                 torch.mps.synchronize()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         answers = out.get("answers", out) if isinstance(out, dict) else {}
+        try:
+            from src.utils.usage_tracker import record_d1_usage
+
+            record_d1_usage(
+                model=self.model_name,
+                latency_ms=elapsed_ms,
+                intercepted=False,
+                stage="system_one_eval",
+                meta={"backend": "local_d1", "question_count": len(questions)},
+            )
+        except Exception:
+            pass
         return answers, elapsed_ms
 
 
@@ -922,6 +934,18 @@ class SystemOneHTTPBackend:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         data = resp.json()
         answers = data.get("answers", data) if isinstance(data, dict) else {}
+        try:
+            from src.utils.usage_tracker import record_d1_usage
+
+            record_d1_usage(
+                model=self.model_name,
+                latency_ms=elapsed_ms,
+                intercepted=False,
+                stage="system_one_eval",
+                meta={"backend": "system_one_http", "question_count": len(questions)},
+            )
+        except Exception:
+            pass
         return answers, elapsed_ms
 
 
@@ -1291,6 +1315,22 @@ class NovelDecisionGate:
                 f"System One 原生探针全过({len(chunks)}块, {total_ms:.0f}ms, "
                 f"min_prose={worst_prose.prob_yes:.2f}, min_imm={worst_imm.prob_yes:.2f})"
             )
+            try:
+                from src.utils.usage_tracker import record_d1_usage
+
+                record_d1_usage(
+                    model=getattr(self.backend, "model_name", _DEFAULT_MODEL),
+                    latency_ms=total_ms,
+                    intercepted=True,
+                    stage="line_editor_skip",
+                    meta={
+                        "chunks": len(chunks),
+                        "min_prose": round(worst_prose.prob_yes, 3),
+                        "min_immersion": round(worst_imm.prob_yes, 3),
+                    },
+                )
+            except Exception:
+                pass
         else:
             span_desc = ", ".join(
                 f"第{s.start_para}-{s.end_para}段[{s.axis}]" for s in flagged_spans[:4]
@@ -1432,6 +1472,19 @@ class NovelDecisionGate:
             and (not failed)
             and bool(items_map)
         )
+        if can_fast_approve:
+            try:
+                from src.utils.usage_tracker import record_d1_usage
+
+                record_d1_usage(
+                    model=getattr(self.backend, "model_name", _DEFAULT_MODEL),
+                    latency_ms=total_ms,
+                    intercepted=True,
+                    stage="reviewer_fast_approve",
+                    meta={"passed_count": len(passed)},
+                )
+            except Exception:
+                pass
         return ChecklistPrescreenResult(
             items=items_map,
             passed_dimensions=passed,
@@ -1503,10 +1556,24 @@ class NovelDecisionGate:
             if isinstance(r, dict)
         )
         ctx = f"【近几章已写剧情】\n{rec}\n\n【本章拟写节拍】\n{beat_summary[:360]}"
-        return self.noul(
+        dec = self.noul(
             ctx,
             "本章节拍表是否在剧情套路上具有新鲜感，避免了与近几章雷同？",
         )
+        if dec.zone == "confident_fail" or not dec.verdict:
+            try:
+                from src.utils.usage_tracker import record_d1_usage
+
+                record_d1_usage(
+                    model=getattr(self.backend, "model_name", _DEFAULT_MODEL),
+                    latency_ms=dec.latency_ms,
+                    intercepted=True,
+                    stage="beat_repetition_block",
+                    meta={"prob_yes": round(dec.prob_yes, 3), "zone": dec.zone},
+                )
+            except Exception:
+                pass
+        return dec
 
     # ---- Domain Gate 6: Structured Review Triage Router ----
 

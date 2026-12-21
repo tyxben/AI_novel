@@ -1,34 +1,40 @@
-# Git
+# Version control
 .git
 .gitignore
 
-# Python
-__pycache__
-*.pyc
-*.egg-info
-dist/
-build/
+# Virtual environments & Python caches
 .venv
 venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+*.egg-info
+.pytest_cache
+.ruff_cache
+.coverage
+dist/
+build/
 
-# Node
-frontend/node_modules
-frontend/.next
+# Frontend (built via frontend/Dockerfile)
+frontend
+.next
 
-# IDE
+# Local runtime data & secrets
+workspace
+workspace_*
+output
+test_screenshots
+.env
+.env.*
+!.env.example
+config.local.yaml
+
+# Tests & dev docs
+tests
+specs
+.claude
 .vscode
 .idea
 *.swp
-
-# Runtime
-workspace/
-output/
-*.mp4
-*.mp3
-*.wav
-
-# Misc
-.env
-.claude/
-specs/
-tests/
+.DS_Store

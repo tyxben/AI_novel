@@ -1,6 +1,7 @@
 import Link from "next/link";
 import {
   ArrowRight,
+  BarChart3,
   BookOpenText,
   Clapperboard,
   FileStack,
@@ -8,6 +9,7 @@ import {
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { MetricGrid } from "@/components/feature/metric-grid";
+import { OnboardingWizard } from "@/components/feature/onboarding-wizard";
 import { Panel } from "@/components/ui/panel";
 
 const workspaces = [
@@ -60,6 +62,8 @@ export default function HomePage() {
       />
 
       <div className="space-y-6 px-6 py-6 md:px-8">
+        <OnboardingWizard />
+
         <MetricGrid />
 
         <Panel
@@ -86,6 +90,34 @@ export default function HomePage() {
                 </div>
               </Link>
             ))}
+
+            <Link
+              href="/analytics"
+              className="group flex flex-col justify-between gap-4 rounded-[24px] border border-slate-200 bg-[linear-gradient(135deg,#ffffff_0%,#f8fafc_60%,#ecfdf5_100%)] p-5 transition hover:border-emerald-300 md:col-span-2 md:flex-row md:items-center"
+            >
+              <div className="flex items-start gap-4">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/80">
+                  <BarChart3 className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-semibold text-ink">
+                      成本与效能看板
+                    </h3>
+                    <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200/80">
+                      d1-2B 省钱追踪
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm leading-6 text-slate-600">
+                    实时监控各项目 LLM Token 与多模态花费，量化本地 LiquidAI/d1-2B 拦截省下的大模型开销与毫秒级加速比。
+                  </p>
+                </div>
+              </div>
+              <div className="inline-flex shrink-0 items-center gap-2 text-sm font-semibold text-emerald-700">
+                查看效能看板
+                <ArrowRight className="h-4 w-4 transition group-hover:translate-x-1" />
+              </div>
+            </Link>
           </div>
         </Panel>
       </div>

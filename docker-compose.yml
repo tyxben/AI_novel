@@ -1,50 +1,49 @@
+# =============================================================================
+# AI 创意工坊 v4.0 — Docker Compose 编排 (Compose v2)
+# 启动: docker compose up -d --build
+# 停止: docker compose down
+# =============================================================================
+
 services:
-  api:
+  backend:
     build:
       context: .
-      target: backend
+      dockerfile: Dockerfile
+      args:
+        INSTALL_GPU: ${INSTALL_GPU:-false}
     ports:
       - "${API_PORT:-8000}:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     volumes:
       - ./workspace:/app/workspace
-      - ./config.yaml:/app/config.yaml:ro
-    restart: unless-stopped
+      - novel_video_state:/data/novel-video
+    extra_hosts:
+      # 允许容器内后端无缝访问宿主机 Ollama (/v1/systemone 等本地推理服务)
+      - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
       interval: 30s
       timeout: 5s
+      start_period: 15s
       retries: 3
+    restart: unless-stopped
 
   frontend:
     build:
-      context: .
-      target: frontend
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
     ports:
-      - "${FRONTEND_PORT:-3000}:3000"
+      - "${WEB_PORT:-3000}:3000"
     environment:
-      - NEXT_PUBLIC_API_BASE_URL=${API_URL:-http://localhost:8000}
-      - HOSTNAME=0.0.0.0
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
     depends_on:
-      api:
-        condition: service_started
+      backend:
+        condition: service_healthy
     restart: unless-stopped
 
-  mcp:
-    build:
-      context: .
-      target: backend
-    command: python mcp_server.py --transport streamable-http
-    ports:
-      - "${MCP_PORT:-8080}:8000"
-    env_file:
-      - .env
-    environment:
-      - MCP_HOST=0.0.0.0
-    volumes:
-      - ./workspace:/app/workspace
-      - ./config.yaml:/app/config.yaml:ro
-    restart: unless-stopped
-    profiles:
-      - mcp
+volumes:
+  novel_video_state:

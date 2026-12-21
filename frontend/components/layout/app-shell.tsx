@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
 import {
+  BarChart3,
   BookOpenText,
   Clapperboard,
   FileStack,
@@ -20,6 +21,7 @@ const navItems = [
   { href: "/video", label: "视频", icon: Clapperboard },
   { href: "/ppt", label: "PPT", icon: FileStack },
   { href: "/tasks", label: "任务", icon: ListTodo },
+  { href: "/analytics", label: "效能看板", icon: BarChart3 },
   { href: "/prompts", label: "Prompt", icon: Wand2 },
   { href: "/settings", label: "设置", icon: Settings2 },
 ];
@@ -75,9 +77,9 @@ export function AppShell({ children }: { children: ReactNode }) {
           </nav>
 
           <div className="mt-10 rounded-2xl bg-ink px-4 py-4 text-sm text-slate-200">
-            <p className="font-medium text-white">Next.js 前端</p>
+            <p className="font-medium text-white">AI 创作工坊 v4.0</p>
             <p className="mt-2 leading-6 text-slate-300">
-              独立前端应用，通过 REST API 对接后端任务队列和项目接口。
+              本地 d1-2B 决策引擎加速，统一管理创作项目、成本追踪与后台任务队列。
             </p>
           </div>
         </aside>

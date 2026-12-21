@@ -2,6 +2,7 @@
 
 import logging
 import re
+import time
 
 from src.llm.llm_client import LLMClient, LLMResponse
 from src.utils.api_keys import get_api_key
@@ -132,6 +133,26 @@ class OpenAIBackend(LLMClient):
                 kwargs["max_tokens"] = eff_max_tokens
         return kwargs
 
+    def _infer_provider(self) -> str:
+        env_u = (self._api_key_env or "").upper()
+        url_l = (self._base_url or "").lower()
+        mdl_l = (self._model or "").lower()
+        if "DEEPSEEK" in env_u or "deepseek" in url_l or "deepseek" in mdl_l:
+            return "deepseek"
+        if "KIMI" in env_u or "MOONSHOT" in env_u or "kimi" in url_l or "moonshot" in url_l or "kimi" in mdl_l:
+            return "kimi"
+        if "MINIMAX" in env_u or "minimax" in url_l or "minimax" in mdl_l:
+            return "minimax"
+        if "ZHIPU" in env_u or "bigmodel" in url_l or "glm" in mdl_l:
+            return "zhipu"
+        if "SILICONFLOW" in env_u or "siliconflow" in url_l:
+            return "siliconflow"
+        if "DASHSCOPE" in env_u or "dashscope" in url_l:
+            return "dashscope"
+        if "TOGETHER" in env_u or "together" in url_l:
+            return "together"
+        return "openai"
+
     def chat(
         self,
         messages: list[dict],
@@ -148,11 +169,13 @@ class OpenAIBackend(LLMClient):
             stream=False,
         )
 
+        t0 = time.perf_counter()
         try:
             response = client.chat.completions.create(**kwargs)
         except Exception as exc:
             # 统一包装 OpenAI SDK 异常 (APIError, RateLimitError, APITimeoutError, APIConnectionError 等)
             raise RuntimeError(f"OpenAI API 调用失败: {exc}") from exc
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         choice = response.choices[0]
         usage = None
@@ -162,6 +185,20 @@ class OpenAIBackend(LLMClient):
                 "completion_tokens": response.usage.completion_tokens,
                 "total_tokens": response.usage.total_tokens,
             }
+
+        try:
+            from src.utils.usage_tracker import record_llm_usage
+
+            record_llm_usage(
+                provider=self._infer_provider(),
+                model=response.model or self._model,
+                prompt_tokens=(usage or {}).get("prompt_tokens", 0) or 0,
+                completion_tokens=(usage or {}).get("completion_tokens", 0) or 0,
+                total_tokens=(usage or {}).get("total_tokens"),
+                latency_ms=elapsed_ms,
+            )
+        except Exception:
+            pass
 
         raw_content = choice.message.content or ""
         return LLMResponse(

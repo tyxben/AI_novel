@@ -1,6 +1,7 @@
 """Ollama 本地后端 (离线, 无需 API Key)。"""
 
 import logging
+import time
 
 from src.llm.llm_client import LLMClient, LLMResponse
 
@@ -42,10 +43,12 @@ class OllamaBackend(LLMClient):
         if json_mode:
             kwargs["format"] = "json"
 
+        t0 = time.perf_counter()
         try:
             response = client.chat(**kwargs)
         except Exception as exc:
             raise RuntimeError(f"Ollama API 调用失败: {exc}") from exc
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         # 兼容新版 ollama SDK (v0.2+) 返回 ChatResponse 对象
         if isinstance(response, dict):
@@ -63,6 +66,20 @@ class OllamaBackend(LLMClient):
                 "total_tokens": (_get("prompt_eval_count", 0) or 0)
                 + (_get("eval_count", 0) or 0),
             }
+
+        try:
+            from src.utils.usage_tracker import record_llm_usage
+
+            record_llm_usage(
+                provider="ollama",
+                model=self._model,
+                prompt_tokens=(usage or {}).get("prompt_tokens", 0) or 0,
+                completion_tokens=(usage or {}).get("completion_tokens", 0) or 0,
+                total_tokens=(usage or {}).get("total_tokens"),
+                latency_ms=elapsed_ms,
+            )
+        except Exception:
+            pass
 
         # Ollama: done_reason = "stop" | "length"
         finish_reason = _get("done_reason")

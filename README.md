@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v3.4-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v4.0-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -36,6 +36,11 @@
 - **Phase 4 三段式工具层** — `propose / accept / regenerate` 覆盖 9 类实体，MCP / CLI / `agent_chat` 三层共享 `NovelToolFacade`
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
+
+### 产品化与开箱即用（v4.0） `NEW`
+- **一键启动 & Docker Compose 编排（`start.sh` + `docker-compose.yml`）** — 本地执行 `./start.sh` 单命令自动识别 `.venv`/Node 并拉起前后端（`Ctrl+C` 干净回收全部子进程）；容器部署执行 `cp .env.example .env && docker compose up -d` 即刻就绪
+- **3 步首次使用引导向导（`/` 创作台首页）** — 引导完成「配置大模型 API Key → 探测硬件并一键启用/自检本地 `LiquidAI/d1-2B` → 选用精选模板开启第一部小说」，支持随时收起与重开
+- **成本与 `d1-2B` 省钱效能仪表盘（`/analytics` · `src/utils/usage_tracker.py`）** — 线程安全 SQLite 账本自动统计每次 LLM Token 费用、多模态花费与本地 `d1-2B` 拦截省钱额及毫秒级提速对比，前端纯 SVG 趋势图按天/按项目/按模型实时透视
 
 ### 无人值守全自动出片、整卷批产 & IP 资产包一键交付（v3.4） `NEW`
 - **漫剧整章一键全自动出片（`src/video/storyboard_auto_producer.py`）** — 通过任务队列（`TaskType.storyboard_auto_produce`）无人值守完成「全镜出图 → `d1-2B` 视觉质检不通过自动修正提示词重绘（最多 2 次，离线自动降级电影感分镜卡）→ 自动回填资产圣经剧照槽 → 自动挂接多角色情绪配音 → 直出 9:16 H.264/AAC MP4 + 竖屏 SRT」
@@ -467,6 +472,20 @@ workspace/novels/novel_xxx/
 ---
 
 ## 快速开始
+
+### 一键启动（推荐）
+
+```bash
+git clone https://github.com/tyxben/AI_novel.git
+cd AI_novel
+cp .env.example .env            # 按需填入任意大模型 API Key（或在首页引导向导中填写）
+
+# 方式一：本地一键同时启动后端 (:8000) + 前端 (:3000)
+./start.sh                      # 生产构建模式：./start.sh --prod
+
+# 方式二：Docker Compose 一键编排部署
+docker compose up -d            # 访问 http://localhost:3000
+```
 
 ### 环境要求
 
