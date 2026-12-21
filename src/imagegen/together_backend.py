@@ -9,6 +9,7 @@ from PIL import Image
 
 from src.imagegen.image_generator import ImageGenerator
 from src.utils.api_keys import get_api_key
+from src.utils.usage_tracker import record_media_usage
 
 log = logging.getLogger("novel")
 
@@ -60,6 +61,7 @@ class TogetherBackend(ImageGenerator):
 
         client = self._get_client()
         last_exc: Exception | None = None
+        t0 = time.monotonic()
 
         for attempt in range(self._MAX_RETRIES):
             try:
@@ -109,6 +111,20 @@ class TogetherBackend(ImageGenerator):
             b64_data = data["data"][0]["b64_json"]
             image_bytes = base64.b64decode(b64_data)
             image = Image.open(io.BytesIO(image_bytes))
+
+            latency_ms = (time.monotonic() - t0) * 1000.0
+            try:
+                record_media_usage(
+                    category="image",
+                    provider="together",
+                    model=self._model,
+                    units=1.0,
+                    cost_usd=0.005,
+                    latency_ms=latency_ms,
+                    stage="imagegen_t2i",
+                )
+            except Exception:
+                pass
 
             log.debug("Together.ai 生成图片: %dx%d", image.width, image.height)
             return image

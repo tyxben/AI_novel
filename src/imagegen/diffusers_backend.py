@@ -7,12 +7,14 @@ generate() 时才加载到显存，避免启动时的长时间等待。
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from PIL import Image
 
 from src.imagegen.image_generator import ImageGenerator
 from src.logger import log
+from src.utils.usage_tracker import record_media_usage
 
 
 def _detect_device(requested: str) -> str:
@@ -146,6 +148,7 @@ class DiffusersBackend(ImageGenerator):
 
         # 懒加载模型
         self._load_model()
+        t0 = time.monotonic()
 
         # 构建最终提示词（叠加风格预设）
         final_prompt, negative_prompt = self._build_prompts(prompt)
@@ -188,6 +191,20 @@ class DiffusersBackend(ImageGenerator):
         # 确保输出为 RGB 模式
         if image.mode != "RGB":
             image = image.convert("RGB")
+
+        latency_ms = (time.monotonic() - t0) * 1000.0
+        try:
+            record_media_usage(
+                category="image",
+                provider="diffusers",
+                model=self.model_id,
+                units=1.0,
+                cost_usd=0.0,
+                latency_ms=latency_ms,
+                stage="imagegen_t2i",
+            )
+        except Exception:
+            pass
 
         log.info("图片生成完成: %dx%d", image.width, image.height)
         return image

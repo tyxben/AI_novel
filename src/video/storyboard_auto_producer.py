@@ -36,9 +36,11 @@ from src.video.novel_to_storyboard import (
     generate_chapter_storyboard,
     load_storyboard,
     resolve_safe_shot_image_path,
+    resolve_shot_reference_image,
     save_storyboard,
     storyboard_shot_image_path,
 )
+from src.utils.usage_tracker import usage_context
 from src.video.storyboard_renderer import (
     _render_placeholder_card,
     render_storyboard_to_video,
@@ -226,6 +228,7 @@ def auto_produce_chapter_storyboard(
     images_generated = 0
     qc_retries_total = 0
     qc_passed_count = 0
+    reference_guided_shots = 0
     image_fallback_shots: list[int] = []
 
     default_image_gen: Any | None = None
@@ -234,170 +237,202 @@ def auto_produce_chapter_storyboard(
 
     total_shots = len(sb.shots)
 
-    with tempfile.TemporaryDirectory(prefix="auto_produce_shots_") as tmp:
-        tmp_dir = Path(tmp)
+    with usage_context(project_id=sb.novel_id, stage="storyboard_auto_produce"):
+        with tempfile.TemporaryDirectory(prefix="auto_produce_shots_") as tmp:
+            tmp_dir = Path(tmp)
 
-        for idx, shot in enumerate(sb.shots):
-            shot_pct = 0.15 + 0.50 * (idx / max(1, total_shots))
-            _report(
-                shot_pct,
-                f"正在处理第 {idx + 1}/{total_shots} 镜画面（shot_id={shot.shot_id}）...",
-            )
+            for idx, shot in enumerate(sb.shots):
+                shot_pct = 0.15 + 0.50 * (idx / max(1, total_shots))
+                _report(
+                    shot_pct,
+                    f"正在处理第 {idx + 1}/{total_shots} 镜画面（shot_id={shot.shot_id}）...",
+                )
 
-            # 复用已有且位于受控 storyboards/ 目录内的分镜图
-            if not force_regenerate_images and shot.image_path:
-                try:
-                    existing = resolve_safe_shot_image_path(shot.image_path, novel_path)
-                except ValueError:
-                    existing = None
-                if existing is not None and existing.is_file():
-                    if shot.qc_passed is True:
-                        qc_passed_count += 1
-                    continue
-
-            base_prompt = (
-                shot.visual_prompt
-                or shot.narration
-                or f"第{chapter_num}章 第{shot.shot_id}镜"
-            ).strip()
-            current_prompt = base_prompt
-
-            best_img_path: Path | None = None
-            best_qc_score: float | None = None
-            best_qc_passed: bool | None = None
-            best_qc_feedback: str = ""
-            best_prompt: str = base_prompt
-            shot_retries = 0
-            gen_failed_reason: str | None = None
-
-            for attempt in range(1 + retries_limit):
-                if attempt > 0:
-                    shot_retries += 1
-
-                cand_path = tmp_dir / f"ch{chapter_num:03d}_shot{shot.shot_id:02d}_try{attempt}.png"
-                produced_path: Path | None = None
-
-                try:
-                    if generate_image_fn is not None:
-                        produced_path = _invoke_generate_image_fn(
-                            generate_image_fn,
-                            current_prompt,
-                            cand_path,
-                        )
-                    else:
-                        if not default_image_gen_checked:
-                            default_image_gen_checked = True
-                            try:
-                                default_image_gen = _create_default_image_generator(
-                                    image_provider=image_provider
-                                )
-                            except Exception as exc:
-                                default_image_gen = None
-                                default_image_gen_error = str(exc)
-
-                        if default_image_gen is None:
-                            raise RuntimeError(
-                                default_image_gen_error or "生图后端未配置或不可用"
-                            )
-
-                        pil_img = default_image_gen.generate(current_prompt)
-                        if not isinstance(pil_img, Image.Image):
-                            raise RuntimeError(
-                                f"生图后端未返回 PIL.Image（得到 {type(pil_img).__name__}）"
-                            )
-                        produced_path = _atomic_save_png_from_image(pil_img, cand_path)
-                except Exception as exc:
-                    gen_failed_reason = str(exc)
-                    log.warning(
-                        "分镜 shot_id=%d 第 %d 次生图失败: %s",
-                        shot.shot_id,
-                        attempt + 1,
-                        exc,
-                    )
-                    break
-
-                # d1-2B 视觉质检 + 失败自动修正 Prompt 重试
-                if gate is not None:
+                # 复用已有且位于受控 storyboards/ 目录内的分镜图
+                if not force_regenerate_images and shot.image_path:
                     try:
-                        qc = evaluate_frame_with_d1(
-                            produced_path,
-                            current_prompt,
-                            decision_gate=gate,
-                        )
-                        score = float(qc["score"])
-                        passed = bool(qc["passed"])
-                        feedback = str(qc.get("feedback") or "")
+                        existing = resolve_safe_shot_image_path(shot.image_path, novel_path)
+                    except ValueError:
+                        existing = None
+                    if existing is not None and existing.is_file():
+                        if shot.qc_passed is True:
+                            qc_passed_count += 1
+                        if shot.used_reference_image:
+                            reference_guided_shots += 1
+                        continue
 
-                        is_better = (
-                            best_img_path is None
-                            or (passed and best_qc_passed is not True)
-                            or (
-                                (passed == bool(best_qc_passed))
-                                and (best_qc_score is None or score > best_qc_score)
+                base_prompt = (
+                    shot.visual_prompt
+                    or shot.narration
+                    or f"第{chapter_num}章 第{shot.shot_id}镜"
+                ).strip()
+                current_prompt = base_prompt
+
+                ref_abs, ref_rel, ref_char = resolve_shot_reference_image(
+                    sb,
+                    shot,
+                    novel_path,
+                )
+
+                best_img_path: Path | None = None
+                best_qc_score: float | None = None
+                best_qc_passed: bool | None = None
+                best_qc_feedback: str = ""
+                best_prompt: str = base_prompt
+                best_used_ref: bool = False
+                shot_retries = 0
+                gen_failed_reason: str | None = None
+
+                for attempt in range(1 + retries_limit):
+                    if attempt > 0:
+                        shot_retries += 1
+
+                    cand_path = tmp_dir / f"ch{chapter_num:03d}_shot{shot.shot_id:02d}_try{attempt}.png"
+                    produced_path: Path | None = None
+                    attempt_used_ref = False
+
+                    try:
+                        if generate_image_fn is not None:
+                            produced_path = _invoke_generate_image_fn(
+                                generate_image_fn,
+                                current_prompt,
+                                cand_path,
                             )
-                        )
-                        if is_better:
-                            best_img_path = produced_path
-                            best_qc_score = score
-                            best_qc_passed = passed
-                            best_qc_feedback = feedback
-                            best_prompt = current_prompt
+                        else:
+                            if not default_image_gen_checked:
+                                default_image_gen_checked = True
+                                try:
+                                    default_image_gen = _create_default_image_generator(
+                                        image_provider=image_provider
+                                    )
+                                except Exception as exc:
+                                    default_image_gen = None
+                                    default_image_gen_error = str(exc)
 
-                        if passed:
-                            break
+                            if default_image_gen is None:
+                                raise RuntimeError(
+                                    default_image_gen_error or "生图后端未配置或不可用"
+                                )
 
-                        if attempt < retries_limit:
-                            guidance = (
-                                feedback.strip()
-                                or "请强化主体贴合度、修复人物五官与肢体结构并提升构图电影感"
-                            )
-                            current_prompt = f"{base_prompt}，修正要求：{guidance}"
+                            if ref_abs is not None and hasattr(
+                                default_image_gen, "generate_with_reference"
+                            ):
+                                pil_img, attempt_used_ref = (
+                                    default_image_gen.generate_with_reference(
+                                        current_prompt,
+                                        reference_image=ref_abs,
+                                    )
+                                )
+                            else:
+                                pil_img = default_image_gen.generate(current_prompt)
+                                attempt_used_ref = False
+
+                            if not isinstance(pil_img, Image.Image):
+                                raise RuntimeError(
+                                    f"生图后端未返回 PIL.Image（得到 {type(pil_img).__name__}）"
+                                )
+                            produced_path = _atomic_save_png_from_image(pil_img, cand_path)
                     except Exception as exc:
+                        gen_failed_reason = str(exc)
                         log.warning(
-                            "分镜 shot_id=%d d1 视觉质检异常（保留已生成图片）: %s",
+                            "分镜 shot_id=%d 第 %d 次生图失败: %s",
                             shot.shot_id,
+                            attempt + 1,
                             exc,
                         )
-                        if best_img_path is None:
-                            best_img_path = produced_path
-                            best_prompt = current_prompt
-                            best_qc_feedback = f"d1 质检跳过：{exc}"
                         break
-                else:
-                    best_img_path = produced_path
-                    best_prompt = current_prompt
-                    break
 
-            final_img_path = storyboard_shot_image_path(
-                novel_path, chapter_num, shot.shot_id
-            )
-            if best_img_path is not None:
-                _atomic_copy_as_png(best_img_path, final_img_path)
-                shot.image_path = str(final_img_path)
-                shot.visual_prompt = best_prompt
-                if best_qc_score is not None:
-                    shot.qc_score = best_qc_score
-                    shot.qc_passed = best_qc_passed
-                shot.qc_feedback = best_qc_feedback
-                images_generated += 1
-                qc_retries_total += shot_retries
-                if shot.qc_passed is True:
-                    qc_passed_count += 1
-            else:
-                # 优雅降级：渲染高质感暗色电影分镜卡，保证无人值守永不崩溃
-                card_tmp = tmp_dir / f"fallback_shot_{shot.shot_id:02d}.png"
-                _render_placeholder_card(shot, card_tmp)
-                _atomic_copy_as_png(card_tmp, final_img_path)
-                shot.image_path = str(final_img_path)
-                shot.qc_score = None
-                shot.qc_passed = None
-                shot.qc_feedback = (
-                    f"生图降级电影分镜卡（原因：{gen_failed_reason or '后端未配置'}）"
+                    # d1-2B 视觉质检 + 失败自动修正 Prompt 重试
+                    if gate is not None:
+                        try:
+                            qc = evaluate_frame_with_d1(
+                                produced_path,
+                                current_prompt,
+                                decision_gate=gate,
+                            )
+                            score = float(qc["score"])
+                            passed = bool(qc["passed"])
+                            feedback = str(qc.get("feedback") or "")
+
+                            is_better = (
+                                best_img_path is None
+                                or (passed and best_qc_passed is not True)
+                                or (
+                                    (passed == bool(best_qc_passed))
+                                    and (best_qc_score is None or score > best_qc_score)
+                                )
+                            )
+                            if is_better:
+                                best_img_path = produced_path
+                                best_qc_score = score
+                                best_qc_passed = passed
+                                best_qc_feedback = feedback
+                                best_prompt = current_prompt
+                                best_used_ref = attempt_used_ref
+
+                            if passed:
+                                break
+
+                            if attempt < retries_limit:
+                                guidance = (
+                                    feedback.strip()
+                                    or "请强化主体贴合度、修复人物五官与肢体结构并提升构图电影感"
+                                )
+                                current_prompt = f"{base_prompt}，修正要求：{guidance}"
+                        except Exception as exc:
+                            log.warning(
+                                "分镜 shot_id=%d d1 视觉质检异常（保留已生成图片）: %s",
+                                shot.shot_id,
+                                exc,
+                            )
+                            if best_img_path is None:
+                                best_img_path = produced_path
+                                best_prompt = current_prompt
+                                best_used_ref = attempt_used_ref
+                                best_qc_feedback = f"d1 质检跳过：{exc}"
+                            break
+                    else:
+                        best_img_path = produced_path
+                        best_prompt = current_prompt
+                        best_used_ref = attempt_used_ref
+                        break
+
+                final_img_path = storyboard_shot_image_path(
+                    novel_path, chapter_num, shot.shot_id
                 )
-                image_fallback_shots.append(shot.shot_id)
-                warnings.append(
-                    f"第 {shot.shot_id} 镜生图降级为内置电影分镜卡：{gen_failed_reason or '后端不可用'}"
-                )
+                if best_img_path is not None:
+                    _atomic_copy_as_png(best_img_path, final_img_path)
+                    shot.image_path = str(final_img_path)
+                    shot.visual_prompt = best_prompt
+                    shot.used_reference_image = ref_rel if best_used_ref else None
+                    shot.reference_character = ref_char if best_used_ref else None
+                    if best_used_ref:
+                        reference_guided_shots += 1
+                    if best_qc_score is not None:
+                        shot.qc_score = best_qc_score
+                        shot.qc_passed = best_qc_passed
+                    shot.qc_feedback = best_qc_feedback
+                    images_generated += 1
+                    qc_retries_total += shot_retries
+                    if shot.qc_passed is True:
+                        qc_passed_count += 1
+                else:
+                    # 优雅降级：渲染高质感暗色电影分镜卡，保证无人值守永不崩溃
+                    card_tmp = tmp_dir / f"fallback_shot_{shot.shot_id:02d}.png"
+                    _render_placeholder_card(shot, card_tmp)
+                    _atomic_copy_as_png(card_tmp, final_img_path)
+                    shot.image_path = str(final_img_path)
+                    shot.used_reference_image = None
+                    shot.reference_character = None
+                    shot.qc_score = None
+                    shot.qc_passed = None
+                    shot.qc_feedback = (
+                        f"生图降级电影分镜卡（原因：{gen_failed_reason or '后端未配置'}）"
+                    )
+                    image_fallback_shots.append(shot.shot_id)
+                    warnings.append(
+                        f"第 {shot.shot_id} 镜生图降级为内置电影分镜卡：{gen_failed_reason or '后端不可用'}"
+                    )
 
     save_storyboard(novel_path, sb)
     _report(
@@ -481,6 +516,7 @@ def auto_produce_chapter_storyboard(
         "chapter_number": chapter_num,
         "shot_count": len(sb.shots),
         "images_generated": images_generated,
+        "reference_guided_shots": reference_guided_shots,
         "qc_retries_total": qc_retries_total,
         "qc_passed_count": qc_passed_count,
         "image_fallback_count": len(image_fallback_shots),

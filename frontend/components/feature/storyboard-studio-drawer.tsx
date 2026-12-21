@@ -49,7 +49,10 @@ export interface CharacterAnchorItem {
   name: string;
   description: string;
   role?: string;
+  reference_image?: string | null;
 }
+
+export type CharacterVisualAnchor = CharacterAnchorItem;
 
 export interface StoryboardShot {
   shot_id: string | number;
@@ -74,6 +77,8 @@ export interface StoryboardShot {
   qc_score?: number | null;
   qc_feedback?: string | null;
   qc_passed?: boolean | null;
+  used_reference_image?: string | null;
+  reference_character?: string | null;
   characters?: string[];
   [key: string]: unknown;
 }
@@ -199,6 +204,13 @@ function resolveMediaUrl(url: string | null | undefined, ts?: number): string {
   return `${full}${sep}t=${ts}`;
 }
 
+function buildAssetMediaUrl(novelId: string, relPath: string): string {
+  if (!relPath) return "";
+  if (/^https?:\/\//i.test(relPath)) return relPath;
+  if (relPath.startsWith("/api/")) return `${API_BASE}${relPath}`;
+  return `${API_BASE}/api/novels/${encodeURIComponent(novelId)}/asset-bible/media?path=${encodeURIComponent(relPath)}`;
+}
+
 function formatDurationSec(sec?: number): string {
   if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return "--";
   if (sec < 60) return `${sec.toFixed(1)} 秒`;
@@ -299,11 +311,15 @@ function normalizeCharacterAnchors(
           entry.prompt ??
           ""
       ).trim();
+      const refRaw = entry.reference_image ?? null;
+      const refImage =
+        typeof refRaw === "string" && refRaw.trim() ? refRaw.trim() : null;
       if (!name && !desc) continue;
       items.push({
         name: name || "未命名角色",
         description: desc || "已锁定角色外貌特征",
         role: entry.role ? String(entry.role) : undefined,
+        reference_image: refImage,
       });
     }
     return items;
@@ -325,10 +341,14 @@ function normalizeCharacterAnchors(
             val.prompt ??
             ""
         ).trim();
+        const refRaw = val.reference_image ?? null;
+        const refImage =
+          typeof refRaw === "string" && refRaw.trim() ? refRaw.trim() : null;
         items.push({
           name,
           description: desc || "已锁定角色外貌特征",
           role: val.role ? String(val.role) : undefined,
+          reference_image: refImage,
         });
       }
     }
@@ -1131,6 +1151,8 @@ export function StoryboardStudioDrawer({
         qc_score?: number;
         qc_feedback?: string;
         qc_passed?: boolean;
+        used_reference_image?: string | null;
+        reference_character?: string | null;
       };
       if (
         controller.signal.aborted ||
@@ -1144,6 +1166,8 @@ export function StoryboardStudioDrawer({
         qc_score: json.qc_score,
         qc_feedback: json.qc_feedback,
         qc_passed: json.qc_passed,
+        used_reference_image: json.used_reference_image,
+        reference_character: json.reference_character,
       };
 
       setStoryboard((prev) => {
@@ -1866,18 +1890,36 @@ export function StoryboardStudioDrawer({
                       key={anchor.name}
                       className="rounded-xl border border-slate-200/80 bg-paper/40 p-3 text-xs"
                     >
-                      <div className="flex items-center gap-1.5 font-semibold text-ink">
-                        <Lock className="h-3 w-3 text-accent" />
-                        <span>{anchor.name}</span>
-                        {anchor.role && (
-                          <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-normal text-slate-500 ring-1 ring-slate-200">
-                            {anchor.role}
-                          </span>
+                      <div className="flex items-start gap-3">
+                        {anchor.reference_image && (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={buildAssetMediaUrl(novelId, anchor.reference_image)}
+                            alt={`${anchor.name} 定妆参考图`}
+                            className="h-14 w-11 shrink-0 rounded-lg object-cover ring-1 ring-emerald-300/80"
+                          />
                         )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-ink">
+                            <Lock className="h-3 w-3 shrink-0 text-accent" />
+                            <span>{anchor.name}</span>
+                            {anchor.role && (
+                              <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-normal text-slate-500 ring-1 ring-slate-200">
+                                {anchor.role}
+                              </span>
+                            )}
+                            {anchor.reference_image && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                                <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-600" />
+                                参考图已锁定 · 跨镜不换脸
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 leading-relaxed text-slate-600">
+                            {anchor.description}
+                          </p>
+                        </div>
                       </div>
-                      <p className="mt-1 leading-relaxed text-slate-600">
-                        {anchor.description}
-                      </p>
                     </div>
                   ))}
                 </div>
@@ -1887,8 +1929,20 @@ export function StoryboardStudioDrawer({
                     <div
                       key={anchor.name}
                       title={anchor.description}
-                      className="inline-flex max-w-[260px] shrink-0 items-center gap-1.5 rounded-full border border-slate-200 bg-shell/60 px-3 py-1 text-xs"
+                      className={`inline-flex max-w-[260px] shrink-0 items-center gap-1.5 rounded-full border bg-shell/60 py-1 text-xs ${
+                        anchor.reference_image
+                          ? "border-emerald-200 pl-1.5 pr-3"
+                          : "border-slate-200 px-3"
+                      }`}
                     >
+                      {anchor.reference_image && (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={buildAssetMediaUrl(novelId, anchor.reference_image)}
+                          alt={`${anchor.name} 定妆参考图`}
+                          className="h-5 w-5 shrink-0 rounded-full object-cover ring-1 ring-emerald-400"
+                        />
+                      )}
                       <span className="shrink-0 whitespace-nowrap font-semibold text-ink">
                         {anchor.name}
                       </span>
@@ -1957,6 +2011,10 @@ export function StoryboardStudioDrawer({
                   typeof shot.qc_passed === "boolean"
                     ? shot.qc_passed
                     : hasQc && (shot.qc_score as number) >= 7;
+                const usedRefImage =
+                  typeof shot.used_reference_image === "string"
+                    ? shot.used_reference_image.trim()
+                    : "";
 
                 return (
                   <article
@@ -2088,6 +2146,22 @@ export function StoryboardStudioDrawer({
                                   <ShieldAlert className="h-3.5 w-3.5" />
                                 )}
                                 d1-2B 视觉质检 {formatQcScore(shot.qc_score as number)}/10
+                              </span>
+                            )}
+                            {usedRefImage && (
+                              <span
+                                title={`已注入参考图：${usedRefImage}`}
+                                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 py-0.5 pl-1 pr-2.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200"
+                              >
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                  src={buildAssetMediaUrl(novelId, usedRefImage)}
+                                  alt={shot.reference_character || "角色定妆"}
+                                  className="h-4 w-4 shrink-0 rounded-sm object-cover ring-1 ring-emerald-300"
+                                />
+                                <span>
+                                  参考图一致 · {shot.reference_character || "角色定妆"}
+                                </span>
                               </span>
                             )}
                           </div>

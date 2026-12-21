@@ -6,11 +6,11 @@ import logging
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
-from src.api.helpers import get_workspace, validate_id
+from src.api.helpers import extract_api_keys, get_workspace, validate_id
 from src.novel.services.asset_bible import (
     MEDIA_TYPE_BY_EXT,
     IPAssetBible,
@@ -23,8 +23,10 @@ from src.novel.services.asset_bible import (
     sync_from_workshops,
     sync_voices_to_asset_bible,
 )
+from src.novel.services.character_portrait import generate_character_portrait
 from src.novel.services.ip_bundle_exporter import build_ip_delivery_bundle
 from src.tts.audio_drama import AVAILABLE_ZH_VOICES
+from src.utils.api_keys import clear_thread_keys, get_thread_keys, set_thread_keys
 
 log = logging.getLogger("api.asset_bible")
 
@@ -47,6 +49,16 @@ class AssignStillRequest(BaseModel):
     rel_path: str
     target: Literal["cover", "protagonist", "world", "highlight", "character"]
     character_name: Optional[str] = None
+
+
+class GeneratePortraitRequest(BaseModel):
+    """角色定妆立绘生成参数。"""
+
+    style: Optional[str] = None
+    appearance_prompt: Optional[str] = None
+    max_qc_retries: int = Field(default=2, ge=0, le=3)
+    use_decision_gate: bool = True
+    allow_offline_card: bool = True
 
 
 class ExportBundleRequest(BaseModel):
@@ -204,6 +216,58 @@ def assign_still_endpoint(
     return {
         "status": "ok",
         "asset_bible": bible.model_dump(),
+        "stills": stills,
+        "stats": stats,
+    }
+
+
+@router.post("/{novel_id}/asset-bible/characters/{character_name}/generate-portrait")
+def generate_character_portrait_endpoint(
+    novel_id: str,
+    character_name: str,
+    request: Request,
+    req: Optional[GeneratePortraitRequest] = Body(default=None),
+):
+    """一键生成角色定妆立绘并自动锁定绑定至统一 IP 资产圣经。"""
+    novel_dir = _novel_dir(novel_id)
+    body = req or GeneratePortraitRequest()
+    keys = extract_api_keys(request)
+    prev_keys = get_thread_keys()
+
+    if keys:
+        merged_keys = dict(prev_keys)
+        merged_keys.update(keys)
+        set_thread_keys(merged_keys)
+
+    try:
+        result = generate_character_portrait(
+            novel_dir,
+            character_name,
+            style=body.style,
+            appearance_prompt=body.appearance_prompt,
+            max_qc_retries=body.max_qc_retries,
+            use_decision_gate=body.use_decision_gate,
+            allow_offline_card=body.allow_offline_card,
+        )
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        if keys:
+            if prev_keys:
+                set_thread_keys(prev_keys)
+            else:
+                clear_thread_keys()
+
+    updated_bible = load_or_init_asset_bible(novel_dir, persist_if_new=False)
+    stills = list_novel_stills(novel_dir, novel_id)
+    stats = compute_asset_bible_stats(updated_bible, stills)
+    return {
+        **result,
+        "asset_bible": updated_bible.model_dump(),
         "stills": stills,
         "stats": stats,
     }

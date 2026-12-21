@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v4.0-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v4.1-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -36,6 +36,10 @@
 - **Phase 4 三段式工具层** — `propose / accept / regenerate` 覆盖 9 类实体，MCP / CLI / `agent_chat` 三层共享 `NovelToolFacade`
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
+
+### 视觉一致性上限突破：角色定妆照 & 真·参考图图生图（v4.1） `NEW`
+- **角色定妆照一键生成（`src/novel/services/character_portrait.py`）** — 在「资产圣经」角色卡点击「一键生成定妆照」，自动走 `d1-2B` 视觉质检（防崩脸/多手/乱码，不通过自动修正重绘；无生图 Key 自动降级 768×1024 电影感立绘定妆卡），通过后自动锁定为角色 `reference_image` 并同步入剧照池
+- **真·参考图图生图跨镜不换脸（`src/imagegen/` + `novel_to_storyboard.py` + `storyboard_auto_producer.py`）** — `ImageGenerator.generate_with_reference()` 支持 SiliconFlow / 阿里云万相携带 base64 角色参考图生图（模型不支持 I2I 时自动平滑回退文生图）；漫剧逐镜重绘与全自动出片自动解析出场角色定妆图注入并标注「参考图一致」溯源徽章，全部生图开销自动计入 `/analytics` 效能看板
 
 ### 产品化与开箱即用（v4.0） `NEW`
 - **一键启动 & Docker Compose 编排（`start.sh` + `docker-compose.yml`）** — 本地执行 `./start.sh` 单命令自动识别 `.venv`/Node 并拉起前后端（`Ctrl+C` 干净回收全部子进程）；容器部署执行 `cp .env.example .env && docker compose up -d` 即刻就绪

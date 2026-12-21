@@ -18,6 +18,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Sparkles,
+  Camera,
   Users,
   MapPin,
   ShieldCheck,
@@ -110,6 +111,29 @@ interface AssetBibleApiResponse {
     visuals_updated?: number;
     stills_filled?: number;
   };
+}
+
+interface GeneratePortraitResponse {
+  status?: string;
+  character_name?: string;
+  rel_path?: string;
+  url?: string;
+  generation_mode?: "imagegen" | "offline_card" | string;
+  attempts?: number;
+  qc_score?: number | null;
+  qc_passed?: boolean | null;
+  qc_feedback?: string;
+  asset_bible?: IPAssetBible;
+  stills?: ProjectStill[];
+  stats?: AssetBibleStats;
+}
+
+interface PortraitFeedback {
+  mode: string;
+  qcScore: number | null;
+  qcPassed: boolean | null;
+  qcFeedback?: string;
+  attempts?: number;
 }
 
 interface BatchAudioDramaQueueResponse {
@@ -343,11 +367,29 @@ async function extractErrorDetail(res: Response): Promise<string> {
   return `请求失败 (HTTP ${res.status})`;
 }
 
-function buildMediaUrl(novelId: string, pathOrUrl: string): string {
+function buildMediaUrl(
+  novelId: string,
+  pathOrUrl: string,
+  cacheBust?: number
+): string {
   if (!pathOrUrl) return "";
-  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
-  if (pathOrUrl.startsWith("/api/")) return `${API_BASE}${pathOrUrl}`;
-  return `${API_BASE}/api/novels/${encodeURIComponent(novelId)}/asset-bible/media?path=${encodeURIComponent(pathOrUrl)}`;
+  let base = "";
+  if (/^https?:\/\//i.test(pathOrUrl)) {
+    base = pathOrUrl;
+  } else if (pathOrUrl.startsWith("/api/")) {
+    base = `${API_BASE}${pathOrUrl}`;
+  } else {
+    base = `${API_BASE}/api/novels/${encodeURIComponent(novelId)}/asset-bible/media?path=${encodeURIComponent(pathOrUrl)}`;
+  }
+  if (typeof cacheBust === "number") {
+    const sep = base.includes("?") ? "&" : "?";
+    return `${base}${sep}t=${cacheBust}`;
+  }
+  return base;
+}
+
+function formatPortraitScore(score: number): string {
+  return Number.isInteger(score) ? String(score) : score.toFixed(1);
 }
 
 function formatFileSize(bytes?: number): string {
@@ -423,6 +465,9 @@ export function AssetBiblePanel({
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [assigningKey, setAssigningKey] = useState<string | null>(null);
+  const [generatingPortraitChar, setGeneratingPortraitChar] = useState<string | null>(null);
+  const [portraitBust, setPortraitBust] = useState<Record<string, number>>({});
+  const [portraitFeedback, setPortraitFeedback] = useState<Record<string, PortraitFeedback>>({});
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -452,6 +497,7 @@ export function AssetBiblePanel({
 
   const loadAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
+  const portraitAbortRef = useRef<AbortController | null>(null);
   const batchAbortRef = useRef<AbortController | null>(null);
   const batchPollTimerRef = useRef<number | null>(null);
   const batchRunSeqRef = useRef<number>(0);
@@ -481,6 +527,8 @@ export function AssetBiblePanel({
     loadAbortRef.current = null;
     actionAbortRef.current?.abort();
     actionAbortRef.current = null;
+    portraitAbortRef.current?.abort();
+    portraitAbortRef.current = null;
     bundleAbortRef.current?.abort();
     bundleAbortRef.current = null;
   }, [stopBatchAudioPolling]);
@@ -568,6 +616,9 @@ export function AssetBiblePanel({
     setBible(null);
     setStills([]);
     setServerStats(null);
+    setGeneratingPortraitChar(null);
+    setPortraitBust({});
+    setPortraitFeedback({});
     setDirty(false);
     setError(null);
     setNotice(null);
@@ -764,6 +815,7 @@ export function AssetBiblePanel({
         highlight: "P8 精彩试读剧照",
       };
       if (target === "character" && characterName) {
+        setPortraitBust((prev) => ({ ...prev, [characterName]: Date.now() }));
         setNotice(`已将剧照绑定为角色「${characterName}」的定妆参考图。`);
       } else if (target !== "character") {
         setNotice(`已将剧照设为「${labelMap[target]}」，生成 IP 路演 PPT 时将自动嵌入。`);
@@ -779,6 +831,165 @@ export function AssetBiblePanel({
       }
       if (mountedRef.current && activeNovelIdRef.current === reqNovelId) {
         setAssigningKey(null);
+      }
+    }
+  };
+
+  const handleGeneratePortrait = async (ch: CharacterAsset) => {
+    const charName = ch.name?.trim();
+    if (!bible || !charName) return;
+    const reqNovelId = novelId;
+    portraitAbortRef.current?.abort();
+    const controller = new AbortController();
+    portraitAbortRef.current = controller;
+
+    setGeneratingPortraitChar(ch.name);
+    setError(null);
+    setNotice(null);
+    try {
+      const payload: Record<string, unknown> = {
+        max_qc_retries: 2,
+        use_decision_gate: true,
+        allow_offline_card: true,
+      };
+      if (bible.visual_style.trim()) {
+        payload.style = bible.visual_style.trim();
+      }
+      if (ch.appearance_prompt.trim()) {
+        payload.appearance_prompt = ch.appearance_prompt.trim();
+      }
+
+      const res = await fetch(
+        `${basePath}/characters/${encodeURIComponent(ch.name)}/generate-portrait`,
+        {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            ...getStoredApiKeysHeader(),
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as GeneratePortraitResponse;
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeNovelIdRef.current !== reqNovelId
+      ) {
+        return;
+      }
+
+      const targetName = json.character_name || ch.name;
+      if (dirty && json.asset_bible) {
+        const normalizedServer = normalizeBible(json.asset_bible, reqNovelId);
+        const serverChar = normalizedServer.characters.find(
+          (c) => c.name === targetName
+        );
+        setBible((prev) => {
+          if (!prev) return normalizedServer;
+          return {
+            ...prev,
+            characters: prev.characters.map((c) =>
+              c.name === targetName
+                ? {
+                    ...c,
+                    reference_image:
+                      json.rel_path ||
+                      serverChar?.reference_image ||
+                      c.reference_image,
+                    locked: serverChar ? serverChar.locked : c.locked,
+                  }
+                : c
+            ),
+            hero_stills: {
+              cover_image:
+                prev.hero_stills.cover_image ??
+                normalizedServer.hero_stills.cover_image,
+              protagonist_image:
+                prev.hero_stills.protagonist_image ??
+                normalizedServer.hero_stills.protagonist_image,
+              world_image:
+                prev.hero_stills.world_image ??
+                normalizedServer.hero_stills.world_image,
+              highlight_image:
+                prev.hero_stills.highlight_image ??
+                normalizedServer.hero_stills.highlight_image,
+            },
+            updated_at: normalizedServer.updated_at || prev.updated_at,
+          };
+        });
+        if (Array.isArray(json.stills)) setStills(json.stills);
+        if (json.stats) setServerStats(json.stats);
+      } else if (json.asset_bible) {
+        applyPayload(
+          {
+            status: json.status,
+            asset_bible: json.asset_bible,
+            stills: json.stills,
+            stats: json.stats,
+          },
+          reqNovelId
+        );
+      } else {
+        if (Array.isArray(json.stills)) setStills(json.stills);
+        if (json.stats) setServerStats(json.stats);
+      }
+
+      const bustTs = Date.now();
+      setPortraitBust((prev) => ({
+        ...prev,
+        [ch.name]: bustTs,
+        [targetName]: bustTs,
+      }));
+
+      const mode = json.generation_mode || "imagegen";
+      const qcScore = typeof json.qc_score === "number" ? json.qc_score : null;
+      const qcPassed = typeof json.qc_passed === "boolean" ? json.qc_passed : null;
+      setPortraitFeedback((prev) => ({
+        ...prev,
+        [ch.name]: {
+          mode,
+          qcScore,
+          qcPassed,
+          qcFeedback: json.qc_feedback || "",
+          attempts: typeof json.attempts === "number" ? json.attempts : undefined,
+        },
+      }));
+
+      if (mode === "offline_card") {
+        setNotice(
+          `已为角色「${targetName}」生成离线定妆立绘卡并锁定参考图，漫剧生图将自动注入保持不换脸。`
+        );
+      } else if (qcScore !== null) {
+        const passText =
+          qcPassed === true ? " · 通过" : qcPassed === false ? " · 待优" : "";
+        setNotice(
+          `角色「${targetName}」定妆照生成完成（d1 质检 ${formatPortraitScore(qcScore)} 分${passText}），已锁定参考图并在漫剧生图时自动注入。`
+        );
+      } else {
+        setNotice(
+          `角色「${targetName}」定妆照生成完成并已锁定参考图，漫剧分镜生图将自动注入保持一致性。`
+        );
+      }
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (mountedRef.current && activeNovelIdRef.current === reqNovelId) {
+        setError(
+          e instanceof Error
+            ? `生成角色「${ch.name}」定妆照失败：${e.message}`
+            : `生成角色「${ch.name}」定妆照失败`
+        );
+      }
+    } finally {
+      if (portraitAbortRef.current === controller) {
+        portraitAbortRef.current = null;
+      }
+      if (mountedRef.current && activeNovelIdRef.current === reqNovelId) {
+        setGeneratingPortraitChar(null);
       }
     }
   };
@@ -1435,11 +1646,17 @@ export function AssetBiblePanel({
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 {bible.characters.map((ch, idx) => {
                   const portraitUrl = ch.reference_image
-                    ? buildMediaUrl(novelId, ch.reference_image)
+                    ? buildMediaUrl(
+                        novelId,
+                        ch.reference_image,
+                        portraitBust[ch.name] ?? 0
+                      )
                     : null;
                   const isBindingChar =
                     assigningKey !== null &&
                     assigningKey.startsWith(`character:${ch.name}:`);
+                  const isGeneratingPortrait = generatingPortraitChar === ch.name;
+                  const feedback = portraitFeedback[ch.name];
 
                   return (
                     <article
@@ -1454,7 +1671,7 @@ export function AssetBiblePanel({
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex min-w-0 items-start gap-3">
                           {portraitUrl ? (
-                            <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
+                            <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-xl border border-emerald-300/80 bg-slate-100 ring-1 ring-emerald-200/70">
                               {/* eslint-disable-next-line @next/next/no-img-element */}
                               <img
                                 src={portraitUrl}
@@ -1463,9 +1680,15 @@ export function AssetBiblePanel({
                               />
                               <button
                                 type="button"
-                                onClick={() =>
-                                  updateCharacter(idx, { reference_image: null })
-                                }
+                                onClick={() => {
+                                  updateCharacter(idx, { reference_image: null });
+                                  setPortraitFeedback((prev) => {
+                                    if (!(ch.name in prev)) return prev;
+                                    const next = { ...prev };
+                                    delete next[ch.name];
+                                    return next;
+                                  });
+                                }}
                                 title="清空定妆参考图"
                                 className="absolute right-0.5 top-0.5 rounded-md bg-black/60 p-0.5 text-white transition hover:bg-rose-600"
                               >
@@ -1494,6 +1717,50 @@ export function AssetBiblePanel({
                                 </span>
                               )}
                             </div>
+
+                            {(ch.reference_image || feedback) && (
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                {ch.reference_image && (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                                    <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-600" />
+                                    参考图已锁定 · 漫剧生图自动注入
+                                  </span>
+                                )}
+                                {feedback && (
+                                  <span
+                                    title={feedback.qcFeedback || undefined}
+                                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ${
+                                      feedback.mode === "offline_card"
+                                        ? "bg-indigo-50 text-indigo-700 ring-indigo-200"
+                                        : feedback.qcPassed === false
+                                          ? "bg-amber-50 text-amber-800 ring-amber-200"
+                                          : "bg-emerald-50 text-emerald-700 ring-emerald-200"
+                                    }`}
+                                  >
+                                    {feedback.mode === "offline_card" ? (
+                                      "离线定妆立绘卡已生成"
+                                    ) : feedback.qcScore !== null ? (
+                                      <>
+                                        {feedback.qcPassed === false ? (
+                                          <ShieldAlert className="h-3 w-3 shrink-0" />
+                                        ) : (
+                                          <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                        )}
+                                        d1 质检 {formatPortraitScore(feedback.qcScore)} 分
+                                        {feedback.qcPassed === true
+                                          ? " · 通过"
+                                          : feedback.qcPassed === false
+                                            ? " · 待优"
+                                            : ""}
+                                      </>
+                                    ) : (
+                                      "定妆照已生成"
+                                    )}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
                             {ch.reference_image && (
                               <p className="mt-1 truncate text-[10px] text-slate-400">
                                 定妆图：{ch.reference_image}
@@ -1502,24 +1769,56 @@ export function AssetBiblePanel({
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateCharacter(idx, { locked: !ch.locked })
-                          }
-                          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
-                            ch.locked
-                              ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 hover:bg-emerald-100"
-                              : "bg-slate-100 text-slate-500 ring-1 ring-slate-200 hover:bg-slate-200/70"
-                          }`}
-                        >
-                          {ch.locked ? (
-                            <Lock className="h-3 w-3" />
-                          ) : (
-                            <Unlock className="h-3 w-3" />
-                          )}
-                          {ch.locked ? "已锁定" : "未锁定"}
-                        </button>
+                        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleGeneratePortrait(ch)}
+                            disabled={
+                              !ch.name?.trim() ||
+                              generatingPortraitChar !== null ||
+                              saving ||
+                              syncing
+                            }
+                            title={
+                              ch.reference_image
+                                ? "使用当前视觉风格与外貌提示词重新生成定妆照"
+                                : "使用当前视觉风格与外貌提示词一键生成角色定妆照"
+                            }
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent/10 px-2.5 py-1 text-[11px] font-semibold text-accent ring-1 ring-accent/25 transition hover:bg-accent hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {isGeneratingPortrait ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : ch.reference_image ? (
+                              <Camera className="h-3 w-3" />
+                            ) : (
+                              <Sparkles className="h-3 w-3" />
+                            )}
+                            {isGeneratingPortrait
+                              ? "生成中..."
+                              : ch.reference_image
+                                ? "重绘定妆照"
+                                : "一键生成定妆照"}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateCharacter(idx, { locked: !ch.locked })
+                            }
+                            className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
+                              ch.locked
+                                ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 hover:bg-emerald-100"
+                                : "bg-slate-100 text-slate-500 ring-1 ring-slate-200 hover:bg-slate-200/70"
+                            }`}
+                          >
+                            {ch.locked ? (
+                              <Lock className="h-3 w-3" />
+                            ) : (
+                              <Unlock className="h-3 w-3" />
+                            )}
+                            {ch.locked ? "已锁定" : "未锁定"}
+                          </button>
+                        </div>
                       </div>
 
                       {/* Voice + Default Emotion */}

@@ -58,6 +58,8 @@ class StoryboardShot(BaseModel):
     motion_reason: str = ""
     duration_sec: float = 4.0
     image_path: str | None = None
+    used_reference_image: str | None = None
+    reference_character: str | None = None
     qc_score: float | None = None
     qc_passed: bool | None = None
     qc_feedback: str = ""
@@ -847,6 +849,73 @@ def generate_chapter_storyboard(
     return storyboard
 
 
+def resolve_shot_reference_image(
+    sb: ChapterStoryboard,
+    shot: StoryboardShot,
+    novel_dir: Path,
+) -> tuple[Path | None, str | None, str | None]:
+    """解析该镜出场角色的首张合法定妆参考图。
+
+    按 ``shot.characters_in_shot`` 顺序依次检查 ``sb.character_anchors``，若锚点尚无参考图
+    则回退读取 ``asset_bible.json`` 中对应锁定角色的 ``reference_image``。
+    所有候选路径均通过 ``resolve_safe_novel_asset_path(..., must_exist=True)`` 严格校验，
+    安全忽略路径穿越或缺失文件。返回 ``(abs_path, rel_path, char_name)``。
+    """
+    if not shot.characters_in_shot:
+        return None, None, None
+
+    novel_path = Path(novel_dir)
+    from src.novel.services.asset_bible import (
+        load_or_init_asset_bible,
+        resolve_safe_novel_asset_path,
+        to_novel_rel_path,
+    )
+
+    anchor_by_name = {a.name: a for a in (sb.character_anchors or []) if a.name}
+    bible_chars: dict[str, Any] | None = None
+
+    def _get_bible_chars() -> dict[str, Any]:
+        nonlocal bible_chars
+        if bible_chars is None:
+            bible_chars = {}
+            if (novel_path / "asset_bible.json").is_file():
+                try:
+                    bible = load_or_init_asset_bible(novel_path, persist_if_new=False)
+                    bible_chars = {c.name: c for c in bible.characters if c.name}
+                except Exception as exc:
+                    log.debug("解析资产圣经角色参考图跳过: %s", exc)
+        return bible_chars
+
+    for char_name in shot.characters_in_shot:
+        candidates: list[str] = []
+        anchor = anchor_by_name.get(char_name)
+        if anchor is not None and anchor.reference_image:
+            candidates.append(anchor.reference_image)
+
+        bc = _get_bible_chars().get(char_name)
+        if bc is not None and bc.locked and bc.reference_image:
+            if bc.reference_image not in candidates:
+                candidates.append(bc.reference_image)
+
+        for raw_ref in candidates:
+            try:
+                resolved = resolve_safe_novel_asset_path(
+                    raw_ref,
+                    novel_path,
+                    must_exist=True,
+                )
+            except (ValueError, FileNotFoundError):
+                continue
+            if resolved is not None:
+                try:
+                    rel_path = to_novel_rel_path(resolved, novel_path)
+                except ValueError:
+                    continue
+                return resolved, rel_path, char_name
+
+    return None, None, None
+
+
 def regenerate_shot_image(
     novel_dir: Path,
     chapter_num: int,
@@ -882,7 +951,24 @@ def regenerate_shot_image(
         cfg = load_config()
         gen = create_image_generator(cfg.get("imagegen", {}))
 
-    img = gen.generate(target_shot.visual_prompt)
+    ref_abs, ref_rel, ref_char = resolve_shot_reference_image(
+        storyboard,
+        target_shot,
+        novel_dir,
+    )
+
+    from src.utils.usage_tracker import usage_context
+
+    used_ref = False
+    with usage_context(project_id=storyboard.novel_id):
+        if ref_abs is not None and hasattr(gen, "generate_with_reference"):
+            img, used_ref = gen.generate_with_reference(
+                target_shot.visual_prompt,
+                reference_image=ref_abs,
+            )
+        else:
+            img = gen.generate(target_shot.visual_prompt)
+
     if not isinstance(img, Image.Image):
         raise RuntimeError(f"生图后端未返回有效的 PIL.Image 对象（得到 {type(img).__name__}）")
 
@@ -890,6 +976,8 @@ def regenerate_shot_image(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.convert("RGB").save(out_path, format="PNG")
     target_shot.image_path = str(out_path)
+    target_shot.used_reference_image = ref_rel if used_ref else None
+    target_shot.reference_character = ref_char if used_ref else None
 
     if run_d1_qc:
         gate = decision_gate if decision_gate is not None else load_default_decision_gate()
@@ -921,6 +1009,7 @@ __all__ = [
     "load_storyboard",
     "regenerate_shot_image",
     "resolve_safe_shot_image_path",
+    "resolve_shot_reference_image",
     "save_storyboard",
     "storyboard_json_path",
     "storyboard_script_path",
