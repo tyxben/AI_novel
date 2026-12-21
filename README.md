@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v4.1-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v4.2-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -36,6 +36,10 @@
 - **Phase 4 三段式工具层** — `propose / accept / regenerate` 覆盖 9 类实体，MCP / CLI / `agent_chat` 三层共享 `NovelToolFacade`
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
+
+### 出版级 EPUB3 电子书 & 平台宣发/合规预检套件（v4.2） `NEW`
+- **零重依赖标准 EPUB3 生成器（`src/novel/services/epub_exporter.py`）** — 纯 Python 生成严格符合 EPUB 3.0 规范（兼容 EPUB2 `toc.ncx`）的电子书，自动嵌入「资产圣经」封面原画、书名页、人物志与全本目录，支持微信读书 / Apple Books / Kindle 直接试读，并同步打入 `.zip` IP 交付包
+- **合规预检 & 4 大平台爆款宣发工坊（`src/novel/services/publishing_kit.py` + `src/api/publishing_routes.py`）** — 小说工作台全宽「发布宣发」Tab 一站集成：5 类网文敏感词 + 自定义词合规预检、番茄 / 起点 / 晋江 / 小红书 4 平台书名/简介/钩子章名/推文文案一键包装，以及融合资产圣经原画的 **1080×1440 (3:4) 高清推文封面卡** 直出下载
 
 ### 视觉一致性上限突破：角色定妆照 & 真·参考图图生图（v4.1） `NEW`
 - **角色定妆照一键生成（`src/novel/services/character_portrait.py`）** — 在「资产圣经」角色卡点击「一键生成定妆照」，自动走 `d1-2B` 视觉质检（防崩脸/多手/乱码，不通过自动修正重绘；无生图 Key 自动降级 768×1024 电影感立绘定妆卡），通过后自动锁定为角色 `reference_image` 并同步入剧照池

@@ -31,6 +31,7 @@ from src.novel.services.asset_bible import (
     load_or_init_asset_bible,
     resolve_safe_novel_asset_path,
 )
+from src.novel.services.epub_exporter import build_novel_epub
 from src.ppt.novel_ip_deck import generate_novel_ip_deck
 
 log = logging.getLogger("novel.ip_bundle_exporter")
@@ -387,6 +388,20 @@ def build_ip_delivery_bundle(
                     md_content.encode("utf-8"),
                     section="novel",
                 )
+                if chapters:
+                    try:
+                        epub_res = build_novel_epub(novel_root)
+                        raw_epub = epub_res.get("epub_path")
+                        if raw_epub:
+                            _write_file(
+                                zf,
+                                Path(raw_epub),
+                                novel_root,
+                                f"01_novel/{safe_title}.epub",
+                                section="novel",
+                            )
+                    except Exception as exc:
+                        log.warning("自动打包 EPUB 电子书失败（非致命）: %s", exc)
 
             # --------------------------------------------------------------
             # 02_asset_bible/
