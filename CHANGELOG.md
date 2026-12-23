@@ -1,5 +1,40 @@
 # 更新日志
 
+## [4.2.0] - 2026-12-23
+
+> 从 `v2.1.0` 跨越两代架构演进，完整打通「**写（Writers' Room）→ 检（主编体检）→ 演（广播剧 + 推文漫剧）→ 售（带原画 IP PPT）→ 发（EPUB3 + 平台宣发）**」全链路。
+
+### 核心新特性
+
+- **Writers' Room 条件状态图 + 自然活人语感（v3.0）**
+  - 真 LangGraph 条件状态图：`chapter_planner → writer → line_editor → post_writer → reviewer → review_triage → state_writeback`，审稿不过图内回流零废稿污染，`ProjectUnitOfWork` 单点原子提交
+  - 0.1ms `detect_ai_minimalist_tics` 嗅探器 + `LineEditor` 专职去口语化与反 AI 极简否定排比腔
+- **System One 原生决策大脑 · `LiquidAI/d1-2B`（v3.0）**
+  - 原生接入 `LocalD1DecisionBackend`（1.92B，128K 上下文，Apple Silicon MPS 毫秒级单次前向多问并发）与标准 `/v1/systemone` HTTP 后端（Ollama `clef-flash` / Jev API）
+  - 贯通写前桥段查重、精修门控、整章预检、中等缺陷路由、里程碑抗否定陷阱、角色生死复检与 Agent Chat 意图路由；设置页提供硬件探测、一键启用与 4 题实时自检
+- **多角色广播剧、推文漫剧成片 & IP 路演 PPT 三大衍生工坊（v3.1–v3.2）**
+  - **多角色广播剧**（`src/tts/audio_drama.py`）：章节自动切分说话人 + 6 情绪韵律，8 组中文神经音色与 FFmpeg/WAV 混音，支持整卷后台批量合成
+  - **9:16 推文漫剧工作台 & 全自动出片**（`src/video/novel_to_storyboard.py` / `storyboard_renderer.py` / `storyboard_auto_producer.py`）：角色定妆锚点、动静成本路由、`d1-2B` 免费视觉质检打回重绘、多角色配音与竖屏 SRT 一键直出 H.264/AAC MP4
+  - **小说一键生成 10 页 IP 路演 `.pptx`**（`src/ppt/novel_ip_deck.py` + `d1_layout_qc.py`）：4 套商业主题、Pillow 等比无变形裁切嵌入精选原画、`d1-2B` 排版与反 AI 空话质检
+- **统一「IP 资产圣经」& 完整 IP 交付包（v3.3–v3.4）**
+  - 项目级 `asset_bible.json` 跨工坊锁定全局画风、角色音色、外貌定妆提示词、场景锚点与 4 个 PPT 原画槽位；支持一键导出含小说全本/EPUB3/资产圣经/广播剧/漫剧/路演 PPT 的标准 `.zip` IP 交付包
+- **主编体检台：128K 整卷体检 & 黄金三章 A/B 精修（v3.4）**
+  - `volume_health_audit.py` + 纯 SVG 交互式情绪张力 & 章末钩子双折线图、配角掉线预警、亡者复活/设定矛盾告警与未兑现伏笔债务
+  - `golden_three_polish.py` 第 1–3 章五维诊断 + 强冲突/高沉浸 A/B 双版本同标准评分对比，采纳前自动生成 `.bak.json` 原稿备份
+- **产品化与开箱即用（v4.0）**
+  - 一键启动脚本 `start.sh` + 双端 `Dockerfile` + `docker-compose.yml` + `.env.example`
+  - 创作台首页 3 步首次使用引导向导 + `/analytics` 成本与 `d1-2B` 省钱效能仪表盘（SQLite 持久化追踪 LLM/生图/d1-2B 耗时与费用）
+- **视觉一致性上限突破：角色定妆照 & 真·参考图图生图（v4.1）**
+  - 资产圣经角色卡一键生成定妆照（`d1-2B` 视觉质检重绘 + 离线立绘卡兜底）；`ImageGenerator.generate_with_reference()` 支持 SiliconFlow / 阿里云万相携带 base64 角色参考图跨镜生图（不支持时自动平滑降级）
+- **出版级 EPUB3 电子书 & 4 平台宣发/合规预检套件（v4.2）**
+  - 纯 Python 零重依赖标准 EPUB 3.0 生成器（自动嵌入资产圣经封面图与「人物志」）；5 类网文敏感词预检、番茄/起点/晋江/小红书 4 平台爆款包装、1080×1440 (3:4) 高清推文封面卡直出
+
+### 安全与稳定性修复
+
+- 修复全链路路径穿越、SSRF、命令注入、任意远程代码模型加载、MPS 推理线程并发竞争等 12 项 P0 风险
+- 升级前端 `next` 至 `15.5.31` 并通过 `npm audit fix` 修复 `CVE-2026-75604` 及传递依赖漏洞（fixes #4）
+- 历史任务表兼容已退役任务类型、测试期隔离 `usage.db`、GitHub 仓库启用 Dependabot 安全告警与自动更新
+
 ## [2.1.0] - 2026-08-18
 
 ### 安全与稳定性修复（全量代码审查后）
