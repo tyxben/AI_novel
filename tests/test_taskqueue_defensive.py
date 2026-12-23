@@ -17,16 +17,14 @@ from __future__ import annotations
 import json
 import os
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, call
 
 import pytest
 from fastapi.testclient import TestClient
 
-from src.task_queue.models import TaskType, TaskStatus, TaskRecord
-from src.task_queue.workers import run_task, _ALLOWED_ENV_KEYS, TaskCancelled
+from src.task_queue.models import TaskType, TaskStatus
+from src.task_queue.workers import run_task, _ALLOWED_ENV_KEYS
 from src.api.helpers import extract_api_keys, configure_task_queue, set_workspace
 from src.utils.api_keys import get_api_key, get_thread_keys
 

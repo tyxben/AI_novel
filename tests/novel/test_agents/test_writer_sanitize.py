@@ -36,7 +36,7 @@ class TestSanitizeChapterText:
 
     def test_empty_input(self):
         assert _sanitize_chapter_text("") == ""
-        assert _sanitize_chapter_text(None) == None or _sanitize_chapter_text(None) == ""
+        assert _sanitize_chapter_text(None) is None or _sanitize_chapter_text(None) == ""
 
     def test_no_system_content_unchanged(self):
         text = "林辰拔出长剑，朝山下走去。月光洒在剑刃上。"

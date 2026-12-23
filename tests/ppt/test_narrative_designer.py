@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from src.llm.llm_client import LLMResponse
-from src.ppt.models import NarrativeStructure, NarrativeSection, PageRole, Scenario
+from src.ppt.models import NarrativeStructure, PageRole, Scenario
 from src.ppt.narrative_designer import NarrativeDesigner
 
 
@@ -169,7 +167,7 @@ class TestDesign:
         ])
 
         materials = [{"type": "text", "content": "Q1 销售额 1000万"}]
-        result = designer.design(topic="Q1汇报", materials=materials)
+        designer.design(topic="Q1汇报", materials=materials)
 
         # 验证 LLM 被调用时包含材料信息
         call_args = designer._llm.chat.call_args

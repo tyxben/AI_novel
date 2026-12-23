@@ -12,7 +12,6 @@ from src.ppt.content_extractor import (
     ContentExtractor,
     _MAX_BLOCKS,
     _MAX_INPUT_CHARS,
-    _MIN_BLOCKS,
 )
 from src.ppt.models import ContentBlock, ContentMap
 

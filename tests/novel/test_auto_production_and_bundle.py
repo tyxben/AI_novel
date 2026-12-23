@@ -39,7 +39,7 @@ from src.novel.services.asset_bible import (
 )
 from src.novel.services.ip_bundle_exporter import build_ip_delivery_bundle
 from src.task_queue.db import TaskDB
-from src.task_queue.models import TaskStatus, TaskType
+from src.task_queue.models import TaskType
 from src.task_queue.workers import TaskCancelled, _dispatch
 from src.tts.audio_drama import DramaLine
 from src.video.novel_to_storyboard import load_storyboard

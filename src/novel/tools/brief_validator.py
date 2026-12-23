@@ -13,7 +13,6 @@ import json
 import logging
 from typing import Any
 
-from src.novel.models.validation import BriefFulfillmentReport, BriefItemResult
 from src.novel.utils import extract_json_from_llm
 
 log = logging.getLogger("novel.tools")

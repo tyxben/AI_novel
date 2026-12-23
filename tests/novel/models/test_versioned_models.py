@@ -4,13 +4,10 @@ import pytest
 from pydantic import ValidationError
 
 from src.novel.models.character import (
-    Appearance,
-    CharacterArc,
     CharacterProfile,
-    Personality,
 )
 from src.novel.models.novel import ChapterOutline
-from src.novel.models.world import PowerLevel, PowerSystem, WorldSetting
+from src.novel.models.world import WorldSetting
 
 
 # ---------------------------------------------------------------------------

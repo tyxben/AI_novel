@@ -25,7 +25,6 @@ from typing import Any
 
 from src.novel.services.decision_gate import (
     detect_ai_minimalist_tics,
-    extract_ending_slice,
 )
 from src.novel.services.volume_health_audit import (
     atomic_write_json,

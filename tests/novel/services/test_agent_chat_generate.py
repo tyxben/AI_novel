@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from pathlib import Path
 
 from src.novel.services.agent_chat import AgentToolExecutor, TOOLS
@@ -40,7 +39,7 @@ class TestGenerateChaptersExecution:
     @patch("src.novel.services.agent_chat.AgentToolExecutor._tool_generate_chapters")
     def test_execute_dispatches_to_generate_chapters(self, mock_method):
         mock_method.return_value = {"success": True}
-        result = self.executor.execute("generate_chapters", {"num_chapters": 2})
+        self.executor.execute("generate_chapters", {"num_chapters": 2})
         mock_method.assert_called_once_with(num_chapters=2)
 
     @patch("src.novel.pipeline.NovelPipeline.generate_chapters")

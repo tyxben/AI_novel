@@ -9,10 +9,8 @@ Covers:
 """
 
 import json
-import time
 from dataclasses import dataclass
-from pathlib import Path
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 

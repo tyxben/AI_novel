@@ -12,14 +12,11 @@ Covers:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
-import pytest
 
 from src.llm.llm_client import LLMResponse
 from src.novel.agents.writer import Writer, _MAX_CONTINUATIONS
-from src.novel.models.chapter import Scene
 from src.novel.models.character import CharacterProfile
 from src.novel.models.novel import ChapterOutline
 from src.novel.models.world import WorldSetting

@@ -1,6 +1,5 @@
 """OutlineEditor 单元测试 — 章节大纲的增/改"""
 
-import copy
 
 import pytest
 
@@ -206,7 +205,6 @@ class TestAddChapterOutline:
     def test_add_chapter_outline_sorted_by_number(self, editor):
         novel_data = _novel_data_with_outline()
         # Insert chapter 0 — should be sorted to front
-        data = _new_chapter_outline_data(0)
         # chapter_number must be >= 1 per model constraint, use 1
         # Actually let's insert at number 4, confirm it sorts
         change = {

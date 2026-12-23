@@ -3,7 +3,6 @@ import json
 from dataclasses import dataclass
 from unittest.mock import MagicMock
 
-import pytest
 
 from src.novel.models.refinement import ProofreadingIssue, ProofreadingIssueType
 from src.novel.services.proofreader import Proofreader

@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from .db import TaskDB
-from .routes import SubmitRequest, register_task_routes
+from .routes import register_task_routes
 from .workers import run_task
 
 MAX_WORKERS = int(os.environ.get("TASK_QUEUE_WORKERS", "3"))

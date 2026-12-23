@@ -23,7 +23,6 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from src.llm.llm_client import LLMResponse
 from src.novel.agents.reviewer import Reviewer

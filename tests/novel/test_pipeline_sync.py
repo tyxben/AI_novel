@@ -12,7 +12,6 @@ from __future__ import annotations
 import copy
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from src.novel.pipeline import NovelPipeline
 
@@ -336,7 +335,7 @@ class TestApplyFeedbackRefresh:
         with patch.object(NovelPipeline, "_load_checkpoint", return_value=checkpoint), \
              patch("src.llm.llm_client.create_llm_client", return_value=mock_llm), \
              patch.object(FeedbackAnalyzer, "analyze", side_effect=fake_analyze):
-            result = pipe.apply_feedback(
+            pipe.apply_feedback(
                 project_path="/tmp/test_ws/novels/novel_001",
                 feedback_text="Bob should appear more",
                 chapter_number=1,

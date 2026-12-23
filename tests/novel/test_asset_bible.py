@@ -24,21 +24,15 @@ from src.api.audio_drama_routes import router as audio_drama_router
 from src.api.ppt_routes import router as ppt_router
 from src.api.storyboard_routes import router as storyboard_router
 from src.novel.services.asset_bible import (
-    IPAssetBible,
     SceneAssetEntry,
-    assign_still_to_slot,
     get_global_voice_map,
-    list_novel_stills,
     load_or_init_asset_bible,
     resolve_deck_hero_images,
     resolve_safe_novel_asset_path,
     save_asset_bible,
-    sync_from_workshops,
-    sync_voices_to_asset_bible,
     to_novel_rel_path,
 )
 from src.ppt.novel_ip_deck import generate_novel_ip_deck
-from src.tts.audio_drama import DramaLine
 from src.video.novel_to_storyboard import generate_chapter_storyboard
 
 

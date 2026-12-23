@@ -10,11 +10,9 @@ Verifies:
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import patch
 
 import pytest
 
@@ -199,8 +197,6 @@ class TestOutlinePrecheck:
         project_path = str(Path(tmp_workspace) / "novels" / novel_id)
         fill_calls = []
 
-        original_fill = pipeline._fill_placeholder_outline
-
         def tracking_fill(st, ch_outline, ch_num):
             fill_calls.append(ch_num)
             # Simulate a successful fill
@@ -323,7 +319,7 @@ class TestOutlinePrecheck:
         with patch(_NODES_PATCH_TARGET, return_value=_get_mock_nodes()):
             with patch("src.novel.agents.graph._LANGGRAPH_AVAILABLE", False):
                 with patch.object(pipeline, "_fill_placeholder_outline", side_effect=failing_fill):
-                    result = pipeline.generate_chapters(
+                    pipeline.generate_chapters(
                         project_path, start_chapter=1, end_chapter=3, silent=True,
                     )
 

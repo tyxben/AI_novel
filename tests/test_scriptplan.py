@@ -1,6 +1,5 @@
 """Tests for src/scriptplan/ module"""
 import json
-import pytest
 from unittest.mock import MagicMock
 
 from src.scriptplan.models import (
@@ -141,7 +140,7 @@ class TestIdeaPlanner:
         }))
 
         planner = IdeaPlanner(mock_llm)
-        idea = planner.plan("测试", target_duration=60)
+        planner.plan("测试", target_duration=60)
         mock_llm.chat.assert_called_once()
         # 确认 prompt 中包含目标时长
         call_args = mock_llm.chat.call_args
@@ -331,7 +330,7 @@ class TestDirectorPipeline:
         """初始化应创建工作目录"""
         from src.director_pipeline import DirectorPipeline
         ws = tmp_path / "test_workspace"
-        pipeline = DirectorPipeline(
+        DirectorPipeline(
             workspace=str(ws),
             config={"llm": {}, "tts": {}, "imagegen": {"backend": "together"}, "video": {"resolution": [1080, 1920]}},
         )

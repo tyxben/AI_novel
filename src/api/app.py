@@ -21,7 +21,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.task_queue.db import TaskDB
-from src.task_queue.routes import SubmitRequest, register_task_routes
+from src.task_queue.routes import register_task_routes
 from src.task_queue.workers import run_task
 from src.api.helpers import configure_task_queue
 

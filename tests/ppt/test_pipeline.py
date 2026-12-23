@@ -25,7 +25,6 @@ from src.ppt.models import (
     SlideContent,
     SlideDesign,
     SlideOutline,
-    SlideSpec,
     Tone,
 )
 from src.ppt.pipeline import PPTPipeline, _STAGE_ORDER

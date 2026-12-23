@@ -8,9 +8,7 @@ Covers:
 """
 
 import asyncio
-import concurrent.futures
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, PropertyMock
 

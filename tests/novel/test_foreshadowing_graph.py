@@ -3,15 +3,12 @@ ForeshadowingService, and ContinuityService integration."""
 
 from __future__ import annotations
 
-import json
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from src.novel.models.foreshadowing import (
-    DetailEntry,
-    Foreshadowing,
     ForeshadowingEdge,
     ForeshadowingStatus,
 )

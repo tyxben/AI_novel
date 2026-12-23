@@ -19,7 +19,7 @@ from src.api import helpers as api_helpers
 from src.api.audio_drama_routes import router as audio_drama_router
 from src.novel.agents.runtime import ChapterRuntime
 from src.novel.agents.state_writeback import state_writeback_node
-from src.novel.services.agent_chat import _run_agent_chat_inner, run_agent_chat
+from src.novel.services.agent_chat import run_agent_chat
 from src.novel.services.decision_gate import CharacterStateCheck, ChoiceDecision
 from src.tts.audio_drama import (
     AVAILABLE_ZH_VOICES,
@@ -113,8 +113,8 @@ class TestAudioDramaEngine:
         assert script.chapter_number == 2
         assert script.title == "雨夜对峙"
 
-        narrations = [l for l in script.lines if l.kind == "narration"]
-        dialogues = [l for l in script.lines if l.kind == "dialogue"]
+        narrations = [line for line in script.lines if line.kind == "narration"]
+        dialogues = [line for line in script.lines if line.kind == "dialogue"]
         assert len(narrations) >= 4
         assert len(dialogues) == 4
 
@@ -171,7 +171,7 @@ class TestAudioDramaEngine:
         assert "旁白" in calls[0][1]
         assert "沈砚" in calls[0][1]
 
-        dialogues = [l for l in script.lines if l.kind == "dialogue"]
+        dialogues = [line for line in script.lines if line.kind == "dialogue"]
         assert dialogues[0].speaker == "苏清禾"
         assert dialogues[0].emotion == "excited"
         assert dialogues[0].confidence == pytest.approx(0.94)

@@ -8,7 +8,7 @@ NOTE: ``ForeshadowingTool`` 已随 architecture-rework-2026 Phase 0 删除，
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 

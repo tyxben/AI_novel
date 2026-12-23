@@ -58,7 +58,6 @@ from src.novel.models.chapter_handoff import (
     ChapterHandoff,
     StoryBeat,
 )
-from src.novel.models.character import CharacterProfile
 from src.novel.models.novel import ChapterOutline
 from src.novel.services.prev_tail_summarizer import (
     has_long_verbatim_overlap,

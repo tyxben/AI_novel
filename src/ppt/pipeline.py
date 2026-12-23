@@ -26,7 +26,6 @@ from src.ppt.models import (
     DocumentAnalysis,
     EditableOutline,
     ImageRequest,
-    NarrativeStructure,
     PresentationPlan,
     SlideContent,
     SlideDesign,

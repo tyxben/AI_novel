@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import json
 
-from tests.novel.conftest import FakeLLMResponse, make_llm_client, make_outline_dict
+from tests.novel.conftest import make_llm_client, make_outline_dict
 
 
 # ---------------------------------------------------------------------------

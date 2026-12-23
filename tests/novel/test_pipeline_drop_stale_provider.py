@@ -8,7 +8,6 @@ on every LLM call. We now strip the stale fields up front.
 
 from __future__ import annotations
 
-import pytest
 
 from src.novel.pipeline import NovelPipeline
 

@@ -10,13 +10,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from src.llm.llm_client import LLMResponse
-from src.novel.agents.writer import Writer, writer_node, _ANTI_AI_FLAVOR
+from src.novel.agents.writer import Writer, writer_node
 from src.novel.models.chapter import Chapter, Scene
 from src.novel.models.character import (
     Appearance,

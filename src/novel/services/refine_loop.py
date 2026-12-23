@@ -16,16 +16,16 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable
+from typing import Callable, Iterable
 
 from src.novel.agents.reviewer import Reviewer
 from src.novel.models.critique_result import CritiqueResult
-
-# Backwards-compat alias: older call sites imported ChapterCritic from here.
-ChapterCritic = Reviewer
 from src.novel.models.refine_report import RefineReport
 from src.novel.services.chapter_verifier import ChapterVerifier, VerifyReport
 from src.novel.utils.chapter_sanitizer import sanitize_chapter
+
+# Backwards-compat alias: older call sites imported ChapterCritic from here.
+ChapterCritic = Reviewer
 
 log = logging.getLogger("novel.refine_loop")
 

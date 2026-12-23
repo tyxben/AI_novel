@@ -12,9 +12,8 @@ Verifies:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock
 
-import pytest
 
 from src.novel.agents.writer import (
     Writer,
@@ -417,7 +416,7 @@ class TestUsageRecording:
 
         writer.enable_prompt_registry(mock_registry, novel_id="novel_xyz")
 
-        scene = writer.generate_scene(
+        writer.generate_scene(
             scene_plan=_make_scene_plan(),
             chapter_outline=_make_outline(chapter_number=5),
             characters=[_make_character()],

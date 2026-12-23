@@ -24,7 +24,6 @@ from src.ppt.models import (
 from src.ppt.presentation_planner import (
     PresentationPlanner,
     _DEFAULT_NARRATIVE_ARC,
-    _DEFAULT_SLIDES,
     _MAX_PAGES_DEFAULT,
 )
 

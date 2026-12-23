@@ -537,7 +537,7 @@ class TestApplyFeedback:
         pipeline, novel_id, project_path = self._setup_project(
             tmp_path, num_chapters=3
         )
-        fm = pipeline._get_file_manager()
+        pipeline._get_file_manager()
 
         # Delete chapter 2's text file to simulate missing chapter
         ch2_path = (

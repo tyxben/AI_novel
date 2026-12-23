@@ -10,7 +10,6 @@ facto contract tests for the wrappers.
 
 from __future__ import annotations
 
-import pytest
 
 from src.novel.models.character import (
     Appearance,

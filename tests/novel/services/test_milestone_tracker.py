@@ -12,7 +12,6 @@ Covers:
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 from unittest.mock import MagicMock
 
 import pytest
@@ -574,7 +573,7 @@ class TestVolumeSettlementMilestones:
         ]
         nd = _make_novel_data(milestones=ms)
         vs = VolumeSettlement(db=None, outline=nd.get("outline", {}))
-        report = vs.settle_volume_milestones(volume_number=1, novel_data=nd)
+        vs.settle_volume_milestones(volume_number=1, novel_data=nd)
 
         vol = nd["outline"]["volumes"][0]
         assert "settlement_report" in vol

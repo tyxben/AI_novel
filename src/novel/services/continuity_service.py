@@ -549,7 +549,6 @@ class ContinuityService:
                 continue
 
             # Check if the current chapter falls within or ahead of the arc range
-            arc_start = min(chapters_list) if chapters_list else 0
             arc_end = max(chapters_list) if chapters_list else 0
 
             if chapter_number > arc_end:

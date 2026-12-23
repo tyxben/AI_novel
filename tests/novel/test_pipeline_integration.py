@@ -11,14 +11,9 @@ Verifies:
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, patch
 
-import pytest
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +427,6 @@ class TestWriterContinuityBriefInjection:
         """generate_scene should inject continuity_brief into system_prompt."""
         from src.novel.agents.writer import Writer
         from src.novel.models.novel import ChapterOutline
-        from src.novel.models.character import CharacterProfile
         from src.novel.models.world import WorldSetting
 
         mock_llm = MagicMock()
@@ -450,7 +444,7 @@ class TestWriterContinuityBriefInjection:
             estimated_words=2500,
         )
 
-        scene = writer.generate_scene(
+        writer.generate_scene(
             scene_plan={"scene_number": 1, "target_words": 800, "goal": "开场"},
             chapter_outline=outline,
             characters=[],
@@ -524,7 +518,7 @@ class TestWriterContinuityBriefInjection:
         )
 
         with patch.object(writer, "generate_scene", wraps=writer.generate_scene) as mock_gen_scene:
-            chapter = writer.generate_chapter(
+            writer.generate_chapter(
                 chapter_outline=outline,
                 scene_plans=[{"scene_number": 1, "target_words": 800, "goal": "场景1"}],
                 characters=[],

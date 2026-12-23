@@ -7,9 +7,6 @@ All external dependencies (task queue, file system, LLM) are mocked.
 from __future__ import annotations
 
 import json
-import os
-import shutil
-import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1084,8 +1081,6 @@ class TestProjectEndpoints:
 
 class TestSettingsEndpoints:
     def test_get_settings(self, client, _workspace):
-        # Create a config.yaml
-        config_path = Path("config.yaml")
         # Settings routes use the project root config.yaml
         r = client.get("/api/settings")
         assert r.status_code == 200

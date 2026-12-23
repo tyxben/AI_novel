@@ -12,7 +12,6 @@ Covers:
 
 from __future__ import annotations
 
-import pytest
 
 from src.novel.tools.chapter_digest import create_digest
 

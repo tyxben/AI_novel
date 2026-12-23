@@ -13,9 +13,8 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, patch
 
-import pytest
 
 from src.novel.config import NovelConfig
 from src.novel.llm_utils import get_stage_llm_config, _STAGE_KEYS

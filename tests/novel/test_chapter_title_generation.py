@@ -12,7 +12,6 @@ Covers Bug 2 fix:
 
 from __future__ import annotations
 
-import pytest
 
 from src.novel.pipeline import _extract_title_from_text, _sanitize_title
 

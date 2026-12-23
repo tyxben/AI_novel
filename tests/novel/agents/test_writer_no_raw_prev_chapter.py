@@ -14,11 +14,6 @@ import pytest
 from src.llm.llm_client import LLMResponse
 from src.novel.agents.writer import Writer, writer_node
 from src.novel.models.chapter import Chapter, Scene
-from src.novel.models.character import (
-    Appearance,
-    CharacterProfile,
-    Personality,
-)
 from src.novel.models.novel import ChapterOutline
 from src.novel.models.world import WorldSetting
 

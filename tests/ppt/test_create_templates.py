@@ -7,23 +7,17 @@ import tempfile
 
 import pytest
 from pptx import Presentation
-from pptx.util import Inches
 
 from src.ppt.create_templates import (
     LAYOUT_BLANK,
     LAYOUT_CLOSING,
     LAYOUT_COMPARISON,
     LAYOUT_DATA_HIGHLIGHT,
-    LAYOUT_FULL_IMAGE,
-    LAYOUT_IMG_LEFT_TEXT_RIGHT,
     LAYOUT_QUOTE,
     LAYOUT_SECTION,
-    LAYOUT_TEXT_LEFT_IMG_RIGHT,
-    LAYOUT_THREE_COLUMNS,
     LAYOUT_TITLE,
     SLIDE_HEIGHT,
     SLIDE_WIDTH,
-    TEMPLATES_DIR,
     THEMES,
     TemplateTheme,
     create_all_templates,

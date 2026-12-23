@@ -12,13 +12,11 @@ Covers:
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -993,7 +991,7 @@ class TestGenerateVolumeOutline:
             if "已成功批" in rec.message and "(1, 30)" in rec.message
         ]
         assert partial_logs, (
-            f"M1 partial recovery 日志应记录 succeeded_batches=[(1,30)]；实际:\n"
+            "M1 partial recovery 日志应记录 succeeded_batches=[(1,30)]；实际:\n"
             + "\n".join(rec.message for rec in caplog.records)
         )
 
@@ -1169,7 +1167,7 @@ class TestGenerateVolumeOutline:
             "polluted" in rec.message.lower() and "201" in rec.message
             for rec in caplog.records
         ), (
-            f"fallback 日志应记录 polluted outline.chapters max=201；实际:\n"
+            "fallback 日志应记录 polluted outline.chapters max=201；实际:\n"
             + "\n".join(rec.message for rec in caplog.records)
         )
 
@@ -1224,7 +1222,6 @@ class TestExtendOutline:
     def test_extends_outline_to_cover_target(self, mock_create_llm):
         """_extend_outline should add chapters until target_chapter is covered."""
         from src.novel.pipeline import NovelPipeline
-        from src.novel.config import load_novel_config
 
         outline = _make_long_outline_dict(30, 4)
         novel_id = self._create_project(outline)

@@ -20,7 +20,6 @@ import json
 from dataclasses import dataclass
 from unittest.mock import MagicMock
 
-import pytest
 
 from src.novel.agents.reviewer import (
     Reviewer,

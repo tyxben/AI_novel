@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any
 from src.novel.services.continuity_service import ContinuityService
 
 if TYPE_CHECKING:  # pragma: no cover
-    from src.novel.models.novel import Novel
     from src.novel.services.ledger_store import LedgerStore
 
 log = logging.getLogger("novel.services.brief_assembler")

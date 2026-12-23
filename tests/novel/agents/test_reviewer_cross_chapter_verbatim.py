@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-import pytest
 
 from src.llm.llm_client import LLMResponse
 from src.novel.agents.reviewer import (

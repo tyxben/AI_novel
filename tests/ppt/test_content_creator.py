@@ -13,20 +13,14 @@ from src.ppt.content_creator import (
     ContentCreator,
     _AI_REPLACEMENTS,
     _LIMIT_BULLET,
-    _LIMIT_TITLE,
 )
 from src.ppt.models import (
-    ColumnItem,
     ContentBlock,
     ContentMap,
     DeckType,
-    IconItem,
-    ImageStrategy,
     LayoutType,
     PageRole,
-    SlideContent,
     SlideOutline,
-    TimelineStep,
 )
 
 

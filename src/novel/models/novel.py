@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from src.novel.models.chapter import Chapter
+    from src.novel.models.character import CharacterProfile
+    from src.novel.models.memory import VolumeSnapshot
+    from src.novel.models.world import WorldSetting
 
 # ---------------------------------------------------------------------------
 # 章节类型 & 字数推算常量（Phase 1-B, DESIGN.md Part 1 / Part 6）

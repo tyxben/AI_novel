@@ -25,7 +25,6 @@ from src.tts.audio_drama import DramaLine
 from src.video.novel_to_storyboard import (
     ChapterStoryboard,
     StoryboardShot,
-    generate_chapter_storyboard,
     load_storyboard,
     save_storyboard,
 )

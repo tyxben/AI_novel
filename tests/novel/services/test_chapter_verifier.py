@@ -6,8 +6,6 @@ import pytest
 
 from src.novel.services.chapter_verifier import (
     ChapterVerifier,
-    Failure,
-    VerifyReport,
     _extract_keywords,
 )
 

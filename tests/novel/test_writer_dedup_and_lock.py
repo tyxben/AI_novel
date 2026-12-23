@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import pytest
 from unittest.mock import MagicMock
 
-from src.novel.agents.writer import Writer, _DEDUP_HARD_DELETE, _DEDUP_STRIP_OVERLAP
-from src.novel.models.chapter import Scene
+from src.novel.agents.writer import Writer
 from src.novel.models.character import (
     Appearance,
     CharacterArc,
@@ -387,7 +385,7 @@ class TestGenerateChapterIntegration:
         outline = _make_outline()
         world = _make_world()
 
-        scene = writer.generate_scene(
+        writer.generate_scene(
             scene_plan={
                 "scene_number": 1,
                 "target_words": 800,

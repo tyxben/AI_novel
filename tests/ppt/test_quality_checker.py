@@ -1,13 +1,10 @@
 """Tests for src/ppt/quality_checker.py"""
 
-import pytest
 
 from src.ppt.models import (
     ColorScheme,
-    DecorationSpec,
     FontSpec,
     LayoutType,
-    QualityReport,
     SlideContent,
     SlideDesign,
     SlideSpec,

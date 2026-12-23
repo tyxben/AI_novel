@@ -25,8 +25,8 @@ from src.novel.models.novel import ChapterOutline
 from src.novel.models.world import WorldSetting
 from src.novel.templates.style_presets import default_style_for_genre, get_style
 from src.novel.tools.writer_postprocess import (
-    DEDUP_HARD_DELETE as _DEDUP_HARD_DELETE,
-    DEDUP_STRIP_OVERLAP as _DEDUP_STRIP_OVERLAP,
+    DEDUP_HARD_DELETE as _DEDUP_HARD_DELETE,  # noqa: F401
+    DEDUP_STRIP_OVERLAP as _DEDUP_STRIP_OVERLAP,  # noqa: F401
     SYSTEM_UI_ALLOWLIST as _SYSTEM_UI_ALLOWLIST_NEW,
     SYSTEM_UI_PATTERNS as _SYSTEM_UI_PATTERNS_NEW,
     check_character_names as _module_check_character_names,
@@ -1463,7 +1463,6 @@ class Writer:
 
         将文本按句子切分，比较句子集合的重叠度。
         """
-        import re as _re
 
         def _split_sentences(text: str) -> set[str]:
             # 按句号、感叹号、问号分句，过滤短句（< 6 字）

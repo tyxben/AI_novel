@@ -94,7 +94,7 @@ class TestTierValueOrdering:
     """长篇档放宽方向 sanity check（窗口只增不减）。"""
 
     def test_long_windows_not_narrower_than_short(self):
-        s, l = ScaleProfile.short(), ScaleProfile.long()
+        s, lg = ScaleProfile.short(), ScaleProfile.long()
         for field in (
             "recent_window",
             "tail_excerpt_chars",
@@ -105,12 +105,12 @@ class TestTierValueOrdering:
             "previous_summary_window",
             "milestone_inject_max",
         ):
-            assert getattr(l, field) >= getattr(s, field), field
+            assert getattr(lg, field) >= getattr(s, field), field
 
     def test_medium_between_short_and_long(self):
-        s, m, l = ScaleProfile.short(), ScaleProfile.medium(), ScaleProfile.long()
-        assert s.entity_merge_interval <= m.entity_merge_interval <= l.entity_merge_interval
-        assert s.previous_summary_window <= m.previous_summary_window <= l.previous_summary_window
+        s, m, lg = ScaleProfile.short(), ScaleProfile.medium(), ScaleProfile.long()
+        assert s.entity_merge_interval <= m.entity_merge_interval <= lg.entity_merge_interval
+        assert s.previous_summary_window <= m.previous_summary_window <= lg.previous_summary_window
 
 
 class TestFromProjectDefensive:

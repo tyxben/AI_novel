@@ -1,6 +1,5 @@
 """CharacterEditor 单元测试 — 增删改角色"""
 
-import copy
 
 import pytest
 

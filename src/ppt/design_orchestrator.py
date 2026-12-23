@@ -3,16 +3,10 @@
 from __future__ import annotations
 
 import logging
-import random
-import re
-from typing import Any
 
-from src.agents.utils import extract_json_obj
 from src.llm import LLMClient, create_llm_client
 from src.ppt.models import (
-    ColorScheme,
     DecorationSpec,
-    FontSpec,
     ImageOrientation,
     ImageRequest,
     LayoutType,

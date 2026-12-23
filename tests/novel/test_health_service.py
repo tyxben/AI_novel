@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -106,9 +106,7 @@ def _make_structured_db(
         db.get_all_entities.return_value = []
 
     # Mock transaction context manager for character_states query
-    import sqlite3
     from contextlib import contextmanager
-    from unittest.mock import PropertyMock
 
     rows = character_state_rows or []
 

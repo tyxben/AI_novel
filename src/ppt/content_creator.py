@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from typing import Any
@@ -13,13 +12,11 @@ from src.ppt.models import (
     ColumnItem,
     ContentBlock,
     ContentMap,
-    DocumentAnalysis,
     IconItem,
     LayoutType,
     SlideContent,
     SlideOutline,
     TimelineStep,
-    Tone,
 )
 
 try:
@@ -474,7 +471,6 @@ class ContentCreator:
 
         # Add page-specific constraints from SlideOutline
         page_constraints = ""
-        page_role = getattr(outline, "page_role", None)
         page_goal = getattr(outline, "page_goal", "")
         must_include = getattr(outline, "must_include", [])
         forbidden = getattr(outline, "forbidden_content", [])

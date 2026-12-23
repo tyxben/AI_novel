@@ -5,7 +5,6 @@ import logging
 import re
 from src.llm.llm_client import LLMClient
 from src.scriptplan.models import (
-    AssetType,
     MotionType,
     ScriptSegment,
     SegmentPurpose,

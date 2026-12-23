@@ -189,7 +189,7 @@ class ArtDirectorAgent:
         decisions.append(make_decision(
             "ArtDirector",
             f"video_seg{index}",
-            f"视频片段生成完成",
+            "视频片段生成完成",
             f"prompt: {video_prompt[:80]}...",
             data={"image_as_first_frame": first_frame is not None},
         ))

@@ -2,7 +2,6 @@
 
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from src.ppt.document_rewriter import DocumentRewriter
 
@@ -182,7 +181,6 @@ class TestPipelineIntegration:
         self, mock_analyzer_cls, mock_create_llm
     ):
         """不适合的文档触发改写。"""
-        from unittest.mock import PropertyMock
         from src.ppt.pipeline import PPTPipeline
 
         # 构造一个代码占比很高的文档
@@ -199,7 +197,7 @@ class TestPipelineIntegration:
         mock_llm.chat.return_value = _make_llm_response(rewritten)
         mock_create_llm.return_value = mock_llm
 
-        pipeline = PPTPipeline(workspace="/tmp/test_ppt_rw", config={})
+        PPTPipeline(workspace="/tmp/test_ppt_rw", config={})
 
         # 只测试 rewrite 阶段的逻辑
         from src.ppt.document_analyzer import check_ppt_suitability

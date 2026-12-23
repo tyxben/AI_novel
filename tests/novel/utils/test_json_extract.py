@@ -10,7 +10,6 @@ Covers both happy paths and edge/error cases:
 
 from __future__ import annotations
 
-import pytest
 
 from src.novel.utils.json_extract import extract_json_array, extract_json_obj
 

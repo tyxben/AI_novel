@@ -15,10 +15,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from src.novel.agents.state_writeback import (
     StateWriteback,
@@ -1292,7 +1290,6 @@ class TestStateWritebackNode:
         mock_create_llm.side_effect = RuntimeError("no LLM")
 
         state = _make_base_state()
-        original_lin = next(c for c in state["characters"] if c["name"] == "林辰")
         result = state_writeback_node(state)
 
         # State should be mutated (write_back modifies in place)

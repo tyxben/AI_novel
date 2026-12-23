@@ -147,7 +147,7 @@ def check_ppt_suitability(text: str) -> SuitabilityResult:
     cmd_count = len(_CMD_LINE.findall(text))
     url_count = len(_URL_LINE.findall(text))
     lines = text.split("\n")
-    non_empty_lines = [l for l in lines if l.strip()]
+    non_empty_lines = [line for line in lines if line.strip()]
     total_lines = max(len(non_empty_lines), 1)
 
     cmd_url_ratio = (cmd_count + url_count) / total_lines
@@ -167,9 +167,9 @@ def check_ppt_suitability(text: str) -> SuitabilityResult:
     prose = _CODE_FENCE.sub("", text)
     prose = _INLINE_CODE.sub("", prose)
     # 去掉纯符号行
-    prose_lines = [l.strip() for l in prose.split("\n") if l.strip()]
-    prose_lines = [l for l in prose_lines if len(l) > 10 and not l.startswith("```")]
-    prose_chars = sum(len(l) for l in prose_lines)
+    prose_lines = [line.strip() for line in prose.split("\n") if line.strip()]
+    prose_lines = [line for line in prose_lines if len(line) > 10 and not line.startswith("```")]
+    prose_chars = sum(len(line) for line in prose_lines)
 
     if prose_chars < 200:
         score -= 30
@@ -177,8 +177,8 @@ def check_ppt_suitability(text: str) -> SuitabilityResult:
 
     # 6. 纯变更日志 / diff 检查
     changelog_indicators = sum(
-        1 for l in non_empty_lines
-        if re.match(r"^\s*[-+✅❌•]|^\s*\d+\.", l)
+        1 for line in non_empty_lines
+        if re.match(r"^\s*[-+✅❌•]|^\s*\d+\.", line)
     )
     if changelog_indicators / total_lines > 0.5:
         score -= 15

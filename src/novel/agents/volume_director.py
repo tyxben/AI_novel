@@ -286,9 +286,6 @@ class VolumeDirector:
             start = existing_max + 1
             chapter_numbers = list(range(start, start + per_vol))
 
-        start_ch, end_ch = chapter_numbers[0], chapter_numbers[-1]
-        chapters_count = len(chapter_numbers)
-
         # ---- 构造 prompt ----
         prompt = self._build_propose_prompt(
             novel_data=novel_data,

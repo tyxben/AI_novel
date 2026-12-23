@@ -287,7 +287,7 @@ class TestGenerateHappyPath:
             _make_slides_json(10)
         )
         analysis = _make_analysis(estimated_pages=20)
-        slides = generator.generate("测试文本" * 100, analysis, max_pages=10)
+        generator.generate("测试文本" * 100, analysis, max_pages=10)
         # LLM 被请求生成 10 页（min(20, 10)）
         call_args = generator._mock_llm.chat.call_args
         user_msg = call_args[0][0][1]["content"]

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -10,7 +9,6 @@ import pytest
 from src.llm.llm_client import LLMResponse
 from src.ppt.design_orchestrator import (
     DesignOrchestrator,
-    _THEME_IMAGE_STYLE,
     _decoration_for_layout,
 )
 from src.ppt.models import (
@@ -21,7 +19,6 @@ from src.ppt.models import (
     ImageRequest,
     LayoutType,
     SlideContent,
-    SlideDesign,
     SlideOutline,
     ThemeConfig,
 )

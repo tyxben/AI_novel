@@ -17,7 +17,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 
 # ---------------------------------------------------------------------------
@@ -492,7 +491,7 @@ class TestMilestoneEnforcement:
             if _overdue_descs:
                 _enforce_text = (
                     "\n\n## 【强制里程碑约束 — 系统级，不可忽略】\n"
-                    f"以下里程碑已逾期，本章**必须**安排至少一个场景直接推进：\n"
+                    "以下里程碑已逾期，本章**必须**安排至少一个场景直接推进：\n"
                 )
                 for _od in _overdue_descs[:3]:
                     _enforce_text += f"  - {_od}\n"

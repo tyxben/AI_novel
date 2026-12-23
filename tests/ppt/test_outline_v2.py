@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from src.llm.llm_client import LLMResponse
 from src.ppt.models import (

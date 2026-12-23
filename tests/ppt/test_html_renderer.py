@@ -163,7 +163,7 @@ class TestRenderSingleSlide:
             title="Welcome Presentation",
             subtitle="An Amazing Subtitle",
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "Welcome Presentation" in html
@@ -176,7 +176,7 @@ class TestRenderSingleSlide:
             title="Key Points",
             bullets=["First point", "Second point", "Third point"],
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "Key Points" in html
@@ -190,7 +190,7 @@ class TestRenderSingleSlide:
             title="Part Two",
             subtitle="Advanced Topics",
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "Part Two" in html
@@ -203,7 +203,7 @@ class TestRenderSingleSlide:
             bullets=["Point A", "Point B"],
             image_path="/img/test.png",
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "Image Layout" in html
@@ -218,7 +218,7 @@ class TestRenderSingleSlide:
             body_text="Some descriptive text",
             image_path="/img/bg.jpg",
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "Overlay Title" in html
@@ -235,7 +235,7 @@ class TestRenderSingleSlide:
             title="Three Pillars",
             columns=cols,
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "Three Pillars" in html
@@ -250,7 +250,7 @@ class TestRenderSingleSlide:
             quote="The only way to do great work is to love what you do.",
             quote_author="Steve Jobs",
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "The only way to do great work" in html
@@ -264,7 +264,7 @@ class TestRenderSingleSlide:
             data_label="Year-over-Year Growth",
             data_description="Driven by international expansion.",
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "42%" in html
@@ -282,7 +282,7 @@ class TestRenderSingleSlide:
             title="Project Roadmap",
             steps=steps,
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "Project Roadmap" in html
@@ -301,7 +301,7 @@ class TestRenderSingleSlide:
             title="Our Features",
             icon_items=items,
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "Our Features" in html
@@ -317,7 +317,7 @@ class TestRenderSingleSlide:
             right_title="After",
             right_items=["Automated workflow", "Real-time insights"],
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "Before vs After" in html
@@ -333,7 +333,7 @@ class TestRenderSingleSlide:
             subtitle="Questions?",
             contact_info="email@example.com",
         )
-        output = renderer.render([slide], tmp_path / "test.html")
+        renderer.render([slide], tmp_path / "test.html")
         html = (tmp_path / "test.html").read_text(encoding="utf-8")
 
         assert "Thank You" in html
@@ -355,7 +355,7 @@ class TestRenderMultipleSlides:
             ),
             _make_slide(LayoutType.CLOSING, page=3, title="Slide Three"),
         ]
-        output = renderer.render(slides, tmp_path / "multi.html")
+        renderer.render(slides, tmp_path / "multi.html")
         html = (tmp_path / "multi.html").read_text(encoding="utf-8")
 
         assert "Slide One" in html
@@ -367,7 +367,7 @@ class TestRenderMultipleSlides:
 
     def test_render_empty_slides(self, renderer, tmp_path):
         """Rendering zero slides should produce a valid HTML doc."""
-        output = renderer.render([], tmp_path / "empty.html")
+        renderer.render([], tmp_path / "empty.html")
         html = (tmp_path / "empty.html").read_text(encoding="utf-8")
 
         assert "<!DOCTYPE html>" in html
@@ -456,7 +456,7 @@ class TestImageHandling:
             title="No Image Here",
             image_path=None,
         )
-        output = renderer.render([slide], tmp_path / "no_img.html")
+        renderer.render([slide], tmp_path / "no_img.html")
         html = (tmp_path / "no_img.html").read_text(encoding="utf-8")
 
         # Should have gradient placeholder, not an <img> tag
@@ -469,7 +469,7 @@ class TestImageHandling:
             title="With Image",
             image_path="/images/slide_1.png",
         )
-        output = renderer.render([slide], tmp_path / "with_img.html")
+        renderer.render([slide], tmp_path / "with_img.html")
         html = (tmp_path / "with_img.html").read_text(encoding="utf-8")
 
         assert "/images/slide_1.png" in html
@@ -481,7 +481,7 @@ class TestImageHandling:
             title="No Background",
             image_path=None,
         )
-        output = renderer.render([slide], tmp_path / "overlay_noimg.html")
+        renderer.render([slide], tmp_path / "overlay_noimg.html")
         html = (tmp_path / "overlay_noimg.html").read_text(encoding="utf-8")
 
         assert "No Background" in html
@@ -633,7 +633,7 @@ class TestAllLayoutTypes:
             assert lt in layout_slides, f"Missing test case for layout: {lt.value}"
 
         slides = list(layout_slides.values())
-        output = renderer.render(slides, tmp_path / "all_layouts.html")
+        renderer.render(slides, tmp_path / "all_layouts.html")
         html = (tmp_path / "all_layouts.html").read_text(encoding="utf-8")
 
         # All 12 slides should be present

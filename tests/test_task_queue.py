@@ -1,16 +1,12 @@
 """Tests for src/task_queue — db, workers, server, client."""
 
-import json
 import threading
-import time
-import tempfile
 from datetime import datetime, timedelta
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.task_queue.models import TaskType, TaskStatus, TaskRecord
+from src.task_queue.models import TaskType, TaskStatus
 from src.task_queue.db import TaskDB
 
 
@@ -202,8 +198,6 @@ class TestWorkers:
 
         task = db.create_task(TaskType.novel_create, {"genre": "玄幻", "theme": "修仙"})
         progress_values = []
-
-        original_run = None
 
         def mock_create(params, progress_cb):
             progress_cb(0.3, "世界观构建中...")

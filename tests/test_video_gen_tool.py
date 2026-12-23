@@ -8,7 +8,6 @@ import pytest
 
 from src.tools.video_gen_tool import VideoGenTool
 from src.agents.art_director import ArtDirectorAgent, art_director_node
-from src.agents.utils import make_decision
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +275,7 @@ class TestArtDirectorVideoGeneration:
         with patch.object(
             ArtDirectorAgent, "video_gen", new_callable=PropertyMock, return_value=mock_video_tool
         ):
-            result = art_director_node(state)
+            art_director_node(state)
 
         # 验证 video_gen.run 被调用时传入了图片路径
         assert mock_video_tool.run.call_count == 1

@@ -15,7 +15,6 @@ import json
 import time
 from pathlib import Path
 
-import pytest
 
 from src.novel.services.edit_service import NovelEditService
 
@@ -432,7 +431,7 @@ class TestRollbackDependencyCheck:
             },
         )
         assert r_add.status == "success"
-        new_id = r_add.new_value["character_id"]
+        assert "character_id" in r_add.new_value
 
         time.sleep(0.01)
         # 后续变更 -> 改的是 char_001，不是新增的 new_id

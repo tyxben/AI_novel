@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import tempfile
-from pathlib import Path
 
 import pytest
 
@@ -206,11 +205,11 @@ class TestThemeProperties:
 class TestEmptyThemesDir:
     def test_no_crash_with_missing_dir(self, tmp_path):
         """如果主题目录不存在，不应崩溃。"""
-        tm = ThemeManager()
+        ThemeManager()
         original_dir = ThemeManager.THEMES_DIR
         try:
             ThemeManager.THEMES_DIR = tmp_path / "nonexistent"
-            tm2 = ThemeManager()
+            ThemeManager()
             # 不会加载到任何主题，但不崩溃
             # （注意：tm2._themes 可能为空）
         finally:

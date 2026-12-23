@@ -1,8 +1,7 @@
 """Tests for narrative control tools in Agent Chat."""
 
 import json
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 

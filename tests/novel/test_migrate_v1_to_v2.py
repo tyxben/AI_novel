@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 
 from scripts.migrate_novel_v1_to_v2 import (
     MigrationStats,
@@ -189,7 +188,6 @@ class TestMigrateNovelSingle:
         migrate_novel(path)
 
         backup = path.with_name("novel.v1.json")
-        original_mtime = backup.stat().st_mtime
         original_content = _load(backup)
 
         # 修改主文件并再迁移一次（当前已是 v2，no-op 不会创建备份）

@@ -1,6 +1,5 @@
 """Comprehensive tests for QualityTracker."""
 
-import json
 
 import pytest
 

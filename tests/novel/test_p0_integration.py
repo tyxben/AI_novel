@@ -12,7 +12,6 @@ M4：连续章节的 brief 不应缓存失效。
 
 from __future__ import annotations
 
-import json
 from unittest.mock import MagicMock, patch
 
 import pytest

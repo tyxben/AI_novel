@@ -586,8 +586,6 @@ class AgentToolExecutor:
         }
 
     def _tool_search_chapters(self, keyword: str) -> dict:
-        from src.novel.storage.file_manager import FileManager
-        fm = FileManager(self.workspace)
         results = []
         chapters_dir = Path(self.workspace) / "novels" / self.novel_id / "chapters"
         if chapters_dir.exists():

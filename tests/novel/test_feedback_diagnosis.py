@@ -420,7 +420,7 @@ class TestLocateEvidence:
             usage=None,
         )
 
-        result = analyzer.locate_evidence(
+        analyzer.locate_evidence(
             diagnosis, sample_chapter_texts, chapter_number=2
         )
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 
-from src.agents.utils import extract_json_array, extract_json_obj
+from src.agents.utils import extract_json_array
 from src.llm.llm_client import LLMClient, create_llm_client
 from src.ppt.models import (
     ContentMap,
@@ -19,7 +19,6 @@ from src.ppt.models import (
     EditableSlide,
     ImageStrategy,
     LayoutType,
-    NarrativeSection,
     NarrativeStructure,
     PageRole,
     PresentationPlan,

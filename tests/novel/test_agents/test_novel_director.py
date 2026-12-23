@@ -10,7 +10,6 @@ Phase 3-B3 删除的测试（已迁到 test_project_architect.py）：
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 from unittest.mock import MagicMock
 
 from src.novel.agents.novel_director import NovelDirector, _make_decision

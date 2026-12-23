@@ -41,7 +41,6 @@ from src.video.novel_to_storyboard import (
     load_storyboard,
     regenerate_shot_image,
     resolve_shot_reference_image,
-    save_storyboard,
 )
 from src.video.storyboard_auto_producer import auto_produce_chapter_storyboard
 

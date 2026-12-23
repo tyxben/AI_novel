@@ -14,9 +14,8 @@ Covers:
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-import pytest
 
 from src.llm.llm_client import LLMResponse
 from src.novel.tools.brief_validator import BriefValidator
@@ -482,7 +481,7 @@ class TestTruncateLongChapter:
 
         mock_llm = _make_llm(llm_response)
         validator = BriefValidator(mock_llm)
-        result = validator.validate_chapter(short_chapter, _FULL_BRIEF, chapter_number=1)
+        validator.validate_chapter(short_chapter, _FULL_BRIEF, chapter_number=1)
 
         call_args = mock_llm.chat.call_args
         messages = call_args[0][0]

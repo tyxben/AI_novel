@@ -52,7 +52,7 @@ import json
 import random
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -254,7 +254,6 @@ class ScriptedFakeLLM:
         return random.Random(self._seed + chapter * 1009 + salt * 9176)
 
     def _chapter_outline_entry(self, ch: int) -> dict:
-        rng = self._chapter_seed_rng(ch)
         place = _PLACES[ch % len(_PLACES)]
         motif = _MOTIFS[(ch * 7 + 3) % len(_MOTIFS)]
         event = _EVENTS[ch % len(_EVENTS)]

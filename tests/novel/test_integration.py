@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -839,7 +838,6 @@ class TestLargeNovelSimulation:
                 target_words=100000,
             )
             project_path = result["workspace"]
-            novel_id = result["novel_id"]
 
             pipeline.generate_chapters(project_path, silent=True)
 

@@ -150,7 +150,7 @@ class TestGenerateImprovedBlock:
             scores=[5.0, 4.0],
             weaknesses_per_usage=[["weak dialogue"], ["poor pacing"]],
         )
-        result = optimizer.generate_improved_block("opt_meta")
+        optimizer.generate_improved_block("opt_meta")
 
         # Check metadata on the new block
         versions = registry.get_block_versions("opt_meta")

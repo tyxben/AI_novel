@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-from unittest.mock import MagicMock, patch, PropertyMock
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
+
+if TYPE_CHECKING:
+    from src.pipeline import Pipeline
 
 # ---------------------------------------------------------------------------
 # 被测模块
@@ -476,8 +479,8 @@ class TestPipelineMalformedInput:
         cfg_file.write_text(yaml.dump(cfg), encoding="utf-8")
 
         ws = tmp_path / "new_workspace"
-        p = Pipeline(input_file=input_file, config_path=cfg_file,
-                     workspace=ws)
+        Pipeline(input_file=input_file, config_path=cfg_file,
+                 workspace=ws)
 
         expected_dirs = [
             ws / "test" / "segments",

@@ -21,7 +21,6 @@ from src.novel.agents import graph as graph_mod
 from src.novel.agents.line_editor import LineEditor, line_editor_node
 from src.novel.agents.runtime import ChapterRuntime
 from src.novel.config import NovelConfig
-from src.novel.models.chapter_handoff import ChapterBeatSheet, ChapterHandoff, StoryBeat
 from src.novel.pipeline import NovelPipeline
 from src.novel.services.continuity_service import ContinuityService
 from src.novel.storage.unit_of_work import ProjectUnitOfWork
@@ -586,7 +585,7 @@ def test_uow_commit_chapter_is_idempotent_for_outline_issues_and_single_chapter_
         assert issues[0]["reason"] == "新问题"
 
     # 验证 pipeline 走 UoW 时每章只调一次 FileManager.save_chapter（无双写）
-    fake = install_fake_llm(ScriptedFakeLLM(), monkeypatch)
+    install_fake_llm(ScriptedFakeLLM(), monkeypatch)
     ws2 = tmp_path / "ws_single_write"
     ws2.mkdir()
     pipe = NovelPipeline(config=NovelConfig(), workspace=str(ws2))
@@ -937,7 +936,6 @@ def test_openai_backend_minimax_m4_reasoning_effort_and_ceiling(monkeypatch):
 
 def test_chapter_commit_extractor_retry_merges_and_isolates_normalize(monkeypatch):
     """P1-6: 重试时合并首次账本增量、二次失败回退首次结果、_normalize 异常与 RuntimeError 不触发二次调用。"""
-    import pytest
     from src.novel.services.chapter_commit_extractor import ChapterCommitExtractor
 
     class _SeqLLM:

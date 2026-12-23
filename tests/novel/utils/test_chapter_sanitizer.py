@@ -9,9 +9,8 @@ Cases include real bugs found in workspace/novels/novel_12e1c974:
 
 from __future__ import annotations
 
-import pytest
 
-from src.novel.utils.chapter_sanitizer import sanitize_chapter, SanitizeResult
+from src.novel.utils.chapter_sanitizer import sanitize_chapter
 
 
 class TestMarkdownHeader:

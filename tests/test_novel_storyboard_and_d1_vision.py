@@ -21,12 +21,10 @@ from src.video.d1_vision_qc import (
     route_shot_motion_with_d1,
 )
 from src.video.novel_to_storyboard import (
-    ChapterStoryboard,
     build_character_anchors,
     generate_chapter_storyboard,
     load_storyboard,
     regenerate_shot_image,
-    save_storyboard,
 )
 
 

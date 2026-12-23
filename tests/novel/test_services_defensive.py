@@ -14,10 +14,13 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+if TYPE_CHECKING:
+    from src.novel.services.agent_chat import AgentToolExecutor
 
 
 # ---------------------------------------------------------------------------
@@ -492,7 +495,6 @@ class TestNovelMemoryCloseWithoutSave:
 
     def test_close_without_save_clears_graph(self, tmp_path: Path) -> None:
         """Closing NovelMemory without save() should clear the graph."""
-        from src.novel.storage.knowledge_graph import KnowledgeGraph
         from src.novel.storage.novel_memory import NovelMemory
 
         memory = NovelMemory("test_close", str(tmp_path))
@@ -519,7 +521,6 @@ class TestNovelMemoryCloseWithoutSave:
 
     def test_save_then_close_persists_graph(self, tmp_path: Path) -> None:
         """Calling save() before close() should persist the graph."""
-        from src.novel.storage.knowledge_graph import KnowledgeGraph
         from src.novel.storage.novel_memory import NovelMemory
 
         memory = NovelMemory("test_persist", str(tmp_path))

@@ -32,28 +32,19 @@ jobs:
           pip install -e ".[web,ppt,mcp,agent,test]" "ruff==0.14.11"
 
       - name: Ruff
-        # 存量代码约 338 处 ruff 告警（src/ 63 + tests/ 275），
-        # 暂不阻断 CI，待后续清理后移除此行。
-        continue-on-error: true
+        # 全仓 0 告警严格必过门禁
         run: ruff check src/ tests/
 
       - name: Pytest
         # 排除烧钱/慢速 marker：integration(真实 API) / e2e(浏览器) /
         # llm_judge / real_run / regression(真实 LLM)。
         # conftest.py 默认也会跳过 llm_judge/real_run/regression（需 --run-real 开启）。
-        # 以下为存量失败用例（本地同样红），修复后请移除对应 deselect：
-        #   - TestNovelMemoryCloseWithoutSave (4 个): 依赖 chromadb + 运行时下载
-        #     ONNX 模型，CI 环境不可行
-        #   - test_cli_run_has_mode_option: click 8.3 choices 返回 tuple 而非 list
-        #   - test_api_narrative 2 个: fixture 用 networkx 旧版 "links" 键，
-        #     networkx>=3.4 的 node_link_data 已改名 "edges"
+        # 仅保留 TestNovelMemoryCloseWithoutSave (4 个)：依赖可选 chromadb +
+        # 运行时下载 ONNX 模型，CI 无向量库环境不可行。
         run: >-
           python -m pytest tests/ -q
           -m "not integration and not e2e and not llm_judge and not real_run and not regression"
           --deselect tests/novel/test_services_defensive.py::TestNovelMemoryCloseWithoutSave
-          --deselect tests/test_agents.py::TestCLI::test_cli_run_has_mode_option
-          --deselect tests/test_api_narrative.py::TestNarrativeOverview::test_overview_with_data
-          --deselect tests/test_api_narrative.py::TestKnowledgeGraph::test_get_graph_with_data
 
   frontend:
     runs-on: ubuntu-latest
@@ -78,3 +69,44 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  e2e-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[web,ppt,agent]"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies & Playwright Chromium
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run offline Playwright E2E smoke suite
+        working-directory: frontend
+        env:
+          E2E_PYTHON: python
+        run: npm run test:e2e
+
+      - name: Upload Playwright trace on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-smoke-results
+          path: frontend/test-results/
+          retention-days: 7

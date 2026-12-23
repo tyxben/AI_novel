@@ -101,7 +101,6 @@ class NovelDirector:
         Returns:
             dict 包含 current_chapter, current_chapter_outline 等字段。
         """
-        current = state.get("current_chapter", 0)
         outline_data = state.get("outline")
         chapters_done = state.get("chapters") or []
 

@@ -1,7 +1,5 @@
 """Comprehensive tests for PromptRegistry class."""
 
-import os
-import tempfile
 
 import pytest
 
@@ -474,7 +472,7 @@ class TestEdgeCases:
 
     def test_unicode_content(self, registry):
         content = "禁止使用：内心翻涌、莫名的力量"
-        block = registry.create_block("unicode", "anti_pattern", content)
+        registry.create_block("unicode", "anti_pattern", content)
         retrieved = registry.get_active_block("unicode")
         assert retrieved.content == content
 

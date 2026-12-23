@@ -634,7 +634,6 @@ class PPTRenderer:
         col_gap = Inches(0.37)
         col_start_left = MARGIN_LEFT + Inches(0.35)
         col_top = MARGIN_TOP + Inches(1.5)
-        col_height = Inches(4.5)
 
         bullets = spec.content.bullet_points or []
         # Distribute bullets evenly across 3 columns (at most 3 items)

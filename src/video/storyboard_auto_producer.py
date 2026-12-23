@@ -30,7 +30,6 @@ from src.tts.audio_drama import (
 from src.video.d1_vision_qc import evaluate_frame_with_d1, load_default_decision_gate
 from src.video.novel_to_storyboard import (
     ChapterStoryboard,
-    StoryboardShot,
     _atomic_write_utf8,
     _load_novel_and_chapter,
     generate_chapter_storyboard,

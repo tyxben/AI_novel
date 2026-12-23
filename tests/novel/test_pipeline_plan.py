@@ -12,8 +12,6 @@ Verifies:
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -337,7 +335,6 @@ class TestPlanChaptersPlaceholderFill:
 
         # Mock _fill_placeholder_outline to track calls
         fill_calls = []
-        original_fill = NovelPipeline._fill_placeholder_outline
 
         def mock_fill(self_pipe, state, ch_outline, ch_num):
             fill_calls.append(ch_num)
@@ -427,7 +424,7 @@ class TestPlanChaptersCheckpointSave:
 
         with _patch_novel_memory():
             pipe = NovelPipeline(workspace=ws)
-            result = pipe.plan_chapters(
+            pipe.plan_chapters(
                 project_path=project_path,
                 start_chapter=1,
                 end_chapter=3,
@@ -455,7 +452,7 @@ class TestPlanChaptersCheckpointSave:
 
         with _patch_novel_memory():
             pipe = NovelPipeline(workspace=ws)
-            result = pipe.plan_chapters(
+            pipe.plan_chapters(
                 project_path=project_path,
                 start_chapter=5,
                 end_chapter=7,

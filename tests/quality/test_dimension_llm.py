@@ -175,7 +175,6 @@ class TestAutoSelectJudgeSiliconFlow:
 
     def test_writer_siliconflow_maps_to_gemini_preferred(self, monkeypatch):
         """Writer=siliconflow，preferred 是 gemini；gemini key 缺失时回退到其他异源。"""
-        import sys
 
         monkeypatch.setenv("SILICONFLOW_API_KEY", "fake-siliconflow")
         monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini")

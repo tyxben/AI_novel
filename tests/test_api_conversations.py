@@ -6,9 +6,8 @@ Uses FastAPI TestClient with mocked task queue.
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -274,7 +273,7 @@ class TestAgentChatSessionPersistence:
             f"/api/novels/{novel_id}/agent-chat",
             json={"message": long_message},
         )
-        data = r.json()
+        r.json()
 
         r2 = client.get(f"/api/novels/{novel_id}/conversations")
         convs = r2.json()

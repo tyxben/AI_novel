@@ -13,7 +13,6 @@ from src.ppt.models import (
     EditableOutline,
     EditableSlide,
     FontSpec,
-    PageRole,
     QualityReport,
     SlideContent,
     SlideDesign,

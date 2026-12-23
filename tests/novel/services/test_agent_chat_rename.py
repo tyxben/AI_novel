@@ -1,9 +1,6 @@
 """Tests for rename_chapter tool and _extract_title_from_text fix."""
 
 import json
-import os
-import tempfile
-from pathlib import Path
 
 import pytest
 

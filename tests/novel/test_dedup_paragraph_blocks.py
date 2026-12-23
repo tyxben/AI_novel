@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 
 from src.novel.services.dedup_dialogue import (
     strip_repeated_paragraph_blocks,

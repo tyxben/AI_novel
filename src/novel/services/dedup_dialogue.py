@@ -359,7 +359,6 @@ def strip_repeated_paragraph_blocks(text: str) -> str:
                 prior = tuple(norm[j + k] for k in range(block_size))
                 if prior == current_norms:
                     # 判定：中间间隙不超过 _MAX_BLOCK_GAP 段（可被 drop 的视为空）
-                    gap = i - (j + block_size)
                     # 计算实际存活段数
                     effective_gap = sum(
                         1 for k in range(j + block_size, i)

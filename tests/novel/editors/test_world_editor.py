@@ -1,6 +1,5 @@
 """WorldSettingEditor 单元测试 — 世界观设定合并更新"""
 
-import copy
 
 import pytest
 

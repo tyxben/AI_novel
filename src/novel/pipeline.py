@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,12 +20,12 @@ from src.novel.pipeline_ops import chapter_record as _chapter_record_ops
 from src.novel.pipeline_ops import checkpoint as _checkpoint_ops
 from src.novel.pipeline_ops import outline_ops as _outline_ops
 from src.novel.pipeline_ops.titles import (
-    _DIALOGUE_OPENERS,
+    _DIALOGUE_OPENERS,  # noqa: F401
     _extract_title_from_text,
-    _is_dialogue_line,
-    _is_onomatopoeia,
+    _is_dialogue_line,  # noqa: F401
+    _is_onomatopoeia,  # noqa: F401
     _sanitize_title,
-    _title_from_outline,
+    _title_from_outline,  # noqa: F401
 )
 from src.novel.services.prev_tail_summarizer import summarize_previous_tail
 from src.novel.services.scale_profile import ScaleProfile
@@ -1673,7 +1672,7 @@ class NovelPipeline:
             if _overdue_descs:
                 _enforce_text = (
                     "\n\n## 【强制里程碑约束 — 系统级，不可忽略】\n"
-                    f"以下里程碑已逾期，本章**必须**安排至少一个场景直接推进：\n"
+                    "以下里程碑已逾期，本章**必须**安排至少一个场景直接推进：\n"
                 )
                 for _od in _overdue_descs[:scale_profile.milestone_inject_max]:
                     _enforce_text += f"  - {_od}\n"
@@ -2007,7 +2006,7 @@ class NovelPipeline:
                             state.setdefault("decisions", []).append({
                                 "step": "transition_check",
                                 "decision": f"第{ch_num}章可能存在衔接问题",
-                                "reason": f"开头未引用上章结尾的关键元素",
+                                "reason": "开头未引用上章结尾的关键元素",
                             })
                 except Exception as exc:
                     log.debug("衔接验证失败 (非关键): %s", exc)
@@ -2806,7 +2805,6 @@ class NovelPipeline:
         from src.novel.models.character import CharacterProfile
         from src.novel.models.novel import ChapterOutline
         from src.novel.models.world import WorldSetting
-        from src.novel.utils import truncate_text
 
         # Load state
         novel_id = Path(project_path).name

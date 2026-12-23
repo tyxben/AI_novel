@@ -112,7 +112,7 @@ def test_partial_repetition_not_removed():
         "\u201cC\u201d\n\n"
         "\u201cE\u201d"
     )
-    result = strip_intra_chapter_dialogue_repeats(text)
+    strip_intra_chapter_dialogue_repeats(text)
     # The 3-line ABC run matches — this IS a valid echo because the first
     # 3 of 4 in the later group match the first 3 of 4 in the earlier group.
     # But the helper only strips the *exact matching run*, and since both
