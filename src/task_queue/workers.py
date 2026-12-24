@@ -314,6 +314,9 @@ def _run_storyboard_render(params: dict, progress_cb) -> dict:
         video_gen=video_gen,
         bgm_path=str(safe_bgm) if safe_bgm is not None else None,
         bgm_volume=float(params.get("bgm_volume", 0.12)),
+        transition=str(params.get("transition", "fade")),
+        transition_duration=float(params.get("transition_duration", 0.35)),
+        bgm_ducking=bool(params.get("bgm_ducking", True)),
         progress_callback=progress_cb,
     )
     result["video_url"] = f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/video"

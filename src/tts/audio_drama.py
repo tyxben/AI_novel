@@ -178,6 +178,8 @@ class DramaLine:
     rate: str = "+0%"
     pitch: str = "+0Hz"
     confidence: float = 1.0
+    reference_audio: str | None = None
+    reference_audio_text: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -190,6 +192,8 @@ class DramaLine:
             "rate": self.rate,
             "pitch": self.pitch,
             "confidence": round(float(self.confidence), 4),
+            "reference_audio": self.reference_audio,
+            "reference_audio_text": self.reference_audio_text,
         }
 
     @classmethod
@@ -202,6 +206,12 @@ class DramaLine:
         kind: Literal["narration", "dialogue"] = (
             "dialogue" if kind_raw == "dialogue" else "narration"
         )
+        raw_ref = data.get("reference_audio")
+        ref_audio = (
+            str(raw_ref).strip() or None
+            if raw_ref is not None
+            else None
+        )
         return cls(
             index=int(data.get("index", default_index)),
             kind=kind,
@@ -212,6 +222,8 @@ class DramaLine:
             rate=_sanitize_rate(data.get("rate"), prosody["rate"]),
             pitch=_sanitize_pitch(data.get("pitch"), prosody["pitch"]),
             confidence=float(data.get("confidence", 1.0)),
+            reference_audio=ref_audio,
+            reference_audio_text=str(data.get("reference_audio_text") or ""),
         )
 
 
@@ -886,8 +898,53 @@ def _macos_say_fallback(line: DramaLine, seg_path: Path) -> bool:
     return True
 
 
+def _rate_to_speed(rate: str | None) -> float:
+    """将 Edge TTS 百分比语速（如 '+15%' / '-12%'）换算为倍率 speed（1.15 / 0.88）。"""
+    raw = str(rate or "+0%").strip()
+    m = re.fullmatch(r"([+-]?\d{1,3})%", raw)
+    if not m:
+        return 1.0
+    pct = int(m.group(1))
+    return max(0.25, min(4.0, round(1.0 + pct / 100.0, 4)))
+
+
 def _default_tts_synthesize(line: DramaLine, seg_path: Path) -> None:
-    """使用 edge-tts 合成单句 MP3（兼容同步与运行中的异步事件循环；网络异常时在 macOS 自动降级离线 say）。"""
+    """优先走自定义外部 TTS / 语音克隆；未启用或失败时回退 edge-tts 与 macOS 离线 say。"""
+    try:
+        from src.tts.custom_voice_provider import (
+            ALLOWED_VOICE_REF_EXTENSIONS,
+            load_configured_custom_tts,
+            synthesize_with_custom_provider,
+        )
+
+        custom_cfg = load_configured_custom_tts()
+        if custom_cfg is not None:
+            ref_audio_path: Path | None = None
+            if line.reference_audio:
+                cand_ref = Path(line.reference_audio)
+                if (
+                    cand_ref.is_file()
+                    and cand_ref.suffix.lower() in ALLOWED_VOICE_REF_EXTENSIONS
+                ):
+                    ref_audio_path = cand_ref
+            ok = synthesize_with_custom_provider(
+                line.text,
+                seg_path,
+                config=custom_cfg,
+                voice=line.voice or DEFAULT_NARRATOR_VOICE,
+                speed=_rate_to_speed(line.rate),
+                reference_audio=ref_audio_path,
+                reference_text=line.reference_audio_text or "",
+            )
+            if ok and seg_path.is_file() and seg_path.stat().st_size > 0:
+                return
+            log.warning(
+                "自定义 TTS (%s) 合成未成功，自动回退 edge-tts / 系统离线语音",
+                custom_cfg.provider,
+            )
+    except Exception as exc:
+        log.warning("自定义 TTS 调用异常（%s），自动回退默认语音引擎", exc)
+
     try:
         try:
             loop = asyncio.get_running_loop()
@@ -1024,6 +1081,7 @@ def render_audio_drama(
     bgm_path: str | None = None,
     bgm_volume: float = 0.12,
     allowed_bgm_roots: Sequence[Path] | None = None,
+    bgm_ducking: bool = True,
 ) -> dict[str, Any]:
     """逐句合成并经 FFmpeg 拼接多角色广播剧 MP3（换人 320ms / 同人 160ms 静音，支持循环 BGM 混音；无 FFmpeg 时自动纯 Python 兜底）。"""
     import shutil
@@ -1148,32 +1206,71 @@ def render_audio_drama(
 
             if valid_bgm is not None:
                 vol = max(0.0, min(1.0, float(bgm_volume)))
-                _run_ffmpeg(
-                    [
-                        "-i",
-                        str(voice_track_wav),
-                        "-stream_loop",
-                        "-1",
-                        "-i",
-                        str(valid_bgm),
-                        "-filter_complex",
-                        (
-                            f"[1:a]volume={vol:.3f},aresample=24000,aformat=channel_layouts=mono[bgm];"
-                            "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[out]"
-                        ),
-                        "-map",
-                        "[out]",
-                        "-ar",
-                        "24000",
-                        "-ac",
-                        "1",
-                        "-c:a",
-                        "libmp3lame",
-                        "-b:a",
-                        "128k",
-                        str(tmp_out_mp3),
-                    ]
-                )
+                mixed_with_ducking = False
+                if bgm_ducking:
+                    duck_filter = (
+                        "[0:a]asplit=2[voice_out][voice_sc];"
+                        f"[1:a]aresample=24000,aformat=channel_layouts=mono,volume={vol:.3f}[bgm_raw];"
+                        "[bgm_raw][voice_sc]sidechaincompress=threshold=0.03:ratio=6:attack=30:release=350[bgm_ducked];"
+                        "[voice_out][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+                    )
+                    try:
+                        _run_ffmpeg(
+                            [
+                                "-i",
+                                str(voice_track_wav),
+                                "-stream_loop",
+                                "-1",
+                                "-i",
+                                str(valid_bgm),
+                                "-filter_complex",
+                                duck_filter,
+                                "-map",
+                                "[aout]",
+                                "-ar",
+                                "24000",
+                                "-ac",
+                                "1",
+                                "-c:a",
+                                "libmp3lame",
+                                "-b:a",
+                                "128k",
+                                str(tmp_out_mp3),
+                            ]
+                        )
+                        mixed_with_ducking = True
+                    except Exception as exc:
+                        log.warning(
+                            "BGM 自动闪避（sidechaincompress）不可用或执行失败，降级为普通 amix 混音: %s",
+                            exc,
+                        )
+                if not mixed_with_ducking:
+                    _run_ffmpeg(
+                        [
+                            "-i",
+                            str(voice_track_wav),
+                            "-stream_loop",
+                            "-1",
+                            "-i",
+                            str(valid_bgm),
+                            "-filter_complex",
+                            (
+                                f"[1:a]volume={vol:.3f},aresample=24000,aformat=channel_layouts=mono[bgm];"
+                                "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[out]"
+                            ),
+                            "-map",
+                            "[out]",
+                            "-ar",
+                            "24000",
+                            "-ac",
+                            "1",
+                            "-c:a",
+                            "libmp3lame",
+                            "-b:a",
+                            "128k",
+                            str(tmp_out_mp3),
+                        ]
+                    )
             else:
                 _run_ffmpeg(
                     [

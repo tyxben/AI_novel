@@ -44,6 +44,12 @@ export interface StoryboardStudioDrawerProps {
 }
 
 export type MotionMode = "static_ken_burns" | "ai_video";
+export type TransitionType =
+  | "fade"
+  | "smoothleft"
+  | "dissolve"
+  | "zoomin"
+  | "none";
 
 export interface CharacterAnchorItem {
   name: string;
@@ -425,6 +431,8 @@ export function StoryboardStudioDrawer({
   const [renderTaskId, setRenderTaskId] = useState<string | null>(null);
   const [useMultiRoleAudio, setUseMultiRoleAudio] = useState<boolean>(true);
   const [useAiVideo, setUseAiVideo] = useState<boolean>(false);
+  const [transition, setTransition] = useState<TransitionType>("fade");
+  const [bgmDucking, setBgmDucking] = useState<boolean>(true);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [subtitleUrl, setSubtitleUrl] = useState<string | null>(null);
   const [videoTs, setVideoTs] = useState<number>(() => Date.now());
@@ -830,6 +838,8 @@ export function StoryboardStudioDrawer({
           use_multi_role_audio: useMultiRoleAudio,
           use_ai_video: useAiVideo,
           async_mode: useAiVideo,
+          transition,
+          bgm_ducking: bgmDucking,
         }),
       });
       if (!res.ok) {
@@ -1567,6 +1577,34 @@ export function StoryboardStudioDrawer({
               <span className="hidden text-[11px] text-slate-400 sm:inline">
                 （未勾选走免费 Ken Burns）
               </span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-ink select-none">
+              <span className="font-medium text-slate-600">🎞️ 镜头转场</span>
+              <select
+                aria-label="镜头转场"
+                value={transition}
+                onChange={(e) =>
+                  setTransition(e.target.value as TransitionType)
+                }
+                disabled={rendering || autoProducing}
+                className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-xs font-semibold text-ink outline-none focus:border-accent disabled:opacity-50"
+              >
+                <option value="fade">电影淡入淡出</option>
+                <option value="smoothleft">平滑横推</option>
+                <option value="dissolve">柔和溶解</option>
+                <option value="zoomin">推进转场</option>
+                <option value="none">硬切无转场</option>
+              </select>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink select-none">
+              <input
+                type="checkbox"
+                checked={bgmDucking}
+                onChange={(e) => setBgmDucking(e.target.checked)}
+                disabled={rendering || autoProducing}
+                className="h-3.5 w-3.5 rounded border-slate-300 accent-accent"
+              />
+              <span className="font-medium">🎚️ 人声 BGM 自动闪避</span>
             </label>
           </div>
 

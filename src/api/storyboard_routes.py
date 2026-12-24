@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -76,6 +76,11 @@ class StoryboardRenderRequest(BaseModel):
     async_mode: bool = False
     bgm_path: Optional[str] = None
     bgm_volume: float = Field(default=0.12, ge=0.0, le=1.0)
+    transition: Literal[
+        "none", "fade", "smoothleft", "wipeleft", "dissolve", "zoomin"
+    ] = "fade"
+    transition_duration: float = Field(default=0.35, ge=0.0, le=1.5)
+    bgm_ducking: bool = True
 
     # 旧版 video_generate 队列兼容字段
     run_mode: str = "classic"
@@ -446,6 +451,9 @@ def render_storyboard_endpoint(
                 "use_ai_video": body.use_ai_video,
                 "bgm_path": safe_bgm_str,
                 "bgm_volume": body.bgm_volume,
+                "transition": body.transition,
+                "transition_duration": body.transition_duration,
+                "bgm_ducking": body.bgm_ducking,
                 "script_path": str(script_path),
             },
             keys=keys,
@@ -483,6 +491,9 @@ def render_storyboard_endpoint(
             video_gen=video_gen,
             bgm_path=safe_bgm_str,
             bgm_volume=body.bgm_volume,
+            transition=body.transition,
+            transition_duration=body.transition_duration,
+            bgm_ducking=body.bgm_ducking,
         )
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc

@@ -17,6 +17,7 @@ import functools
 import inspect
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -46,6 +47,62 @@ from src.video.novel_to_storyboard import (
 )
 
 log = logging.getLogger("video.storyboard_renderer")
+
+SUPPORTED_TRANSITIONS: tuple[str, ...] = (
+    "none",
+    "fade",
+    "smoothleft",
+    "wipeleft",
+    "dissolve",
+    "zoomin",
+)
+
+
+def compute_crossfade_timeline(
+    durations: Sequence[float],
+    transition: str,
+    transition_duration: float,
+) -> tuple[list[tuple[float, float]], list[float], float]:
+    """计算 xfade 交叠后的精确 SRT 字幕时间窗、FFmpeg xfade 偏移量与成片总时长。
+
+    返回 ``(srt_windows, xfade_offsets, total_duration)``：
+    - 当 ``transition == "none"``、镜头数 < 2 或 ``transition_duration <= 0`` 时，返回连续无交叠时间轴；
+    - 否则每个镜头边界的安全交叠为 ``ov_i = min(transition_duration, d_i * 0.35, d_{i+1} * 0.35)``，
+      确保 ``srt_windows`` 单调、``start < end`` 且与 FFmpeg ``xfade`` 画面切换严格同步。
+    """
+    durs = [max(0.0, float(d)) for d in durations]
+    if not durs:
+        return [], [], 0.0
+
+    norm_transition = str(transition or "none").strip().lower()
+    td = max(0.0, float(transition_duration or 0.0))
+
+    if norm_transition == "none" or len(durs) < 2 or td <= 0.0:
+        windows: list[tuple[float, float]] = []
+        cursor = 0.0
+        for d in durs:
+            windows.append((round(cursor, 4), round(cursor + d, 4)))
+            cursor += d
+        return windows, [], round(cursor, 4)
+
+    offsets: list[float] = []
+    starts: list[float] = [0.0]
+    cum_duration = durs[0]
+
+    for idx in range(len(durs) - 1):
+        ov = min(td, durs[idx] * 0.35, durs[idx + 1] * 0.35)
+        offset = max(starts[-1], cum_duration - ov)
+        offsets.append(round(offset, 4))
+        starts.append(offset)
+        cum_duration = offset + durs[idx + 1]
+
+    srt_windows: list[tuple[float, float]] = []
+    for idx in range(len(durs)):
+        start_t = starts[idx]
+        end_t = starts[idx + 1] if idx + 1 < len(durs) else cum_duration
+        srt_windows.append((round(start_t, 4), round(end_t, 4)))
+
+    return srt_windows, offsets, round(cum_duration, 4)
 
 # ---------------------------------------------------------------------------
 # Output Path Helpers
@@ -103,6 +160,56 @@ def _probe_duration(media_path: Path) -> float:
     except Exception:
         pass
     return 0.0
+
+
+def _probe_video_duration(media_path: Path) -> float:
+    """用 ffprobe 读取视频流精确时长（秒），避免 AAC 尾部帧填充导致的 xfade 偏移漂移。"""
+    if shutil.which("ffprobe") is None or not Path(media_path).is_file():
+        return 0.0
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(media_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+        if proc.returncode == 0 and proc.stdout.strip() and proc.stdout.strip() != "N/A":
+            val = float(proc.stdout.strip())
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    return _probe_duration(media_path)
+
+
+def _has_audio_stream(media_path: Path) -> bool:
+    """探测媒体文件是否包含音频轨。"""
+    if shutil.which("ffprobe") is None or not Path(media_path).is_file():
+        return True
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index",
+        "-of",
+        "csv=p=0",
+        str(media_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+    except Exception:
+        return True
 
 
 def _escape_concat_path(path: Path) -> str:
@@ -533,11 +640,13 @@ def _synthesize_shot_audio(
     tts_fn: Callable | None,
     tmp_dir: Path,
     shot_idx: int,
+    extra_tail_sec: float = 0.0,
 ) -> tuple[Path, float]:
     """为单个分镜生成规整 WAV 音轨，并返回 ``(wav_path, clip_duration_sec)``。"""
     narration = (shot.narration or "").strip()
     norm_wav = tmp_dir / f"shot_{shot_idx:03d}_audio.wav"
     fallback_dur = max(2.5, float(shot.duration_sec or 2.5))
+    tail_pad = max(0.0, float(extra_tail_sec or 0.0))
 
     if narration:
         raw_audio = tmp_dir / f"shot_{shot_idx:03d}_raw.mp3"
@@ -591,7 +700,7 @@ def _synthesize_shot_audio(
                 if audio_dur <= 0:
                     audio_dur = float(res.get("duration_sec") or 0.0)
                 if audio_dur > 0 and raw_audio.is_file() and raw_audio.stat().st_size > 0:
-                    clip_dur = max(2.0, audio_dur + 0.35)
+                    clip_dur = max(2.0, audio_dur + 0.35) + tail_pad
                     _normalize_audio_to_duration(raw_audio, norm_wav, clip_dur)
                     return norm_wav, clip_dur
         except Exception as exc:
@@ -602,7 +711,7 @@ def _synthesize_shot_audio(
             )
 
     # 旁白为空或合成失败：生成 max(2.5, shot.duration_sec) 秒静音轨兜底
-    clip_dur = max(2.0, fallback_dur + 0.35)
+    clip_dur = max(2.0, fallback_dur + 0.35) + tail_pad
     _generate_silence_wav(norm_wav, clip_dur)
     return norm_wav, clip_dur
 
@@ -779,6 +888,224 @@ def _render_ai_video_clip(
     )
 
 
+def _assemble_clips_with_xfade(
+    clip_paths: list[Path],
+    clip_durations: list[float],
+    xfade_offsets: list[float],
+    output_mp4: Path,
+    *,
+    transition: str,
+    transition_duration: float,
+    fps: int,
+) -> None:
+    """使用 FFmpeg xfade + acrossfade 将多镜合成为平滑电影转场成片。"""
+    n = len(clip_paths)
+    fps_int = max(1, int(fps))
+    clips_have_audio = all(_has_audio_stream(p) for p in clip_paths)
+
+    inputs: list[str] = []
+    filter_parts: list[str] = []
+
+    for i, clip_p in enumerate(clip_paths):
+        inputs.extend(["-i", str(clip_p)])
+        # 统一时基、帧率与像素格式，避免混合 Ken Burns 与 AI 视频时 xfade 时基不匹配报错
+        filter_parts.append(
+            f"[{i}:v]setpts=PTS-STARTPTS,fps={fps_int},settb=AVTB,format=yuv420p[v{i}]"
+        )
+        if clips_have_audio:
+            filter_parts.append(
+                f"[{i}:a]aresample=44100,aformat=channel_layouts=stereo[a{i}]"
+            )
+
+    prev_v = "[v0]"
+    prev_a = "[a0]"
+    for k in range(n - 1):
+        ov = min(
+            float(transition_duration),
+            clip_durations[k] * 0.35,
+            clip_durations[k + 1] * 0.35,
+        )
+        ov = max(0.02, ov)
+        off = float(xfade_offsets[k])
+        next_v = f"[vx{k + 1}]"
+        filter_parts.append(
+            f"{prev_v}[v{k + 1}]xfade=transition={transition}:duration={ov:.4f}:offset={off:.4f}{next_v}"
+        )
+        prev_v = next_v
+
+        if clips_have_audio:
+            next_a = f"[ax{k + 1}]"
+            filter_parts.append(
+                f"{prev_a}[a{k + 1}]acrossfade=d={ov:.4f}:c1=tri:c2=tri{next_a}"
+            )
+            prev_a = next_a
+
+    # 最终输出帧再规整为 yuv420p，保证浏览器 <video> 100% 兼容
+    filter_parts.append(f"{prev_v}format=yuv420p[vout]")
+
+    cmd = [
+        *inputs,
+        "-filter_complex",
+        ";".join(filter_parts),
+        "-map",
+        "[vout]",
+    ]
+    if clips_have_audio:
+        cmd.extend(
+            [
+                "-map",
+                prev_a,
+                "-c:a",
+                "aac",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-b:a",
+                "128k",
+            ]
+        )
+    cmd.extend(
+        [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(fps_int),
+            "-movflags",
+            "+faststart",
+            str(output_mp4),
+        ]
+    )
+    _run_ffmpeg(cmd)
+
+
+def _assemble_clips_with_concat(
+    clip_paths: list[Path],
+    output_mp4: Path,
+    *,
+    tmp_dir: Path,
+) -> None:
+    """无转场或 xfade 失败兜底时，使用 FFmpeg concat demuxer 无损快速拼接。"""
+    concat_list = tmp_dir / "concat_clips.txt"
+    concat_list.write_text(
+        "\n".join(f"file '{_escape_concat_path(p)}'" for p in clip_paths) + "\n",
+        encoding="utf-8",
+    )
+    _run_ffmpeg(
+        [
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(output_mp4),
+        ]
+    )
+
+
+def _mix_bgm_onto_video(
+    assembled_mp4: Path,
+    bgm_file: Path,
+    output_mp4: Path,
+    *,
+    bgm_volume: float,
+    bgm_ducking: bool,
+) -> bool:
+    """将循环 BGM 混入视频音轨（支持人声触发 sidechaincompress 自动闪避，失败时降级 amix）。
+
+    返回实际是否使用了 ``sidechaincompress`` 闪避。
+    """
+    vol = max(0.0, min(1.0, float(bgm_volume)))
+    if bgm_ducking:
+        duck_filter = (
+            "[0:a]asplit=2[voice_out][voice_sc];"
+            f"[1:a]aresample=44100,aformat=channel_layouts=stereo,volume={vol:.3f}[bgm_raw];"
+            "[bgm_raw][voice_sc]sidechaincompress=threshold=0.03:ratio=6:attack=30:release=350[bgm_ducked];"
+            "[voice_out][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+        )
+        try:
+            _run_ffmpeg(
+                [
+                    "-i",
+                    str(assembled_mp4),
+                    "-stream_loop",
+                    "-1",
+                    "-i",
+                    str(bgm_file),
+                    "-filter_complex",
+                    duck_filter,
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "[aout]",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-b:a",
+                    "128k",
+                    "-movflags",
+                    "+faststart",
+                    str(output_mp4),
+                ]
+            )
+            return True
+        except Exception as exc:
+            log.warning(
+                "漫剧 BGM 自动闪避（sidechaincompress）失败，降级普通 amix 混音: %s",
+                exc,
+            )
+
+    _run_ffmpeg(
+        [
+            "-i",
+            str(assembled_mp4),
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(bgm_file),
+            "-filter_complex",
+            (
+                f"[1:a]volume={vol:.3f},aresample=44100,aformat=channel_layouts=stereo[bgm];"
+                "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+            ),
+            "-map",
+            "0:v",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            str(output_mp4),
+        ]
+    )
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Main Public Entry Point
 # ---------------------------------------------------------------------------
@@ -800,9 +1127,19 @@ def render_storyboard_to_video(
     fps: int = 24,
     progress_callback: Callable[[float, str], None] | None = None,
     allowed_bgm_roots: Sequence[Path] | None = None,
+    transition: str = "fade",
+    transition_duration: float = 0.35,
+    bgm_ducking: bool = True,
 ) -> dict[str, Any]:
     """将已确认的章节漫剧分镜表所见即所得地合成为 9:16 H.264/AAC MP4 + UTF-8 SRT 字幕。"""
     novel_dir = Path(novel_dir)
+
+    requested_transition = str(transition or "none").strip().lower()
+    if requested_transition not in SUPPORTED_TRANSITIONS:
+        raise ValueError(
+            f"不支持的转场效果 {transition!r}，可选: {', '.join(SUPPORTED_TRANSITIONS)}"
+        )
+    td = max(0.0, min(1.5, float(transition_duration or 0.0)))
 
     valid_bgm: Path | None = None
     if bgm_path and str(bgm_path).strip():
@@ -853,11 +1190,23 @@ def render_storyboard_to_video(
     out_video.parent.mkdir(parents=True, exist_ok=True)
 
     clip_paths: list[Path] = []
-    srt_entries: list[tuple[float, float, str]] = []
-    cursor_sec = 0.0
+    clip_durations: list[float] = []
     ai_video_shots = 0
     static_shots = 0
     total_shots = len(storyboard.shots)
+    fps_int = max(1, int(fps))
+
+    effective_transition = (
+        requested_transition
+        if (requested_transition != "none" and total_shots >= 2 and td > 0.0)
+        else "none"
+    )
+    # 为非末镜预留整帧对齐的转场 handle，避免交叉淡入淡出吃掉台词尾音并保持成片节奏充沛
+    transition_handle_sec = (
+        math.ceil(td * fps_int) / float(fps_int)
+        if effective_transition != "none"
+        else 0.0
+    )
 
     with tempfile.TemporaryDirectory(prefix="storyboard_render_") as tmp:
         tmp_dir = Path(tmp)
@@ -928,6 +1277,7 @@ def render_storyboard_to_video(
                 )
 
             # 3b. 逐镜配音（音画严格同步）
+            extra_tail = transition_handle_sec if idx < total_shots - 1 else 0.0
             shot_audio_wav, clip_dur = _synthesize_shot_audio(
                 shot,
                 characters,
@@ -939,6 +1289,7 @@ def render_storyboard_to_video(
                 tts_fn=tts_fn,
                 tmp_dir=tmp_dir,
                 shot_idx=idx,
+                extra_tail_sec=extra_tail,
             )
 
             # 3c. 单镜视频片段（动静路由）
@@ -959,7 +1310,7 @@ def render_storyboard_to_video(
                             clip_mp4,
                             duration_sec=clip_dur,
                             resolution=resolution,
-                            fps=fps,
+                            fps=fps_int,
                         )
                         rendered_as_ai = True
                         ai_video_shots += 1
@@ -978,24 +1329,58 @@ def render_storyboard_to_video(
                     shot_id=shot.shot_id,
                     duration_sec=clip_dur,
                     resolution=resolution,
-                    fps=fps,
+                    fps=fps_int,
                 )
                 static_shots += 1
 
+            actual_clip_dur = _probe_video_duration(clip_mp4) or clip_dur
             clip_paths.append(clip_mp4)
-            srt_entries.append((cursor_sec, cursor_sec + clip_dur, shot.narration))
-            cursor_sec += clip_dur
+            clip_durations.append(actual_clip_dur)
 
-        # 4. 整章拼接 + SRT 字幕生成 + 可选 BGM 混音
-        _report(0.85, "正在拼接全章漫剧成片与生成字幕...")
+        # 4. 整章拼接（优先 xfade 电影转场，失败降级 concat）+ 同步 SRT + 可选 BGM 自动闪避混音
+        _report(0.85, "正在拼接全章漫剧成片与生成同步字幕...")
+
+        srt_windows, xfade_offsets, expected_total_dur = compute_crossfade_timeline(
+            clip_durations,
+            effective_transition,
+            td,
+        )
+
+        assembled_mp4 = tmp_dir / "assembled.mp4"
+        if effective_transition != "none" and len(clip_paths) >= 2 and xfade_offsets:
+            try:
+                _assemble_clips_with_xfade(
+                    clip_paths,
+                    clip_durations,
+                    xfade_offsets,
+                    assembled_mp4,
+                    transition=effective_transition,
+                    transition_duration=td,
+                    fps=fps_int,
+                )
+            except Exception as exc:
+                log.warning(
+                    "FFmpeg xfade 转场 (%s) 执行失败，自动降级为无损 concat 拼接: %s",
+                    effective_transition,
+                    exc,
+                )
+                effective_transition = "none"
+                srt_windows, _, expected_total_dur = compute_crossfade_timeline(
+                    clip_durations,
+                    "none",
+                    0.0,
+                )
+                _assemble_clips_with_concat(clip_paths, assembled_mp4, tmp_dir=tmp_dir)
+        else:
+            effective_transition = "none"
+            _assemble_clips_with_concat(clip_paths, assembled_mp4, tmp_dir=tmp_dir)
+
+        srt_entries = [
+            (srt_windows[i][0], srt_windows[i][1], storyboard.shots[i].narration)
+            for i in range(len(clip_paths))
+        ]
         srt_content = _build_srt_content(srt_entries)
         _atomic_write_text(out_srt, srt_content)
-
-        concat_list = tmp_dir / "concat_clips.txt"
-        concat_list.write_text(
-            "\n".join(f"file '{_escape_concat_path(p)}'" for p in clip_paths) + "\n",
-            encoding="utf-8",
-        )
 
         tmp_final_mp4: Path | None = None
         try:
@@ -1008,59 +1393,15 @@ def render_storyboard_to_video(
                 tmp_final_mp4 = Path(tf.name)
 
             if valid_bgm is not None:
-                vol = max(0.0, min(1.0, float(bgm_volume)))
-                _run_ffmpeg(
-                    [
-                        "-f",
-                        "concat",
-                        "-safe",
-                        "0",
-                        "-i",
-                        str(concat_list),
-                        "-stream_loop",
-                        "-1",
-                        "-i",
-                        str(valid_bgm),
-                        "-filter_complex",
-                        (
-                            f"[1:a]volume={vol:.3f},aresample=44100,aformat=channel_layouts=stereo[bgm];"
-                            "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-                        ),
-                        "-map",
-                        "0:v",
-                        "-map",
-                        "[aout]",
-                        "-c:v",
-                        "copy",
-                        "-c:a",
-                        "aac",
-                        "-ar",
-                        "44100",
-                        "-ac",
-                        "2",
-                        "-b:a",
-                        "128k",
-                        "-movflags",
-                        "+faststart",
-                        str(tmp_final_mp4),
-                    ]
+                _mix_bgm_onto_video(
+                    assembled_mp4,
+                    valid_bgm,
+                    tmp_final_mp4,
+                    bgm_volume=bgm_volume,
+                    bgm_ducking=bgm_ducking,
                 )
             else:
-                _run_ffmpeg(
-                    [
-                        "-f",
-                        "concat",
-                        "-safe",
-                        "0",
-                        "-i",
-                        str(concat_list),
-                        "-c",
-                        "copy",
-                        "-movflags",
-                        "+faststart",
-                        str(tmp_final_mp4),
-                    ]
-                )
+                shutil.copyfile(assembled_mp4, tmp_final_mp4)
 
             os.replace(tmp_final_mp4, out_video)
             tmp_final_mp4 = None
@@ -1070,7 +1411,7 @@ def render_storyboard_to_video(
 
     final_dur = _probe_duration(out_video)
     if final_dur <= 0:
-        final_dur = cursor_sec
+        final_dur = expected_total_dur
     size_bytes = out_video.stat().st_size if out_video.exists() else 0
 
     # 更新分镜 JSON 的 video_path 并落盘
@@ -1087,11 +1428,15 @@ def render_storyboard_to_video(
         "used_multi_role_audio": bool(use_multi_role_audio),
         "ai_video_shots": ai_video_shots,
         "static_shots": static_shots,
+        "transition": effective_transition,
+        "bgm_ducking": bool(bgm_ducking),
     }
 
 
 __all__ = [
+    "SUPPORTED_TRANSITIONS",
     "_render_placeholder_card",
+    "compute_crossfade_timeline",
     "render_storyboard_to_video",
     "storyboard_subtitle_path",
     "storyboard_video_path",

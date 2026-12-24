@@ -29,6 +29,7 @@ from src.tts.audio_drama import (
     NARRATOR_SPEAKER,
     assign_voices,
 )
+from src.tts.custom_voice_provider import resolve_safe_reference_audio_path
 
 log = logging.getLogger("novel.asset_bible")
 
@@ -129,7 +130,7 @@ def to_novel_rel_path(path: Path, novel_dir: Path) -> str:
 
 
 class CharacterAssetEntry(BaseModel):
-    """角色跨工坊统一资产条目（声音 + 定妆视觉 + 参考图）。"""
+    """角色跨工坊统一资产条目（声音 + 参考音频 + 定妆视觉 + 参考图）。"""
 
     name: str
     role: str = ""
@@ -139,6 +140,8 @@ class CharacterAssetEntry(BaseModel):
     voice_notes: str = ""
     appearance_prompt: str = ""
     reference_image: str | None = None
+    reference_audio: str | None = None
+    reference_audio_text: str = ""
     locked: bool = True
 
 
@@ -226,6 +229,29 @@ def _normalize_optional_image(
         return None
 
 
+def _normalize_optional_audio(
+    raw_path: str | None,
+    novel_dir: Path,
+    *,
+    strict: bool = True,
+) -> str | None:
+    if raw_path is None:
+        return None
+    if not str(raw_path).strip():
+        return None
+    try:
+        resolved = resolve_safe_reference_audio_path(raw_path, novel_dir, must_exist=False)
+        if resolved is None:
+            return None
+        novel_root = Path(novel_dir).resolve()
+        return resolved.relative_to(novel_root).as_posix()
+    except ValueError:
+        if strict:
+            raise
+        log.warning("忽略无效的历史角色参考音频路径: %r", raw_path)
+        return None
+
+
 def _normalize_bible_paths(
     bible: IPAssetBible,
     novel_dir: Path,
@@ -235,6 +261,9 @@ def _normalize_bible_paths(
     for ch in bible.characters:
         ch.reference_image = _normalize_optional_image(
             ch.reference_image, novel_dir, strict=strict
+        )
+        ch.reference_audio = _normalize_optional_audio(
+            ch.reference_audio, novel_dir, strict=strict
         )
     for sc in bible.scenes:
         sc.reference_image = _normalize_optional_image(
@@ -846,6 +875,33 @@ def assign_still_to_slot(
     return save_asset_bible(novel_path, bible)
 
 
+def get_character_reference_audio_map(novel_dir: Path) -> dict[str, tuple[Path, str]]:
+    """返回资产圣经中已校验且磁盘存在的角色参考音频映射 ``{角色名: (abs_path, ref_text)}``。"""
+    novel_path = Path(novel_dir)
+    if not asset_bible_path(novel_path).is_file():
+        return {}
+    try:
+        bible = load_or_init_asset_bible(novel_path, persist_if_new=False)
+    except Exception as exc:
+        log.warning("加载资产圣经角色参考音频失败 %s: %s", novel_path, exc)
+        return {}
+
+    ref_map: dict[str, tuple[Path, str]] = {}
+    for ch in bible.characters:
+        cname = ch.name.strip()
+        if not cname or not ch.reference_audio:
+            continue
+        try:
+            abs_p = resolve_safe_reference_audio_path(
+                ch.reference_audio, novel_path, must_exist=True
+            )
+        except (ValueError, FileNotFoundError):
+            continue
+        if abs_p is not None:
+            ref_map[cname] = (abs_p, ch.reference_audio_text or "")
+    return ref_map
+
+
 def get_global_voice_map(novel_dir: Path) -> dict[str, str]:
     """返回资产圣经中登记的全局音色映射；若尚未建立 ``asset_bible.json`` 则返回空字典。"""
     novel_path = Path(novel_dir)
@@ -1007,6 +1063,7 @@ __all__ = [
     "asset_bible_path",
     "assign_still_to_slot",
     "compute_asset_bible_stats",
+    "get_character_reference_audio_map",
     "get_global_voice_map",
     "list_novel_stills",
     "load_or_init_asset_bible",
