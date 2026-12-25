@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
 from src.novel.services.asset_bible import (
     CharacterAssetEntry,
@@ -111,7 +111,12 @@ def _wrap_text_lines(
     return lines
 
 
-def _atomic_save_png_from_image(img: Image.Image, target_path: Path) -> Path:
+def _atomic_save_png_from_image(
+    img: Image.Image,
+    target_path: Path,
+    *,
+    pnginfo: PngImagePlugin.PngInfo | None = None,
+) -> Path:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -122,7 +127,10 @@ def _atomic_save_png_from_image(img: Image.Image, target_path: Path) -> Path:
             delete=False,
         ) as tf:
             tmp_path = Path(tf.name)
-        img.convert("RGB").save(tmp_path, format="PNG")
+        save_kwargs: dict[str, Any] = {"format": "PNG"}
+        if pnginfo is not None:
+            save_kwargs["pnginfo"] = pnginfo
+        img.convert("RGB").save(tmp_path, **save_kwargs)
         os.replace(tmp_path, target_path)
         tmp_path = None
     finally:
@@ -135,7 +143,12 @@ def _atomic_copy_as_png(src_path: Path, target_path: Path) -> Path:
     with Image.open(src_path) as raw_img:
         if getattr(raw_img, "is_animated", False):
             raw_img.seek(0)
-        return _atomic_save_png_from_image(raw_img, target_path)
+        pnginfo: PngImagePlugin.PngInfo | None = None
+        card_type = raw_img.info.get("ai_novel_card_type")
+        if isinstance(card_type, str) and card_type:
+            pnginfo = PngImagePlugin.PngInfo()
+            pnginfo.add_text("ai_novel_card_type", card_type)
+        return _atomic_save_png_from_image(raw_img, target_path, pnginfo=pnginfo)
 
 
 def _render_offline_portrait_card(
@@ -320,7 +333,9 @@ def _render_offline_portrait_card(
         fill=gold_soft,
     )
 
-    return _atomic_save_png_from_image(img, output_png)
+    pnginfo = PngImagePlugin.PngInfo()
+    pnginfo.add_text("ai_novel_card_type", "offline_portrait")
+    return _atomic_save_png_from_image(img, output_png, pnginfo=pnginfo)
 
 
 def _create_available_image_generator() -> Any | None:

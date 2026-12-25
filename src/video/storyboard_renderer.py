@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -363,6 +364,12 @@ def _wrap_srt_text(text: str, line_len: int = 15, max_lines: int = 3) -> str:
                 break
         if split_at <= 0:
             split_at = line_len
+            if split_at < len(rest) and rest[split_at] in _NO_LINE_START_PUNCT:
+                # 避免下一行以孤立标点开头：向前拉回一字
+                if split_at > 2:
+                    split_at -= 1
+                else:
+                    split_at += 1
         lines.append(rest[:split_at].strip())
         rest = rest[split_at:].lstrip()
 
@@ -447,6 +454,71 @@ def _load_cjk_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return _load_cjk_font_cached(size, tuple(_CJK_FONT_CANDIDATES))
 
 
+_NO_LINE_START_PUNCT: set[str] = set("。！？，、；：”’》】）·…—!?,.;:)]}」』〉〕")
+_NO_LINE_END_PUNCT: set[str] = set("“‘《【（([{「『〈〔")
+
+_CARD_BOILERPLATE_ANCHOR_RE = re.compile(r"[，,。；;\s]*角色定妆[:：].*$", flags=re.DOTALL)
+_CARD_SCENE_PREFIX_RE = re.compile(r"^.*?画面表现[:：]\s*", flags=re.DOTALL)
+_CARD_BOILERPLATE_CLAUSE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:国风|古风|东方|赛博朋克|现代|都市|唯美|暗黑|悬疑|玄幻|仙侠|武侠|科幻|动漫|二次元)[^，,。；;]{0,12}(?:电影感|光影|画风|质感)"
+    ),
+    re.compile(r"竖屏\s*9[:：]16\s*构图"),
+    re.compile(r"9[:：]16\s*竖屏(?:构图)?"),
+    re.compile(r"电影级光影与景深"),
+    re.compile(r"电影级光影"),
+    re.compile(r"细腻光影层次"),
+    re.compile(r"开篇定场氛围"),
+    re.compile(r"悬念张力定格"),
+    re.compile(r"情绪拉满"),
+    re.compile(r"动态张力瞬间"),
+    re.compile(r"高速运动模糊与粒子特效"),
+    re.compile(r"画面表现[:：]"),
+    re.compile(r"无文字无水印"),
+    re.compile(r"柔和棚拍轮廓光"),
+    re.compile(r"^(?:远景横移|中景推进|双人中近景|低机位仰拍|特写镜头|过肩镜头|全景俯拍|推近特写|特写)$"),
+)
+
+
+def _clean_card_scene_text(visual_prompt: str, narration: str = "") -> str:
+    """Strip internal image-gen prompt templates & character anchor dumps for viewer-facing cards."""
+    text = (visual_prompt or "").strip()
+    if text:
+        # 1. Remove injected character appearance anchor dump (`角色定妆：...`)
+        text = _CARD_BOILERPLATE_ANCHOR_RE.sub("", text).strip()
+
+        # 2. If `画面表现：` marker exists, keep the cinematic scene description after it
+        if "画面表现：" in text or "画面表现:" in text:
+            text = _CARD_SCENE_PREFIX_RE.sub("", text).strip()
+
+        # 3. Filter remaining internal image-gen style/camera/composition boilerplate tokens
+        parts = [p.strip() for p in re.split(r"[，,；;]+", text) if p.strip()]
+        kept: list[str] = []
+        for part in parts:
+            cleaned_part = part
+            for pat in _CARD_BOILERPLATE_CLAUSE_PATTERNS:
+                cleaned_part = pat.sub("", cleaned_part).strip()
+            cleaned_part = cleaned_part.strip("，,、；; ")
+            if cleaned_part:
+                kept.append(cleaned_part)
+        text = "，".join(kept).strip("，,、；; ")
+
+    if not text:
+        text = (narration or "").strip()
+    return text
+
+
+def _measure_text_w(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> int:
+    if not text:
+        return 0
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return int(bbox[2] - bbox[0])
+
+
 def _wrap_text_lines(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -454,29 +526,80 @@ def _wrap_text_lines(
     max_width: int,
     max_lines: int = 8,
 ) -> list[str]:
-    """按像素宽度对中英文混排文本做自然折行，超出 max_lines 时末尾省略。"""
+    """按像素宽度对中英文混排文本做自然折行（含中文避头尾标点），超出 max_lines 时末尾省略。"""
     cleaned = " ".join((text or "").strip().split())
     if not cleaned:
         return []
 
-    lines: list[str] = []
+    all_lines: list[str] = []
     buf = ""
     for ch in cleaned:
+        if not buf and ch == " ":
+            continue
+        if not buf and ch in _NO_LINE_START_PUNCT and all_lines:
+            all_lines[-1] = all_lines[-1] + ch
+            continue
+
         candidate = buf + ch
-        bbox = draw.textbbox((0, 0), candidate, font=font)
-        w = bbox[2] - bbox[0]
-        if w <= max_width or not buf:
+        if _measure_text_w(draw, candidate, font) <= max_width or not buf:
             buf = candidate
-        else:
-            lines.append(buf)
-            buf = ch
-            if len(lines) >= max_lines:
-                break
-    if buf and len(lines) < max_lines:
-        lines.append(buf)
-    elif buf and lines:
-        last = lines[-1]
-        lines[-1] = (last[:-1] + "…") if len(last) > 1 else "…"
+            continue
+
+        if ch == " ":
+            all_lines.append(buf.rstrip())
+            buf = ""
+            continue
+
+        if ch in _NO_LINE_START_PUNCT:
+            # 避头标点：尽量拉前字共同换至下一行，杜绝孤立句号/逗号出现在行首
+            cut = len(buf) - 1
+            while cut > 0 and buf[cut] in _NO_LINE_START_PUNCT:
+                cut -= 1
+            while cut > 0 and buf[cut - 1] in _NO_LINE_END_PUNCT:
+                cut -= 1
+            if cut > 0:
+                candidate_next = buf[cut:].lstrip() + ch
+                if (
+                    candidate_next
+                    and candidate_next[0] not in _NO_LINE_START_PUNCT
+                    and _measure_text_w(draw, candidate_next, font) <= max_width
+                ):
+                    all_lines.append(buf[:cut].rstrip())
+                    buf = candidate_next
+                    continue
+            # 极窄容器兜底：将标点挂在当前行尾，也不让它落到下一行首
+            buf = buf + ch
+            continue
+
+        # 避尾标点：不让左引号/左括号孤悬行尾
+        cut = len(buf)
+        while cut > 0 and buf[cut - 1] in _NO_LINE_END_PUNCT:
+            cut -= 1
+        if 0 < cut < len(buf):
+            candidate_next = buf[cut:] + ch
+            if _measure_text_w(draw, candidate_next, font) <= max_width:
+                all_lines.append(buf[:cut].rstrip())
+                buf = candidate_next
+                continue
+
+        all_lines.append(buf.rstrip())
+        buf = ch
+
+    if buf.strip():
+        all_lines.append(buf.rstrip())
+
+    if len(all_lines) <= max_lines:
+        return all_lines
+
+    lines = all_lines[:max_lines]
+    last = lines[-1].rstrip()
+    while last and last[-1] in _NO_LINE_END_PUNCT:
+        last = last[:-1]
+    while len(last) > 1 and _measure_text_w(draw, last + "…", font) > max_width:
+        last = last[:-1]
+        while len(last) > 1 and last[-1] in _NO_LINE_END_PUNCT:
+            last = last[:-1]
+    lines[-1] = (last if last else lines[-1][:1]) + "…"
     return lines
 
 
@@ -617,8 +740,8 @@ def _render_placeholder_card(
         width=2,
     )
 
-    # 画面提示摘要
-    vp_text = (shot.visual_prompt or "").strip()
+    # 画面提示摘要（清洗内部生图模板与角色定妆串，仅保留观影级画面描述）
+    vp_text = _clean_card_scene_text(shot.visual_prompt or "", shot.narration or "")
     if vp_text:
         vp_lines = _wrap_text_lines(
             draw,

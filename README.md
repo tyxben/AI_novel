@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v4.7-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v4.8-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -37,7 +37,11 @@
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
 
-### 漫剧高潮镜头真动态 I2V 图生视频引擎 & 成本熔断（v4.7） `NEW`
+### 小说创作者工作台重构 & 实测视觉/体检质量打磨（v4.8） `NEW`
+- **5 阶段单行工作台 + 双栏沉浸读写器（`novel/[id]/page.tsx` + `chapters-section.tsx` + `overview-section.tsx`）** — 将顶部 14 个平铺按钮重构为 `创作总览 / 正文读写 / 资产圣经 / 主编体检 / 发布宣发` 5 大阶段主导航与轻量二级切换；「正文读写」升级为左目录（搜索/筛选/批量发布）+ 右沉浸式中文阅读/编辑双栏画布（字号切换、本章一键广播剧/漫剧/校对）；总览升级书本英雄卡与快捷动线，全球侧边栏支持一键折叠释放写作宽屏画布
+- **实测视觉与 128K 体检精准修复（`publishing_kit.py` + `character_portrait.py` + `storyboard_renderer.py` + `volume_health_audit.py`）** — 自动识别并跳过离线占位定妆卡避免推文封面标题叠字、渲染前剥离中文字体不支持的 emoji 消灭 `□` 豆腐块、新增中文避头尾标点换行与内部提示词清洗消灭分镜卡孤立标点/prompt 外露、校准 128K 体检分类扣分封顶与债务归一化去重
+
+### 漫剧高潮镜头真动态 I2V 图生视频引擎 & 成本熔断（v4.7）
 - **SiliconFlow Wan2.1 I2V 适配器 & 全 5 引擎 `/analytics` 记账（`src/videogen/siliconflow_backend.py` + `base_backend.py`）** — 新增高性价比 `Wan-AI/Wan2.1-I2V-14B-720P` 图生视频后端（复用 `SILICONFLOW_API_KEY`，无首帧自动切 T2V）；全 5 个视频后端（SiliconFlow / 可灵 / 即梦 / MiniMax / Sora）自动记入 `/analytics`（`category="video"`），视频下载强制 SSRF 校验、200 MB 流式上限与原子落盘
 - **单镜 I2V 缓存（`$0` 复用）+ 镜头数/预算硬熔断（`storyboard_renderer.py` + `storyboard_auto_producer.py`）** — 按 `visual_prompt + 首帧哈希 + 引擎 + 时长` 持久化单镜动态片段（`storyboards/chapter_XXX_shot_YY_i2v.mp4`），重渲染调整字幕/BGM/转场零重复花钱；默认单章最多新生成 3 个高潮镜头（支持自定义 `max_ai_video_shots` 与 `max_ai_video_budget_usd`），超限自动降级免费 Ken Burns 运镜
 - **全端透传与分镜抽屉实时成本预估（API / Worker / MCP / CLI / `storyboard-studio-drawer.tsx`）** — 分镜抽屉启用 AI 动态视频时自动展开引擎选择、单章上限、缓存复用与实时花费预估，单镜显示「已缓存 I2V 片段（$0 复用）」徽章

@@ -12,7 +12,15 @@ import { ActiveTaskPanel } from "@/components/feature/novel/active-task-panel";
 import {
   tabActive,
   tabInactive,
-  type NovelTabKey,
+  subTabActive,
+  subTabInactive,
+  btnPrimary,
+  inputCls,
+  type NovelStageKey,
+  type AssetsSubTab,
+  type EditorialSubTab,
+  type PublishSubTab,
+  type StudioNavigateTarget,
   type DrawerChapterTarget,
 } from "@/components/feature/novel/shared-styles";
 import {
@@ -31,6 +39,8 @@ import {
   Presentation,
   Palette,
   Activity,
+  Film,
+  ArrowUpRight,
 } from "lucide-react";
 
 function TabLoadingFallback() {
@@ -42,34 +52,103 @@ function TabLoadingFallback() {
   );
 }
 
-// ─── Lazy-loaded non-initial tabs ─────────────────────────────────────
-const ChaptersSection = dynamic(() => import("@/components/feature/novel/chapters-section").then((m) => m.ChaptersSection), { ssr: false, loading: () => <TabLoadingFallback /> });
-const SettingsEditorSection = dynamic(() => import("@/components/feature/novel/settings-editor-section").then((m) => m.SettingsEditorSection), { ssr: false, loading: () => <TabLoadingFallback /> });
-const FeedbackSection = dynamic(() => import("@/components/feature/novel/feedback-edit-sections").then((m) => m.FeedbackSection), { ssr: false, loading: () => <TabLoadingFallback /> });
-const EditSection = dynamic(() => import("@/components/feature/novel/feedback-edit-sections").then((m) => m.EditSection), { ssr: false, loading: () => <TabLoadingFallback /> });
-const AgentChatSection = dynamic(() => import("@/components/feature/novel/agent-chat-section").then((m) => m.AgentChatSection), { ssr: false, loading: () => <TabLoadingFallback /> });
-const NarrativeControlSection = dynamic(() => import("@/components/feature/novel/narrative-control-section").then((m) => m.NarrativeControlSection), { ssr: false, loading: () => <TabLoadingFallback /> });
-const AssetBiblePanel = dynamic(() => import("@/components/feature/asset-bible-panel").then((m) => m.AssetBiblePanel), { ssr: false, loading: () => <TabLoadingFallback /> });
-const EditorialStudioPanel = dynamic(() => import("@/components/feature/editorial-studio-panel").then((m) => m.EditorialStudioPanel), { ssr: false, loading: () => <TabLoadingFallback /> });
-const PublishingStudioPanel = dynamic(() => import("@/components/feature/publishing-studio-panel").then((m) => m.PublishingStudioPanel), { ssr: false, loading: () => <TabLoadingFallback /> });
+// ─── Lazy-loaded non-initial views ────────────────────────────────────
+const ChaptersSection = dynamic(
+  () => import("@/components/feature/novel/chapters-section").then((m) => m.ChaptersSection),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const SettingsEditorSection = dynamic(
+  () => import("@/components/feature/novel/settings-editor-section").then((m) => m.SettingsEditorSection),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const FeedbackSection = dynamic(
+  () => import("@/components/feature/novel/feedback-edit-sections").then((m) => m.FeedbackSection),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const EditSection = dynamic(
+  () => import("@/components/feature/novel/feedback-edit-sections").then((m) => m.EditSection),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const AgentChatSection = dynamic(
+  () => import("@/components/feature/novel/agent-chat-section").then((m) => m.AgentChatSection),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const NarrativeControlSection = dynamic(
+  () => import("@/components/feature/novel/narrative-control-section").then((m) => m.NarrativeControlSection),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const AssetBiblePanel = dynamic(
+  () => import("@/components/feature/asset-bible-panel").then((m) => m.AssetBiblePanel),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const EditorialStudioPanel = dynamic(
+  () => import("@/components/feature/editorial-studio-panel").then((m) => m.EditorialStudioPanel),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const PublishingStudioPanel = dynamic(
+  () => import("@/components/feature/publishing-studio-panel").then((m) => m.PublishingStudioPanel),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
 
 // ─── Lazy-loaded drawers ──────────────────────────────────────────────
-const WritersRoomDrawer = dynamic(() => import("@/components/feature/writers-room-drawer").then((m) => m.WritersRoomDrawer), { ssr: false });
-const AudioDramaDrawer = dynamic(() => import("@/components/feature/audio-drama-drawer").then((m) => m.AudioDramaDrawer), { ssr: false });
-const StoryboardStudioDrawer = dynamic(() => import("@/components/feature/storyboard-studio-drawer").then((m) => m.StoryboardStudioDrawer), { ssr: false });
-const IpDeckDrawer = dynamic(() => import("@/components/feature/ip-deck-drawer").then((m) => m.IpDeckDrawer), { ssr: false });
+const WritersRoomDrawer = dynamic(
+  () => import("@/components/feature/writers-room-drawer").then((m) => m.WritersRoomDrawer),
+  { ssr: false }
+);
+const AudioDramaDrawer = dynamic(
+  () => import("@/components/feature/audio-drama-drawer").then((m) => m.AudioDramaDrawer),
+  { ssr: false }
+);
+const StoryboardStudioDrawer = dynamic(
+  () => import("@/components/feature/storyboard-studio-drawer").then((m) => m.StoryboardStudioDrawer),
+  { ssr: false }
+);
+const IpDeckDrawer = dynamic(
+  () => import("@/components/feature/ip-deck-drawer").then((m) => m.IpDeckDrawer),
+  { ssr: false }
+);
 
-const TABS: ReadonlyArray<{ key: NovelTabKey; label: string; icon: typeof BookOpenText }> = [
-  { key: "overview", label: "总览", icon: BookOpenText },
-  { key: "chapters", label: "章节", icon: FileText },
-  { key: "settings", label: "设定", icon: Settings2 },
+// ─── 5 Primary Creator Studio Stages ──────────────────────────────────
+const STAGES: ReadonlyArray<{
+  key: NovelStageKey;
+  label: string;
+  icon: typeof BookOpenText;
+}> = [
+  { key: "overview", label: "创作总览", icon: BookOpenText },
+  { key: "chapters", label: "正文读写", icon: FileText },
   { key: "assets", label: "资产圣经", icon: Palette },
   { key: "editorial", label: "主编体检", icon: Activity },
   { key: "publish", label: "发布宣发", icon: Send },
-  { key: "feedback", label: "反馈", icon: MessageSquare },
-  { key: "edit", label: "AI编辑", icon: Pencil },
-  { key: "agent", label: "Agent 对话", icon: Bot },
-  { key: "narrative", label: "叙事控制", icon: GitBranch },
+];
+
+const ASSETS_SUBTABS: ReadonlyArray<{
+  key: AssetsSubTab;
+  label: string;
+  icon: typeof Palette;
+}> = [
+  { key: "bible", label: "IP 资产圣经", icon: Palette },
+  { key: "settings", label: "角色与世界观设定", icon: Settings2 },
+  { key: "narrative", label: "叙事控制与伏笔", icon: GitBranch },
+];
+
+const EDITORIAL_SUBTABS: ReadonlyArray<{
+  key: EditorialSubTab;
+  label: string;
+  icon: typeof Activity;
+}> = [
+  { key: "studio", label: "128K 体检 & 黄金三章", icon: Activity },
+  { key: "agent", label: "Agent 智能对话", icon: Bot },
+  { key: "feedback", label: "读者反馈改稿", icon: MessageSquare },
+  { key: "edit", label: "AI 精准编辑", icon: Pencil },
+];
+
+const PUBLISH_SUBTABS: ReadonlyArray<{
+  key: PublishSubTab;
+  label: string;
+  icon: typeof Send;
+}> = [
+  { key: "publishing", label: "EPUB3 & 平台宣发", icon: Send },
+  { key: "media", label: "音画衍生 & 路演工坊", icon: Film },
 ];
 
 export default function NovelDetailPage({
@@ -78,24 +157,99 @@ export default function NovelDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
+
+  // Drawers
   const [writersRoomOpen, setWritersRoomOpen] = useState(false);
   const [audioDramaTarget, setAudioDramaTarget] = useState<DrawerChapterTarget | null>(null);
   const [storyboardTarget, setStoryboardTarget] = useState<DrawerChapterTarget | null>(null);
   const [ipDeckOpen, setIpDeckOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<NovelTabKey>("overview");
-  const [visitedTabs, setVisitedTabs] = useState<Set<NovelTabKey>>(
-    () => new Set<NovelTabKey>(["overview"])
+
+  // 5-Stage navigation + per-stage secondary sub-tabs
+  const [activeStage, setActiveStage] = useState<NovelStageKey>("overview");
+  const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>("bible");
+  const [editorialSubTab, setEditorialSubTab] = useState<EditorialSubTab>("studio");
+  const [publishSubTab, setPublishSubTab] = useState<PublishSubTab>("publishing");
+
+  // External chapter focus request (e.g. clicking "阅读第 N 章" from Overview)
+  const [requestedChapter, setRequestedChapter] = useState<{
+    chapterNum: number;
+    nonce: number;
+  } | null>(null);
+
+  // Selected chapter for Media & Pitch Studio launcher (defaults to Chapter 1 / first chapter)
+  const [mediaChapterNum, setMediaChapterNum] = useState<number | null>(null);
+
+  // Track lazy-mounted persistent panels so state is preserved on tab switches
+  const [visitedPanels, setVisitedPanels] = useState<Set<string>>(
+    () => new Set<string>(["overview"])
   );
 
-  const handleSelectTab = useCallback((tab: NovelTabKey) => {
-    setActiveTab(tab);
-    setVisitedTabs((prev) => {
-      if (prev.has(tab)) return prev;
+  const markVisited = useCallback((panelKey: string) => {
+    setVisitedPanels((prev) => {
+      if (prev.has(panelKey)) return prev;
       const next = new Set(prev);
-      next.add(tab);
+      next.add(panelKey);
       return next;
     });
   }, []);
+
+  const handleSelectStage = useCallback(
+    (stage: NovelStageKey) => {
+      setActiveStage(stage);
+      markVisited(stage);
+    },
+    [markVisited]
+  );
+
+  const handleSelectAssetsSubTab = useCallback(
+    (sub: AssetsSubTab) => {
+      setAssetsSubTab(sub);
+      markVisited(`assets:${sub}`);
+    },
+    [markVisited]
+  );
+
+  const handleSelectEditorialSubTab = useCallback(
+    (sub: EditorialSubTab) => {
+      setEditorialSubTab(sub);
+      markVisited(`editorial:${sub}`);
+    },
+    [markVisited]
+  );
+
+  const handleSelectPublishSubTab = useCallback(
+    (sub: PublishSubTab) => {
+      setPublishSubTab(sub);
+      markVisited(`publish:${sub}`);
+    },
+    [markVisited]
+  );
+
+  const handleNavigate = useCallback(
+    (target: StudioNavigateTarget) => {
+      setActiveStage(target.stage);
+      markVisited(target.stage);
+      if (target.chapterNum != null) {
+        setRequestedChapter((prev) => ({
+          chapterNum: target.chapterNum!,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+      }
+      if (target.assetsSubTab) {
+        setAssetsSubTab(target.assetsSubTab);
+        markVisited(`assets:${target.assetsSubTab}`);
+      }
+      if (target.editorialSubTab) {
+        setEditorialSubTab(target.editorialSubTab);
+        markVisited(`editorial:${target.editorialSubTab}`);
+      }
+      if (target.publishSubTab) {
+        setPublishSubTab(target.publishSubTab);
+        markVisited(`publish:${target.publishSubTab}`);
+      }
+    },
+    [markVisited]
+  );
 
   const handleCloseWritersRoom = useCallback(() => setWritersRoomOpen(false), []);
   const handleCloseAudioDrama = useCallback(() => setAudioDramaTarget(null), []);
@@ -108,13 +262,36 @@ export default function NovelDetailPage({
     setStoryboardTarget({ chapterNum, title });
   }, []);
   const handleGoToChapters = useCallback(() => {
-    handleSelectTab("chapters");
-  }, [handleSelectTab]);
+    handleSelectStage("chapters");
+  }, [handleSelectStage]);
 
   const { data: novel, isLoading, isError, error } = useNovel(id);
   const qc = useQueryClient();
   const { data: tasks } = useTasks(20);
   const taskStreamsRef = useRef<Map<string, () => void>>(new Map());
+
+  const chapters = useMemo(() => novel?.chapters ?? [], [novel?.chapters]);
+
+  // Default Media Studio chapter selector to the FIRST chapter (Chapter 1)
+  useEffect(() => {
+    if (chapters.length === 0) {
+      setMediaChapterNum(null);
+      return;
+    }
+    setMediaChapterNum((prev) => {
+      if (prev != null && chapters.some((c: any) => c.chapter_number === prev)) {
+        return prev;
+      }
+      return chapters[0].chapter_number;
+    });
+  }, [chapters]);
+
+  const selectedMediaChapter = useMemo(() => {
+    if (chapters.length === 0) return null;
+    return (
+      chapters.find((c: any) => c.chapter_number === mediaChapterNum) ?? chapters[0]
+    );
+  }, [chapters, mediaChapterNum]);
 
   const activeTaskIds = useMemo(() => {
     if (!tasks) return [];
@@ -140,12 +317,10 @@ export default function NovelDetailPage({
   const activeTaskIdsKey = activeTaskIds.join(",");
 
   // Real-time SSE streaming for active tasks in this novel workspace
-  // (with automatic polling fallback inside subscribeTaskProgress)
   useEffect(() => {
     const activeSet = new Set(activeTaskIds);
     const streams = taskStreamsRef.current;
 
-    // Unsubscribe tasks that are no longer active
     for (const [taskId, unsub] of streams.entries()) {
       if (!activeSet.has(taskId)) {
         unsub();
@@ -193,7 +368,6 @@ export default function NovelDetailPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTaskIdsKey, id, qc]);
 
-  // Clean up all task SSE subscriptions when switching novels or unmounting
   useEffect(() => {
     const streams = taskStreamsRef.current;
     return () => {
@@ -238,81 +412,57 @@ export default function NovelDetailPage({
     );
   }
 
-  const isFullWidthTab =
-    activeTab === "agent" ||
-    activeTab === "assets" ||
-    activeTab === "editorial" ||
-    activeTab === "publish";
+  const showRightTaskRail = activeStage === "overview";
 
   return (
     <>
       <PageHeader
-        eyebrow="小说项目"
+        eyebrow="小说创作工坊"
         title={novel.title || `项目 ${id}`}
         description={`${novel.genre} / ${novel.style_name || "默认风格"} / 目标 ${((novel.target_words ?? 0) / 10000).toFixed(0)} 万字`}
       />
 
-      {/* Tab navigation */}
-      <div className="flex flex-wrap gap-2 px-6 pb-2 pt-2 md:px-8 overflow-x-auto">
-        {TABS.map((tab) => (
-          <button
-            key={tab.key}
-            onClick={() => handleSelectTab(tab.key)}
-            className={activeTab === tab.key ? tabActive : tabInactive}
-          >
-            <tab.icon className="mr-1.5 inline h-4 w-4" />
-            {tab.label}
-          </button>
-        ))}
-        <div className="ml-auto flex flex-wrap items-center gap-2">
-          {(novel.chapters?.length ?? 0) > 0 && (
-            <>
+      {/* 5-Stage Single-Row Studio Navigation Bar */}
+      <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-6 py-2.5 md:px-8">
+        <div
+          role="tablist"
+          aria-label="小说创作阶段"
+          className="flex items-center gap-1.5 overflow-x-auto"
+        >
+          {STAGES.map((stage) => {
+            const Icon = stage.icon;
+            const active = activeStage === stage.key;
+            return (
               <button
+                key={stage.key}
                 type="button"
-                onClick={() => {
-                  const latest = novel.chapters![novel.chapters!.length - 1];
-                  setAudioDramaTarget({ chapterNum: latest.chapter_number, title: latest.title });
-                }}
-                className={tabInactive + " border border-slate-200 bg-white"}
+                onClick={() => handleSelectStage(stage.key)}
+                className={active ? tabActive : tabInactive}
               >
-                <Headphones className="mr-1.5 inline h-4 w-4 text-emerald-600" />
-                广播剧
+                <Icon className="mr-1.5 h-4 w-4 shrink-0" />
+                {stage.label}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const latest = novel.chapters![novel.chapters!.length - 1];
-                  setStoryboardTarget({ chapterNum: latest.chapter_number, title: latest.title });
-                }}
-                className={tabInactive + " border border-slate-200 bg-white"}
-              >
-                <Clapperboard className="mr-1.5 inline h-4 w-4 text-indigo-600" />
-                漫剧分镜
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => setIpDeckOpen(true)}
-            className={tabInactive + " border border-slate-200 bg-white"}
-          >
-            <Presentation className="mr-1.5 inline h-4 w-4 text-amber-600" />
-            IP 提案 PPT
-          </button>
-          <button
-            type="button"
-            onClick={() => setWritersRoomOpen(true)}
-            className={tabInactive + " border border-slate-200 bg-white"}
-          >
-            <Sparkles className="mr-1.5 inline h-4 w-4 text-accent" />
-            编剧室
-          </button>
+            );
+          })}
         </div>
+
+        <button
+          type="button"
+          onClick={() => setWritersRoomOpen(true)}
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-accent/25 bg-accent/5 px-3.5 py-2 text-sm font-semibold text-accent transition hover:bg-accent/10 cursor-pointer whitespace-nowrap"
+        >
+          <Sparkles className="h-4 w-4" />
+          编剧室
+        </button>
       </div>
 
       {/* Drawers — dynamically loaded and mounted only when opened */}
       {writersRoomOpen && (
-        <WritersRoomDrawer novelId={id} open={writersRoomOpen} onClose={handleCloseWritersRoom} />
+        <WritersRoomDrawer
+          novelId={id}
+          open={writersRoomOpen}
+          onClose={handleCloseWritersRoom}
+        />
       )}
       {audioDramaTarget !== null && (
         <AudioDramaDrawer
@@ -335,75 +485,322 @@ export default function NovelDetailPage({
         />
       )}
       {ipDeckOpen && (
-        <IpDeckDrawer novelId={id} novelTitle={novel.title} open={ipDeckOpen} onClose={handleCloseIpDeck} />
+        <IpDeckDrawer
+          novelId={id}
+          novelTitle={novel.title}
+          open={ipDeckOpen}
+          onClose={handleCloseIpDeck}
+        />
       )}
 
+      {/* Main Workspace Area */}
       <div
-        className={`grid gap-5 px-6 py-4 md:px-8 overflow-hidden ${
-          isFullWidthTab ? "" : "xl:grid-cols-[minmax(0,1.45fr)_360px]"
+        className={`grid gap-5 px-6 py-5 md:px-8 ${
+          showRightTaskRail ? "xl:grid-cols-[minmax(0,1.45fr)_340px]" : ""
         }`}
       >
-        {/* Left column — lazy-mount on first visit, then CSS toggle preserves state */}
         <div className="min-w-0 space-y-5">
-          <div style={{ display: activeTab === "overview" ? "block" : "none" }}>
-            <OverviewSection novel={novel} id={id} />
+          {/* Show active background task panel inline on full-width stages when tasks are running */}
+          {!showRightTaskRail && activeTaskIds.length > 0 && (
+            <ActiveTaskPanel novelId={id} />
+          )}
+
+          {/* Stage 1: 创作总览 */}
+          <div style={{ display: activeStage === "overview" ? "block" : "none" }}>
+            <OverviewSection
+              novel={novel}
+              id={id}
+              onNavigate={handleNavigate}
+              onOpenAudioDrama={handleOpenAudioDrama}
+              onOpenStoryboard={handleOpenStoryboard}
+            />
           </div>
-          {visitedTabs.has("chapters") && (
-            <div style={{ display: activeTab === "chapters" ? "block" : "none" }}>
+
+          {/* Stage 2: 正文读写 (Split-Pane Reader/Editor) */}
+          {visitedPanels.has("chapters") && (
+            <div style={{ display: activeStage === "chapters" ? "block" : "none" }}>
               <ChaptersSection
-                chapters={novel.chapters ?? []}
+                chapters={chapters}
                 novelId={id}
+                initialChapterNum={requestedChapter?.chapterNum ?? null}
+                initialChapterNonce={requestedChapter?.nonce ?? 0}
                 onOpenAudioDrama={handleOpenAudioDrama}
                 onOpenStoryboard={handleOpenStoryboard}
+                onNavigate={handleNavigate}
               />
             </div>
           )}
-          {visitedTabs.has("settings") && (
-            <div style={{ display: activeTab === "settings" ? "block" : "none" }}>
-              <SettingsEditorSection novelId={id} />
+
+          {/* Stage 3: 资产圣经 (Defaults directly to IP 资产圣经) */}
+          {activeStage === "assets" && (
+            <div className="space-y-4">
+              <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1">
+                {ASSETS_SUBTABS.map((sub) => {
+                  const Icon = sub.icon;
+                  return (
+                    <button
+                      key={sub.key}
+                      type="button"
+                      onClick={() => handleSelectAssetsSubTab(sub.key)}
+                      className={
+                        assetsSubTab === sub.key ? subTabActive : subTabInactive
+                      }
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {sub.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {assetsSubTab === "bible" && (
+                <AssetBiblePanel
+                  novelId={id}
+                  novelTitle={novel.title}
+                  onGoToChapters={handleGoToChapters}
+                />
+              )}
+              {visitedPanels.has("assets:settings") && (
+                <div style={{ display: assetsSubTab === "settings" ? "block" : "none" }}>
+                  <SettingsEditorSection novelId={id} />
+                </div>
+              )}
+              {visitedPanels.has("assets:narrative") && (
+                <div style={{ display: assetsSubTab === "narrative" ? "block" : "none" }}>
+                  <NarrativeControlSection novelId={id} />
+                </div>
+              )}
             </div>
           )}
-          {activeTab === "assets" && (
-            <AssetBiblePanel
-              novelId={id}
-              novelTitle={novel.title}
-              onGoToChapters={handleGoToChapters}
-            />
-          )}
-          {activeTab === "editorial" && (
-            <EditorialStudioPanel
-              novelId={id}
-              novelTitle={novel.title}
-              totalChapters={novel.chapters?.length ?? 0}
-            />
-          )}
-          {activeTab === "publish" && (
-            <PublishingStudioPanel novelId={id} novelTitle={novel.title} />
-          )}
-          {visitedTabs.has("feedback") && (
-            <div style={{ display: activeTab === "feedback" ? "block" : "none" }}>
-              <FeedbackSection novelId={id} totalChapters={novel.total_chapters ?? 0} />
+
+          {/* Stage 4: 主编体检 (Defaults directly to 128K 体检 & 黄金三章) */}
+          {activeStage === "editorial" && (
+            <div className="space-y-4">
+              <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1">
+                {EDITORIAL_SUBTABS.map((sub) => {
+                  const Icon = sub.icon;
+                  return (
+                    <button
+                      key={sub.key}
+                      type="button"
+                      onClick={() => handleSelectEditorialSubTab(sub.key)}
+                      className={
+                        editorialSubTab === sub.key ? subTabActive : subTabInactive
+                      }
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {sub.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {editorialSubTab === "studio" && (
+                <EditorialStudioPanel
+                  novelId={id}
+                  novelTitle={novel.title}
+                  totalChapters={chapters.length}
+                />
+              )}
+              {visitedPanels.has("editorial:agent") && (
+                <div
+                  style={{ display: editorialSubTab === "agent" ? "block" : "none" }}
+                  className="overflow-hidden"
+                >
+                  <AgentChatSection novelId={id} />
+                </div>
+              )}
+              {visitedPanels.has("editorial:feedback") && (
+                <div style={{ display: editorialSubTab === "feedback" ? "block" : "none" }}>
+                  <FeedbackSection
+                    novelId={id}
+                    totalChapters={novel.total_chapters ?? 0}
+                  />
+                </div>
+              )}
+              {visitedPanels.has("editorial:edit") && (
+                <div style={{ display: editorialSubTab === "edit" ? "block" : "none" }}>
+                  <EditSection novelId={id} />
+                </div>
+              )}
             </div>
           )}
-          {visitedTabs.has("edit") && (
-            <div style={{ display: activeTab === "edit" ? "block" : "none" }}>
-              <EditSection novelId={id} />
-            </div>
-          )}
-          {visitedTabs.has("agent") && (
-            <div style={{ display: activeTab === "agent" ? "block" : "none" }} className="overflow-hidden">
-              <AgentChatSection novelId={id} />
-            </div>
-          )}
-          {visitedTabs.has("narrative") && (
-            <div style={{ display: activeTab === "narrative" ? "block" : "none" }}>
-              <NarrativeControlSection novelId={id} />
+
+          {/* Stage 5: 发布宣发 (Defaults directly to EPUB3 & 平台宣发) */}
+          {activeStage === "publish" && (
+            <div className="space-y-4">
+              <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1">
+                {PUBLISH_SUBTABS.map((sub) => {
+                  const Icon = sub.icon;
+                  return (
+                    <button
+                      key={sub.key}
+                      type="button"
+                      onClick={() => handleSelectPublishSubTab(sub.key)}
+                      className={
+                        publishSubTab === sub.key ? subTabActive : subTabInactive
+                      }
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {sub.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {publishSubTab === "publishing" && (
+                <PublishingStudioPanel novelId={id} novelTitle={novel.title} />
+              )}
+
+              {publishSubTab === "media" && (
+                <div className="space-y-5">
+                  {/* Chapter Selector Bar (defaults to Chapter 1) */}
+                  <div className="flex flex-col gap-3 rounded-[22px] border border-slate-200/80 bg-white p-5 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <h3 className="text-base font-semibold text-ink">
+                        音画衍生 & 路演工坊
+                      </h3>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        选择目标章节一键启动多角色广播剧或漫剧分镜，或为整书生成 10 页 IP 路演提案 PPT。
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2.5 sm:min-w-[280px]">
+                      <label
+                        htmlFor="media-chapter-select"
+                        className="shrink-0 text-xs font-semibold text-slate-500"
+                      >
+                        目标章节
+                      </label>
+                      {chapters.length > 0 ? (
+                        <select
+                          id="media-chapter-select"
+                          value={selectedMediaChapter?.chapter_number ?? chapters[0].chapter_number}
+                          onChange={(e) => setMediaChapterNum(Number(e.target.value))}
+                          className={inputCls + " py-2"}
+                        >
+                          {chapters.map((ch: any) => (
+                            <option key={ch.chapter_number} value={ch.chapter_number}>
+                              第 {ch.chapter_number} 章 · {ch.title || `第 ${ch.chapter_number} 章`}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="text-xs text-slate-400">暂无已生成章节</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 3-Card Studio Launcher */}
+                  <div className="grid gap-4 md:grid-cols-3">
+                    {/* Card 1: Audio Drama */}
+                    <div className="flex flex-col justify-between rounded-[22px] border border-emerald-200/70 bg-gradient-to-br from-white to-emerald-50/40 p-5 shadow-sm">
+                      <div>
+                        <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-emerald-100/80 text-emerald-700">
+                          <Headphones className="h-5 w-5" />
+                        </div>
+                        <h4 className="mt-4 text-base font-semibold text-ink">
+                          多角色广播剧
+                        </h4>
+                        <p className="mt-1.5 text-sm leading-6 text-slate-600">
+                          自动拆解旁白与角色对白、绑定音色并批量合成有声广播剧成片。
+                        </p>
+                        {selectedMediaChapter && (
+                          <p className="mt-3 rounded-xl bg-white/80 px-3 py-1.5 text-xs text-emerald-700 ring-1 ring-emerald-200/70">
+                            当前选中：第 {selectedMediaChapter.chapter_number} 章《
+                            {selectedMediaChapter.title || `第 ${selectedMediaChapter.chapter_number} 章`}》
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!selectedMediaChapter}
+                        onClick={() => {
+                          if (!selectedMediaChapter) return;
+                          handleOpenAudioDrama(
+                            selectedMediaChapter.chapter_number,
+                            selectedMediaChapter.title
+                          );
+                        }}
+                        className={btnPrimary + " mt-5 w-full justify-center bg-emerald-600 hover:bg-emerald-700"}
+                      >
+                        <Headphones className="h-4 w-4" />
+                        启动广播剧工坊
+                        <ArrowUpRight className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    {/* Card 2: Storyboard Studio */}
+                    <div className="flex flex-col justify-between rounded-[22px] border border-indigo-200/70 bg-gradient-to-br from-white to-indigo-50/40 p-5 shadow-sm">
+                      <div>
+                        <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-indigo-100/80 text-indigo-700">
+                          <Clapperboard className="h-5 w-5" />
+                        </div>
+                        <h4 className="mt-4 text-base font-semibold text-ink">
+                          推文漫剧分镜
+                        </h4>
+                        <p className="mt-1.5 text-sm leading-6 text-slate-600">
+                          继承 IP 资产圣经角色视觉锚点，生成分镜脚本、出图提示词与推文短视频素材。
+                        </p>
+                        {selectedMediaChapter && (
+                          <p className="mt-3 rounded-xl bg-white/80 px-3 py-1.5 text-xs text-indigo-700 ring-1 ring-indigo-200/70">
+                            当前选中：第 {selectedMediaChapter.chapter_number} 章《
+                            {selectedMediaChapter.title || `第 ${selectedMediaChapter.chapter_number} 章`}》
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!selectedMediaChapter}
+                        onClick={() => {
+                          if (!selectedMediaChapter) return;
+                          handleOpenStoryboard(
+                            selectedMediaChapter.chapter_number,
+                            selectedMediaChapter.title
+                          );
+                        }}
+                        className={btnPrimary + " mt-5 w-full justify-center bg-indigo-600 hover:bg-indigo-700"}
+                      >
+                        <Clapperboard className="h-4 w-4" />
+                        启动漫剧分镜台
+                        <ArrowUpRight className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    {/* Card 3: IP Pitch Deck PPT */}
+                    <div className="flex flex-col justify-between rounded-[22px] border border-amber-200/70 bg-gradient-to-br from-white to-amber-50/40 p-5 shadow-sm">
+                      <div>
+                        <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-amber-100/80 text-amber-700">
+                          <Presentation className="h-5 w-5" />
+                        </div>
+                        <h4 className="mt-4 text-base font-semibold text-ink">
+                          10 页 IP 路演提案 PPT
+                        </h4>
+                        <p className="mt-1.5 text-sm leading-6 text-slate-600">
+                          面向平台主编与影视改编方，一键生成世界观、核心卖点与商业化路演 PPTX。
+                        </p>
+                        <p className="mt-3 rounded-xl bg-white/80 px-3 py-1.5 text-xs text-amber-700 ring-1 ring-amber-200/70">
+                          作用范围：全书《{novel.title || id}》
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setIpDeckOpen(true)}
+                        className={btnPrimary + " mt-5 w-full justify-center bg-amber-600 hover:bg-amber-700"}
+                      >
+                        <Presentation className="h-4 w-4" />
+                        生成 IP 路演 PPT
+                        <ArrowUpRight className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
 
-        {/* Right column — hidden on agent, assets, editorial & publish tabs to give full width */}
-        {!isFullWidthTab && (
+        {/* Right column — task queue rail on Overview */}
+        {showRightTaskRail && (
           <div className="space-y-5">
             <ActiveTaskPanel novelId={id} />
           </div>

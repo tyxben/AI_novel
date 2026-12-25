@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -27,6 +27,13 @@ import {
   X,
   Scaling,
   ListChecks,
+  BookOpen,
+  ArrowRight,
+  Headphones,
+  Clapperboard,
+  CheckCircle2,
+  FileText,
+  MessageSquare,
 } from "lucide-react";
 import {
   btnPrimary,
@@ -34,14 +41,33 @@ import {
   btnDanger,
   inputCls,
   labelCls,
+  type StudioNavigateTarget,
 } from "./shared-styles";
 
 // ─── Combined Overview Section ────────────────────────────────────────
-export function OverviewSection({ novel, id }: { novel: any; id: string }) {
+export function OverviewSection({
+  novel,
+  id,
+  onNavigate,
+  onOpenAudioDrama,
+  onOpenStoryboard,
+}: {
+  novel: any;
+  id: string;
+  onNavigate?: (target: StudioNavigateTarget) => void;
+  onOpenAudioDrama?: (chapterNum: number, title?: string) => void;
+  onOpenStoryboard?: (chapterNum: number, title?: string) => void;
+}) {
   return (
     <div className="space-y-5">
-      <ProjectOverview novel={novel} id={id} />
+      <ProjectOverview novel={novel} id={id} onNavigate={onNavigate} />
       <ActionButtons novel={novel} id={id} />
+      <LatestChapterPreview
+        chapters={novel.chapters ?? []}
+        onNavigate={onNavigate}
+        onOpenAudioDrama={onOpenAudioDrama}
+        onOpenStoryboard={onOpenStoryboard}
+      />
       <OutlineSection outline={novel.outline} />
       <CharactersSection characters={novel.characters ?? []} />
       <WorldSection worldSetting={novel.world_setting} />
@@ -49,59 +75,158 @@ export function OverviewSection({ novel, id }: { novel: any; id: string }) {
   );
 }
 
-// ─── Project Overview ─────────────────────────────────────────────────
+// ─── Refined Book Hero Card ───────────────────────────────────────────
 export function ProjectOverview({
   novel,
-  id,
+  id: _id,
+  onNavigate,
 }: {
   novel: any;
   id: string;
+  onNavigate?: (target: StudioNavigateTarget) => void;
 }) {
+  const chapters: any[] = novel.chapters ?? [];
+  const totalWordCount = useMemo(
+    () =>
+      chapters.reduce(
+        (sum: number, ch: any) => sum + (Number(ch.word_count) || 0),
+        0
+      ),
+    [chapters]
+  );
+  const publishedCount = useMemo(
+    () => chapters.filter((ch: any) => ch.published).length,
+    [chapters]
+  );
+  const latestChapter =
+    chapters.length > 0 ? chapters[chapters.length - 1] : null;
+  const progress = Math.min(100, Math.max(0, Number(novel.progress ?? 0)));
+
   return (
-    <Panel title="项目概览">
-      <div className="grid grid-cols-2 gap-4 text-sm md:grid-cols-4">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.15em] text-slate-500">
-            状态
-          </p>
-          <div className="mt-1">
+    <section className="rounded-[24px] border border-slate-200/80 bg-gradient-to-br from-white via-white to-shell/70 p-6 shadow-sm">
+      {/* Header Row */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0 flex-1 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
             <StatusBadge status={novel.status} />
+            {novel.genre && (
+              <span className="rounded-full bg-accent/10 px-2.5 py-0.5 text-xs font-semibold text-accent">
+                {novel.genre}
+              </span>
+            )}
+            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+              {novel.style_name || "默认风格"}
+            </span>
           </div>
-        </div>
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.15em] text-slate-500">
-            进度
-          </p>
-          <p className="mt-1 font-semibold text-ink">
-            {novel.progress ?? 0}%
+          <p className="text-sm leading-6 text-slate-600">
+            <span className="font-semibold text-ink">题材核心：</span>
+            {novel.theme || "尚未填写主题简介"}
           </p>
         </div>
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.15em] text-slate-500">
-            章节
+
+        {onNavigate && (
+          <button
+            type="button"
+            onClick={() =>
+              onNavigate({
+                stage: "chapters",
+                chapterNum: latestChapter?.chapter_number,
+              })
+            }
+            className={btnPrimary + " shrink-0"}
+          >
+            <BookOpen className="h-4 w-4" />
+            {chapters.length > 0 ? "继续阅读 / 进入正文读写" : "进入正文读写"}
+            <ArrowRight className="h-4 w-4" />
+          </button>
+        )}
+      </div>
+
+      {/* KPI Metrics Grid */}
+      <div className="mt-5 grid grid-cols-2 gap-3 md:grid-cols-4">
+        <div className="rounded-2xl border border-slate-100 bg-white/90 px-4 py-3">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
+            章节进度
           </p>
-          <p className="mt-1 font-semibold text-ink">
+          <p className="mt-1 text-lg font-semibold text-ink">
             {novel.current_chapter ?? 0} / {novel.total_chapters ?? 0}
           </p>
         </div>
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.15em] text-slate-500">
-            主题
+        <div className="rounded-2xl border border-slate-100 bg-white/90 px-4 py-3">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
+            累计字数
           </p>
-          <p className="mt-1 text-ink">{novel.theme || "-"}</p>
+          <p className="mt-1 text-lg font-semibold text-ink">
+            {totalWordCount > 0 ? `${totalWordCount.toLocaleString()} 字` : "0 字"}
+          </p>
+        </div>
+        <div className="rounded-2xl border border-slate-100 bg-white/90 px-4 py-3">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
+            完成度
+          </p>
+          <p className="mt-1 text-lg font-semibold text-ink">{progress}%</p>
+        </div>
+        <div className="rounded-2xl border border-slate-100 bg-white/90 px-4 py-3">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
+            已发布章节
+          </p>
+          <p className="mt-1 text-lg font-semibold text-ink">
+            {publishedCount} 章
+          </p>
         </div>
       </div>
-      <div className="mt-4 h-2 rounded-full bg-slate-100">
-        <div
-          className="h-2 rounded-full bg-accent transition-all"
-          style={{ width: `${novel.progress ?? 0}%` }}
-        />
+
+      {/* Progress Bar */}
+      <div className="mt-4">
+        <div className="h-2 overflow-hidden rounded-full bg-slate-100">
+          <div
+            className="h-full rounded-full bg-accent transition-all duration-300"
+            style={{ width: `${progress}%` }}
+          />
+        </div>
       </div>
-    </Panel>
+
+      {/* Quick Next-Step Shortcuts */}
+      {onNavigate && chapters.length > 0 && (
+        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
+          <span className="text-xs font-medium text-slate-400">快捷工作流：</span>
+          <button
+            type="button"
+            onClick={() =>
+              onNavigate({ stage: "editorial", editorialSubTab: "studio" })
+            }
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-accent/40 hover:text-accent"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+            去精修黄金三章
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onNavigate({ stage: "editorial", editorialSubTab: "feedback" })
+            }
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-accent/40 hover:text-accent"
+          >
+            <MessageSquare className="h-3.5 w-3.5 text-sky-500" />
+            去反馈改稿
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onNavigate({ stage: "assets", assetsSubTab: "settings" })
+            }
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-accent/40 hover:text-accent"
+          >
+            <Users className="h-3.5 w-3.5 text-indigo-500" />
+            管理角色与设定
+          </button>
+        </div>
+      )}
+    </section>
   );
 }
 
-// ─── Action Buttons ───────────────────────────────────────────────────
+// ─── Clean Action Hub ─────────────────────────────────────────────────
 export function ActionButtons({ novel, id }: { novel: any; id: string }) {
   const router = useRouter();
   const qc = useQueryClient();
@@ -117,14 +242,13 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
   const [showResizeForm, setShowResizeForm] = useState(false);
   const [newTotal, setNewTotal] = useState<number | "">(novel.total_chapters ?? 0);
 
-  // Generation controls
+  // Generation controls (obsolete reactMode removed)
   const [showGenOptions, setShowGenOptions] = useState(false);
   const [batchSize, setBatchSize] = useState(5);
   const [targetTotal, setTargetTotal] = useState<number | "">("");
   const [genStartCh, setGenStartCh] = useState<number | "">("");
   const [genEndCh, setGenEndCh] = useState<number | "">("");
   const [silentMode, setSilentMode] = useState(false);
-  const [reactMode, setReactMode] = useState(false);
 
   // Plan → review → write flow
   const [planTaskId, setPlanTaskId] = useState<string | null>(null);
@@ -133,7 +257,6 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
   const [planError, setPlanError] = useState<string | null>(null);
   const { data: planTaskData } = useTask(planTaskId);
 
-  // Poll plan task completion
   useEffect(() => {
     if (!planTaskData || !planTaskId) return;
     if (planTaskData.status === "completed") {
@@ -164,7 +287,11 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
   const [polishEndCh, setPolishEndCh] = useState<number | "">("");
 
   const buildGenParams = () => {
-    const params: any = { batch_size: batchSize, silent: silentMode, react_mode: reactMode };
+    const params: any = {
+      batch_size: batchSize,
+      silent: silentMode,
+      react_mode: false,
+    };
     if (targetTotal) params.target_total_chapters = Number(targetTotal);
     if (genStartCh) params.start_chapter = Number(genStartCh);
     if (genEndCh) params.end_chapter = Number(genEndCh);
@@ -195,114 +322,138 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
     polishMut.mutate(params);
   };
 
-  const isPlanPolling = !!planTaskId && (!planTaskData || planTaskData.status === "pending" || planTaskData.status === "running");
+  const isPlanPolling =
+    !!planTaskId &&
+    (!planTaskData ||
+      planTaskData.status === "pending" ||
+      planTaskData.status === "running");
 
   return (
-    <Panel title="操作">
+    <Panel title="创作操作台">
       <div className="space-y-4">
-        {/* Main action row */}
-        <div className="flex flex-wrap gap-3">
-          <button
-            className={btnPrimary}
-            onClick={() => {
-              if (showGenOptions) handlePlan();
-              else setShowGenOptions(true);
-            }}
-            disabled={planMut.isPending || isPlanPolling}
-          >
-            {planMut.isPending || isPlanPolling ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <ListChecks className="h-4 w-4" />
-            )}
-            规划大纲
-          </button>
-          <button
-            className={btnSecondary}
-            onClick={() => {
-              if (showGenOptions) handleGenerate();
-              else setShowGenOptions(true);
-            }}
-            disabled={genMut.isPending}
-          >
-            {genMut.isPending ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Play className="h-4 w-4" />
-            )}
-            直接生成
-          </button>
-          <button
-            className={btnSecondary}
-            onClick={() => {
-              if (showPolishOptions) handlePolish();
-              else setShowPolishOptions(true);
-            }}
-            disabled={polishMut.isPending}
-          >
-            {polishMut.isPending ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Sparkles className="h-4 w-4" />
-            )}
-            精修润色
-          </button>
-          <button
-            className={btnSecondary}
-            onClick={() => exportMut.mutate()}
-            disabled={exportMut.isPending}
-          >
-            {exportMut.isPending ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Download className="h-4 w-4" />
-            )}
-            导出
-          </button>
-          <button
-            className={btnSecondary}
-            onClick={() => setShowResizeForm(!showResizeForm)}
-            disabled={resizeMut.isPending}
-          >
-            {resizeMut.isPending ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Scaling className="h-4 w-4" />
-            )}
-            调整章节数
-          </button>
-          {confirmDelete ? (
-            <div className="flex items-center gap-2">
-              <button
-                className={btnDanger}
-                onClick={async () => {
-                  await deleteMut.mutateAsync(id);
-                  router.push("/novel");
-                }}
-              >
-                确认删除
-              </button>
-              <button
-                className={btnSecondary}
-                onClick={() => setConfirmDelete(false)}
-              >
-                取消
-              </button>
-            </div>
-          ) : (
-            <button className={btnDanger} onClick={() => setConfirmDelete(true)}>
-              <Trash2 className="h-4 w-4" />
-              删除
+        {/* Grouped Actions: Creation vs Project Management */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              className={btnPrimary}
+              onClick={() => {
+                if (showGenOptions) handlePlan();
+                else setShowGenOptions(true);
+              }}
+              disabled={planMut.isPending || isPlanPolling}
+            >
+              {planMut.isPending || isPlanPolling ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <ListChecks className="h-4 w-4" />
+              )}
+              规划大纲
             </button>
-          )}
+            <button
+              type="button"
+              className={btnSecondary}
+              onClick={() => {
+                if (showGenOptions) handleGenerate();
+                else setShowGenOptions(true);
+              }}
+              disabled={genMut.isPending}
+            >
+              {genMut.isPending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Play className="h-4 w-4" />
+              )}
+              直接生成
+            </button>
+            <button
+              type="button"
+              className={btnSecondary}
+              onClick={() => {
+                if (showPolishOptions) handlePolish();
+                else setShowPolishOptions(true);
+              }}
+              disabled={polishMut.isPending}
+            >
+              {polishMut.isPending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Sparkles className="h-4 w-4" />
+              )}
+              润色章节
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className={btnSecondary}
+              onClick={() => setShowResizeForm(!showResizeForm)}
+              disabled={resizeMut.isPending}
+            >
+              {resizeMut.isPending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Scaling className="h-4 w-4" />
+              )}
+              调整规模
+            </button>
+            <button
+              type="button"
+              className={btnSecondary}
+              onClick={() => exportMut.mutate()}
+              disabled={exportMut.isPending}
+            >
+              {exportMut.isPending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
+              导出 TXT
+            </button>
+            {confirmDelete ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className={btnDanger}
+                  onClick={async () => {
+                    await deleteMut.mutateAsync(id);
+                    router.push("/novel");
+                  }}
+                >
+                  确认删除
+                </button>
+                <button
+                  type="button"
+                  className={btnSecondary}
+                  onClick={() => setConfirmDelete(false)}
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className={btnDanger}
+                onClick={() => setConfirmDelete(true)}
+              >
+                <Trash2 className="h-4 w-4" />
+                删除项目
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Generation options panel (shared by plan + direct generate) */}
+        {/* Generation options panel */}
         {showGenOptions && (
           <div className="rounded-[20px] border border-slate-100 bg-shell p-4">
             <div className="mb-3 flex items-center justify-between">
               <p className="text-sm font-semibold text-ink">章节生成参数</p>
-              <button onClick={() => setShowGenOptions(false)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => setShowGenOptions(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -367,23 +518,31 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
               />
               静默模式（跳过质量检查，加速生成）
             </label>
-            <label className="mt-2 flex items-center gap-2 text-sm text-slate-600">
-              <input
-                type="checkbox"
-                checked={reactMode}
-                onChange={(e) => setReactMode(e.target.checked)}
-                className="accent-accent"
-              />
-              智能质控模式
-              <span className="text-xs text-slate-400">（ReAct，较慢但质量更高）</span>
-            </label>
             <div className="mt-3 flex gap-2">
-              <button className={btnPrimary} onClick={handlePlan} disabled={planMut.isPending || isPlanPolling}>
-                {planMut.isPending || isPlanPolling ? <Loader2 className="h-4 w-4 animate-spin" /> : <ListChecks className="h-4 w-4" />}
+              <button
+                type="button"
+                className={btnPrimary}
+                onClick={handlePlan}
+                disabled={planMut.isPending || isPlanPolling}
+              >
+                {planMut.isPending || isPlanPolling ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <ListChecks className="h-4 w-4" />
+                )}
                 规划大纲
               </button>
-              <button className={btnSecondary} onClick={handleGenerate} disabled={genMut.isPending}>
-                {genMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+              <button
+                type="button"
+                className={btnSecondary}
+                onClick={handleGenerate}
+                disabled={genMut.isPending}
+              >
+                {genMut.isPending ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Play className="h-4 w-4" />
+                )}
                 直接生成（跳过规划）
               </button>
             </div>
@@ -392,10 +551,14 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
 
         {/* Plan task polling status */}
         {isPlanPolling && (
-          <div className="rounded-xl border border-sky-200 bg-sky-50 p-3 text-xs text-sky-700 flex items-center gap-2">
+          <div className="flex items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 p-3 text-xs text-sky-700">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
             正在规划大纲，请稍候...
-            {planTaskData?.progress_msg && <span className="text-slate-500">({planTaskData.progress_msg})</span>}
+            {planTaskData?.progress_msg && (
+              <span className="text-slate-500">
+                ({planTaskData.progress_msg})
+              </span>
+            )}
           </div>
         )}
 
@@ -408,13 +571,15 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
 
         {/* Outline review panel */}
         {plannedOutlines && (
-          <div className="rounded-[20px] border border-indigo-200 bg-indigo-50/30 p-4 space-y-3">
+          <div className="space-y-3 rounded-[20px] border border-indigo-200 bg-indigo-50/30 p-4">
             <div className="flex items-center justify-between">
-              <h4 className="text-sm font-semibold text-ink flex items-center gap-2">
+              <h4 className="flex items-center gap-2 text-sm font-semibold text-ink">
                 <ListChecks className="h-4 w-4 text-indigo-600" />
                 大纲规划结果
               </h4>
-              <span className="text-xs text-slate-500">{plannedOutlines.length} 章</span>
+              <span className="text-xs text-slate-500">
+                {plannedOutlines.length} 章
+              </span>
             </div>
             {planContext && (
               <div className="flex gap-3 text-xs text-slate-500">
@@ -429,10 +594,13 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
                 )}
               </div>
             )}
-            <div className="max-h-[480px] overflow-y-auto space-y-2 pr-1">
+            <div className="max-h-[480px] space-y-2 overflow-y-auto pr-1">
               {plannedOutlines.map((ch) => (
-                <div key={ch.chapter_number} className="rounded-xl border border-slate-200 bg-white p-3 space-y-1">
-                  <div className="font-medium text-sm text-ink">
+                <div
+                  key={ch.chapter_number}
+                  className="space-y-1 rounded-xl border border-slate-200 bg-white p-3"
+                >
+                  <div className="text-sm font-medium text-ink">
                     第{ch.chapter_number}章：{ch.title}
                   </div>
                   {ch.goal && (
@@ -449,42 +617,60 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
                     </div>
                   )}
                   {ch.chapter_brief && (
-                    <div className="text-xs text-slate-400 space-y-0.5 pt-1 border-t border-slate-100 mt-1">
+                    <div className="mt-1 space-y-0.5 border-t border-slate-100 pt-1 text-xs text-slate-400">
                       {ch.chapter_brief.main_conflict && (
                         <div>主冲突：{ch.chapter_brief.main_conflict}</div>
                       )}
                       {ch.chapter_brief.foreshadowing_collect?.length > 0 && (
-                        <div>收束伏笔：{ch.chapter_brief.foreshadowing_collect.join("、")}</div>
+                        <div>
+                          收束伏笔：
+                          {ch.chapter_brief.foreshadowing_collect.join("、")}
+                        </div>
                       )}
                       {ch.chapter_brief.foreshadowing_plant?.length > 0 && (
-                        <div>埋设伏笔：{ch.chapter_brief.foreshadowing_plant.join("、")}</div>
+                        <div>
+                          埋设伏笔：
+                          {ch.chapter_brief.foreshadowing_plant.join("、")}
+                        </div>
                       )}
                     </div>
                   )}
                   {ch.revision_reason && (
-                    <div className="text-xs text-amber-600 italic mt-1">
+                    <div className="mt-1 text-xs italic text-amber-600">
                       修订原因：{ch.revision_reason}
                     </div>
                   )}
                 </div>
               ))}
             </div>
-            <div className="flex gap-2 pt-2 border-t border-slate-200">
+            <div className="flex gap-2 border-t border-slate-200 pt-2">
               <button
+                type="button"
                 className={btnPrimary}
                 onClick={() => {
                   const start = plannedOutlines[0].chapter_number;
-                  const end = plannedOutlines[plannedOutlines.length - 1].chapter_number;
-                  genMut.mutate({ start_chapter: start, end_chapter: end, silent: silentMode, react_mode: reactMode });
+                  const end =
+                    plannedOutlines[plannedOutlines.length - 1].chapter_number;
+                  genMut.mutate({
+                    start_chapter: start,
+                    end_chapter: end,
+                    silent: silentMode,
+                    react_mode: false,
+                  });
                   setPlannedOutlines(null);
                   setPlanContext(null);
                 }}
                 disabled={genMut.isPending}
               >
-                {genMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                {genMut.isPending ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Play className="h-4 w-4" />
+                )}
                 确认写作
               </button>
               <button
+                type="button"
                 className={btnSecondary}
                 onClick={() => {
                   setPlannedOutlines(null);
@@ -501,8 +687,12 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
         {showPolishOptions && (
           <div className="rounded-[20px] border border-slate-100 bg-shell p-4">
             <div className="mb-3 flex items-center justify-between">
-              <p className="text-sm font-semibold text-ink">精修参数</p>
-              <button onClick={() => setShowPolishOptions(false)} className="text-slate-400 hover:text-slate-600">
+              <p className="text-sm font-semibold text-ink">润色参数</p>
+              <button
+                type="button"
+                onClick={() => setShowPolishOptions(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -516,7 +706,9 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
                   placeholder="第1章"
                   value={polishStartCh}
                   onChange={(e) =>
-                    setPolishStartCh(e.target.value ? Number(e.target.value) : "")
+                    setPolishStartCh(
+                      e.target.value ? Number(e.target.value) : ""
+                    )
                   }
                 />
               </div>
@@ -534,9 +726,18 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
                 />
               </div>
             </div>
-            <button className={btnPrimary + " mt-3"} onClick={handlePolish} disabled={polishMut.isPending}>
-              {polishMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-              开始精修
+            <button
+              type="button"
+              className={btnPrimary + " mt-3"}
+              onClick={handlePolish}
+              disabled={polishMut.isPending}
+            >
+              {polishMut.isPending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Sparkles className="h-4 w-4" />
+              )}
+              开始润色
             </button>
           </div>
         )}
@@ -545,8 +746,12 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
         {showResizeForm && (
           <div className="rounded-[20px] border border-slate-100 bg-shell p-4">
             <div className="mb-3 flex items-center justify-between">
-              <p className="text-sm font-semibold text-ink">调整章节数</p>
-              <button onClick={() => setShowResizeForm(false)} className="text-slate-400 hover:text-slate-600">
+              <p className="text-sm font-semibold text-ink">调整章节规模</p>
+              <button
+                type="button"
+                onClick={() => setShowResizeForm(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -577,6 +782,7 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
               扩容需要 LLM 生成新大纲，缩减立即生效。
             </p>
             <button
+              type="button"
               className={btnPrimary + " mt-3"}
               onClick={() => {
                 if (newTotal && newTotal !== novel.total_chapters) {
@@ -585,9 +791,17 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
                   });
                 }
               }}
-              disabled={resizeMut.isPending || !newTotal || newTotal === novel.total_chapters}
+              disabled={
+                resizeMut.isPending ||
+                !newTotal ||
+                newTotal === novel.total_chapters
+              }
             >
-              {resizeMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Scaling className="h-4 w-4" />}
+              {resizeMut.isPending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Scaling className="h-4 w-4" />
+              )}
               确认调整
             </button>
             {resizeMut.isSuccess && (
@@ -606,7 +820,10 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
         )}
 
         {/* Error/success messages */}
-        {(genMut.isError || planMut.isError || polishMut.isError || exportMut.isError) && (
+        {(genMut.isError ||
+          planMut.isError ||
+          polishMut.isError ||
+          exportMut.isError) && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
             {(genMut.error as Error)?.message ??
               (planMut.error as Error)?.message ??
@@ -620,19 +837,139 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
             章节生成任务已提交，请在右侧任务面板查看进度。
           </div>
         )}
-        {planMut.isSuccess && !plannedOutlines && !isPlanPolling && !!planTaskId && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
-            大纲规划任务已提交，请稍候...
-          </div>
-        )}
+        {planMut.isSuccess &&
+          !plannedOutlines &&
+          !isPlanPolling &&
+          !!planTaskId && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
+              大纲规划任务已提交，请稍候...
+            </div>
+          )}
         {polishMut.isSuccess && (
           <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
-            精修任务已提交，请在右侧任务面板查看进度。
+            润色任务已提交，请在右侧任务面板查看进度。
           </div>
         )}
         {exportMut.isSuccess && (
           <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
-            导出成功
+            TXT 导出成功
+          </div>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
+// ─── Latest Chapter Preview Card ──────────────────────────────────────
+function LatestChapterPreview({
+  chapters,
+  onNavigate,
+  onOpenAudioDrama,
+  onOpenStoryboard,
+}: {
+  chapters: any[];
+  onNavigate?: (target: StudioNavigateTarget) => void;
+  onOpenAudioDrama?: (chapterNum: number, title?: string) => void;
+  onOpenStoryboard?: (chapterNum: number, title?: string) => void;
+}) {
+  if (!chapters || chapters.length === 0) return null;
+
+  const latest = chapters[chapters.length - 1];
+  const recentChapters = chapters.slice(-3);
+
+  return (
+    <Panel title="最新章节速览" description="快速跳转至正文读写或直接衍生本章音画内容">
+      <div className="space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-100 bg-shell/60 p-4">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full bg-accent/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-accent">
+                第 {latest.chapter_number} 章
+              </span>
+              {latest.word_count != null && (
+                <span className="text-xs text-slate-500">
+                  {Number(latest.word_count).toLocaleString()} 字
+                </span>
+              )}
+              {latest.published && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                  <CheckCircle2 className="h-3 w-3" />
+                  已发布
+                </span>
+              )}
+            </div>
+            <p className="mt-1.5 truncate text-base font-semibold text-ink">
+              {latest.title || `第 ${latest.chapter_number} 章`}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onNavigate && (
+              <button
+                type="button"
+                onClick={() =>
+                  onNavigate({
+                    stage: "chapters",
+                    chapterNum: latest.chapter_number,
+                  })
+                }
+                className={btnPrimary + " py-2 px-3.5 text-xs"}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                阅读第 {latest.chapter_number} 章
+              </button>
+            )}
+            {onOpenAudioDrama && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenAudioDrama(latest.chapter_number, latest.title)
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100"
+              >
+                <Headphones className="h-3.5 w-3.5" />
+                广播剧
+              </button>
+            )}
+            {onOpenStoryboard && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenStoryboard(latest.chapter_number, latest.title)
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100"
+              >
+                <Clapperboard className="h-3.5 w-3.5" />
+                漫剧分镜
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Quick chapter jump strip for recent chapters */}
+        {recentChapters.length > 1 && onNavigate && (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-slate-400">近期章节：</span>
+            {recentChapters.map((ch) => (
+              <button
+                key={ch.chapter_number}
+                type="button"
+                onClick={() =>
+                  onNavigate({
+                    stage: "chapters",
+                    chapterNum: ch.chapter_number,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700 transition hover:border-accent/40 hover:text-accent"
+              >
+                <span className="font-mono text-[11px] text-slate-400">
+                  #{String(ch.chapter_number).padStart(3, "0")}
+                </span>
+                <span className="max-w-[140px] truncate">
+                  {ch.title || `第 ${ch.chapter_number} 章`}
+                </span>
+              </button>
+            ))}
           </div>
         )}
       </div>
@@ -643,7 +980,9 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
 // ─── Outline Section ──────────────────────────────────────────────────
 export function OutlineSection({ outline }: { outline: any }) {
   const [expanded, setExpanded] = useState(false);
-  const [expandedChapters, setExpandedChapters] = useState<Set<number>>(new Set());
+  const [expandedChapters, setExpandedChapters] = useState<Set<number>>(
+    new Set()
+  );
 
   if (!outline) {
     return (
@@ -667,6 +1006,7 @@ export function OutlineSection({ outline }: { outline: any }) {
     return (
       <div key={j} className="border-b border-slate-50 last:border-0">
         <button
+          type="button"
           onClick={() => toggleChapter(j)}
           className="flex w-full items-center gap-2 py-2 text-left text-sm hover:bg-shell/50"
         >
@@ -691,29 +1031,39 @@ export function OutlineSection({ outline }: { outline: any }) {
           <div className="ml-8 space-y-2 pb-3 text-sm">
             {ch.goal && (
               <div>
-                <span className="text-xs font-semibold text-slate-500">目标: </span>
+                <span className="text-xs font-semibold text-slate-500">
+                  目标:{" "}
+                </span>
                 <span className="text-slate-700">{ch.goal}</span>
               </div>
             )}
             {ch.chapter_summary && (
               <div>
-                <span className="text-xs font-semibold text-slate-500">摘要: </span>
+                <span className="text-xs font-semibold text-slate-500">
+                  摘要:{" "}
+                </span>
                 <span className="text-slate-700">{ch.chapter_summary}</span>
               </div>
             )}
             {ch.key_events && ch.key_events.length > 0 && (
               <div>
-                <span className="text-xs font-semibold text-slate-500">关键事件:</span>
+                <span className="text-xs font-semibold text-slate-500">
+                  关键事件:
+                </span>
                 <ul className="ml-4 mt-1 list-disc text-slate-700">
                   {ch.key_events.map((evt: string, k: number) => (
-                    <li key={k} className="text-xs">{evt}</li>
+                    <li key={k} className="text-xs">
+                      {evt}
+                    </li>
                   ))}
                 </ul>
               </div>
             )}
             {ch.involved_characters && ch.involved_characters.length > 0 && (
               <div>
-                <span className="text-xs font-semibold text-slate-500">涉及角色: </span>
+                <span className="text-xs font-semibold text-slate-500">
+                  涉及角色:{" "}
+                </span>
                 <span className="text-xs text-slate-700">
                   {ch.involved_characters.join(", ")}
                 </span>
@@ -734,7 +1084,6 @@ export function OutlineSection({ outline }: { outline: any }) {
       );
     }
 
-    // Acts structure
     if (outline.acts && Array.isArray(outline.acts)) {
       return (
         <div className="space-y-4">
@@ -747,7 +1096,9 @@ export function OutlineSection({ outline }: { outline: any }) {
                 <p className="mt-1 text-sm text-slate-600">{act.description}</p>
               )}
               {act.chapters && Array.isArray(act.chapters) && (
-                <div className="mt-2">{act.chapters.map(renderChapterDetail)}</div>
+                <div className="mt-2">
+                  {act.chapters.map(renderChapterDetail)}
+                </div>
               )}
             </div>
           ))}
@@ -755,7 +1106,6 @@ export function OutlineSection({ outline }: { outline: any }) {
       );
     }
 
-    // Volumes structure
     if (outline.volumes && Array.isArray(outline.volumes)) {
       return (
         <div className="space-y-4">
@@ -768,7 +1118,9 @@ export function OutlineSection({ outline }: { outline: any }) {
                 <p className="mt-1 text-sm text-slate-600">{vol.description}</p>
               )}
               {vol.chapters && Array.isArray(vol.chapters) && (
-                <div className="mt-2">{vol.chapters.map(renderChapterDetail)}</div>
+                <div className="mt-2">
+                  {vol.chapters.map(renderChapterDetail)}
+                </div>
               )}
             </div>
           ))}
@@ -776,7 +1128,6 @@ export function OutlineSection({ outline }: { outline: any }) {
       );
     }
 
-    // Main storyline + flat chapters
     if (outline.chapters && Array.isArray(outline.chapters)) {
       return (
         <div className="space-y-4">
@@ -785,13 +1136,24 @@ export function OutlineSection({ outline }: { outline: any }) {
               <p className="text-sm font-semibold text-accent">主线设定</p>
               <div className="mt-2 space-y-1 text-sm text-slate-700">
                 {outline.main_storyline.protagonist_goal && (
-                  <p><span className="font-semibold text-slate-500">目标: </span>{outline.main_storyline.protagonist_goal}</p>
+                  <p>
+                    <span className="font-semibold text-slate-500">目标: </span>
+                    {outline.main_storyline.protagonist_goal}
+                  </p>
                 )}
                 {outline.main_storyline.core_conflict && (
-                  <p><span className="font-semibold text-slate-500">核心冲突: </span>{outline.main_storyline.core_conflict}</p>
+                  <p>
+                    <span className="font-semibold text-slate-500">
+                      核心冲突:{" "}
+                    </span>
+                    {outline.main_storyline.core_conflict}
+                  </p>
                 )}
                 {outline.main_storyline.stakes && (
-                  <p><span className="font-semibold text-slate-500">赌注: </span>{outline.main_storyline.stakes}</p>
+                  <p>
+                    <span className="font-semibold text-slate-500">赌注: </span>
+                    {outline.main_storyline.stakes}
+                  </p>
                 )}
               </div>
             </div>
@@ -801,7 +1163,6 @@ export function OutlineSection({ outline }: { outline: any }) {
       );
     }
 
-    // Fallback
     return (
       <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-[20px] bg-shell p-4 text-xs text-slate-600">
         {JSON.stringify(outline, null, 2)}
@@ -812,6 +1173,7 @@ export function OutlineSection({ outline }: { outline: any }) {
   return (
     <Panel title="大纲">
       <button
+        type="button"
         onClick={() => setExpanded(!expanded)}
         className="flex w-full items-center gap-2 text-sm font-semibold text-accent"
       >
@@ -838,6 +1200,7 @@ export function CharactersSection({ characters }: { characters: any[] }) {
   return (
     <Panel title="角色设定">
       <button
+        type="button"
         onClick={() => setExpanded(!expanded)}
         className="flex w-full items-center gap-2 text-sm font-semibold text-accent"
       >
@@ -871,7 +1234,9 @@ export function CharactersSection({ characters }: { characters: any[] }) {
                 )}
               </div>
               {char.occupation && (
-                <p className="mt-1 text-xs text-slate-500">职业: {char.occupation}</p>
+                <p className="mt-1 text-xs text-slate-500">
+                  职业: {char.occupation}
+                </p>
               )}
               {char.description && (
                 <p className="mt-2 text-sm leading-6 text-slate-600">
@@ -879,7 +1244,6 @@ export function CharactersSection({ characters }: { characters: any[] }) {
                 </p>
               )}
 
-              {/* Appearance */}
               {char.appearance && typeof char.appearance === "object" && (
                 <div className="mt-2">
                   <p className="text-xs font-semibold text-slate-500">外貌</p>
@@ -909,22 +1273,29 @@ export function CharactersSection({ characters }: { characters: any[] }) {
                         {char.appearance.clothing_style}
                       </span>
                     )}
-                    {char.appearance.distinctive_features?.map((f: string, k: number) => (
-                      <span key={k} className="rounded bg-amber-50 px-1.5 py-0.5 text-xs text-amber-700">
-                        {f}
-                      </span>
-                    ))}
+                    {char.appearance.distinctive_features?.map(
+                      (f: string, k: number) => (
+                        <span
+                          key={k}
+                          className="rounded bg-amber-50 px-1.5 py-0.5 text-xs text-amber-700"
+                        >
+                          {f}
+                        </span>
+                      )
+                    )}
                   </div>
                 </div>
               )}
 
-              {/* Personality */}
               {char.personality && typeof char.personality === "object" && (
                 <div className="mt-2">
                   <p className="text-xs font-semibold text-slate-500">性格</p>
                   <div className="mt-1 flex flex-wrap gap-1">
                     {char.personality.traits?.map((t: string, k: number) => (
-                      <span key={k} className="rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-700">
+                      <span
+                        key={k}
+                        className="rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-700"
+                      >
                         {t}
                       </span>
                     ))}
@@ -935,22 +1306,23 @@ export function CharactersSection({ characters }: { characters: any[] }) {
                     </p>
                   )}
                   {char.personality.flaw && (
-                    <p className="text-xs text-slate-500">
+                    <p className="mt-1 text-xs text-slate-500">
                       缺点: {char.personality.flaw}
                     </p>
                   )}
                   {char.personality.speech_style && (
-                    <p className="text-xs text-slate-500">
+                    <p className="mt-1 text-xs text-slate-500">
                       说话风格: {char.personality.speech_style}
                     </p>
                   )}
                 </div>
               )}
 
-              {/* Character Arc */}
               {char.character_arc && typeof char.character_arc === "object" && (
                 <div className="mt-2">
-                  <p className="text-xs font-semibold text-slate-500">角色弧线</p>
+                  <p className="text-xs font-semibold text-slate-500">
+                    角色弧线
+                  </p>
                   <div className="mt-1 flex items-center gap-1 text-xs text-slate-600">
                     <span className="rounded bg-slate-100 px-1.5 py-0.5">
                       {char.character_arc.initial_state || "?"}
@@ -983,6 +1355,7 @@ export function WorldSection({ worldSetting }: { worldSetting: any }) {
   return (
     <Panel title="世界观设定">
       <button
+        type="button"
         onClick={() => setExpanded(!expanded)}
         className="flex w-full items-center gap-2 text-sm font-semibold text-accent"
       >
@@ -1002,61 +1375,73 @@ export function WorldSection({ worldSetting }: { worldSetting: any }) {
             </pre>
           ) : (
             <>
-              {/* Basic info */}
               <div className="grid grid-cols-2 gap-3 text-sm">
                 {ws?.era && (
                   <div>
-                    <span className="text-xs font-semibold text-slate-500">时代</span>
+                    <span className="text-xs font-semibold text-slate-500">
+                      时代
+                    </span>
                     <p className="text-ink">{ws.era}</p>
                   </div>
                 )}
                 {ws?.location && (
                   <div>
-                    <span className="text-xs font-semibold text-slate-500">地点</span>
+                    <span className="text-xs font-semibold text-slate-500">
+                      地点
+                    </span>
                     <p className="text-ink">{ws.location}</p>
                   </div>
                 )}
               </div>
 
-              {/* Power system */}
               {ws?.power_system && (
                 <div className="rounded-[16px] border border-slate-100 p-3">
                   <p className="text-sm font-semibold text-ink">
                     力量体系: {ws.power_system.name}
                   </p>
-                  {ws.power_system.levels && ws.power_system.levels.length > 0 && (
-                    <div className="mt-2 space-y-1">
-                      {ws.power_system.levels.map((level: any, i: number) => (
-                        <div key={i} className="flex items-start gap-2 text-xs">
-                          <span className="min-w-[1.5rem] rounded bg-accent/10 px-1.5 py-0.5 text-center font-mono text-accent">
-                            {level.rank ?? i + 1}
-                          </span>
-                          <span className="font-medium text-ink">{level.name}</span>
-                          {level.description && level.description !== level.name && (
-                            <span className="text-slate-500">- {level.description}</span>
-                          )}
-                          {level.typical_abilities && level.typical_abilities.length > 0 && (
-                            <span className="text-slate-400">
-                              ({level.typical_abilities.join(", ")})
+                  {ws.power_system.levels &&
+                    ws.power_system.levels.length > 0 && (
+                      <div className="mt-2 space-y-1">
+                        {ws.power_system.levels.map((level: any, i: number) => (
+                          <div key={i} className="flex items-start gap-2 text-xs">
+                            <span className="min-w-[1.5rem] rounded bg-accent/10 px-1.5 py-0.5 text-center font-mono text-accent">
+                              {level.rank ?? i + 1}
                             </span>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                            <span className="font-medium text-ink">
+                              {level.name}
+                            </span>
+                            {level.description &&
+                              level.description !== level.name && (
+                                <span className="text-slate-500">
+                                  - {level.description}
+                                </span>
+                              )}
+                            {level.typical_abilities &&
+                              level.typical_abilities.length > 0 && (
+                                <span className="text-slate-400">
+                                  ({level.typical_abilities.join(", ")})
+                                </span>
+                              )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                 </div>
               )}
 
-              {/* Factions */}
               {ws?.factions && ws.factions.length > 0 && (
                 <div className="rounded-[16px] border border-slate-100 p-3">
                   <p className="text-sm font-semibold text-ink">势力</p>
                   <div className="mt-2 space-y-1">
                     {ws.factions.map((faction: any, i: number) => (
                       <div key={i} className="text-xs">
-                        <span className="font-medium text-ink">{faction.name || faction}</span>
+                        <span className="font-medium text-ink">
+                          {faction.name || faction}
+                        </span>
                         {faction.description && (
-                          <span className="ml-1 text-slate-500">- {faction.description}</span>
+                          <span className="ml-1 text-slate-500">
+                            - {faction.description}
+                          </span>
                         )}
                       </div>
                     ))}
@@ -1064,19 +1449,19 @@ export function WorldSection({ worldSetting }: { worldSetting: any }) {
                 </div>
               )}
 
-              {/* Rules */}
               {ws?.rules && ws.rules.length > 0 && (
                 <div className="rounded-[16px] border border-slate-100 p-3">
                   <p className="text-sm font-semibold text-ink">世界规则</p>
                   <ul className="mt-2 list-disc space-y-1 pl-4">
                     {ws.rules.map((rule: string, i: number) => (
-                      <li key={i} className="text-xs text-slate-700">{rule}</li>
+                      <li key={i} className="text-xs text-slate-700">
+                        {rule}
+                      </li>
                     ))}
                   </ul>
                 </div>
               )}
 
-              {/* Terms dictionary */}
               {ws?.terms && Object.keys(ws.terms).length > 0 && (
                 <div className="rounded-[16px] border border-slate-100 p-3">
                   <p className="text-sm font-semibold text-ink">专有名词</p>
@@ -1084,7 +1469,9 @@ export function WorldSection({ worldSetting }: { worldSetting: any }) {
                     {Object.entries(ws.terms).map(([term, desc]: [string, any]) => (
                       <div key={term} className="text-xs">
                         <span className="font-medium text-ink">{term}</span>
-                        {desc && <span className="ml-1 text-slate-500">: {desc}</span>}
+                        {desc && (
+                          <span className="ml-1 text-slate-500">: {desc}</span>
+                        )}
                       </div>
                     ))}
                   </div>

@@ -312,6 +312,99 @@ def _load_cjk_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return _load_cjk_font_cached(size, _CJK_FONT_CANDIDATES)
 
 
+_PILLOW_UNSUPPORTED_EMOJI_RE = re.compile(
+    "["
+    "\u2300-\u23ff"
+    "\u2600-\u27bf"
+    "\ufe0e\ufe0f"
+    "\u200d"
+    "\U0001f000-\U0001faff"
+    "]+"
+)
+
+# Chinese kinsoku (避头尾标点) sets for clean CJK line wrapping
+_NO_LINE_START_PUNCT: frozenset[str] = frozenset(
+    "。！？，、；：”’》】）·…—!?,.;:)]}」』〉〕"
+)
+_NO_LINE_END_PUNCT: frozenset[str] = frozenset("“‘《【（([{「『〈〔")
+
+# Exact top/bottom gradient palette pairs rendered by character_portrait._render_offline_portrait_card
+_OFFLINE_PORTRAIT_PALETTES: tuple[tuple[tuple[int, int, int], tuple[int, int, int]], ...] = (
+    ((12, 18, 36), (8, 11, 20)),
+    ((22, 15, 36), (10, 9, 20)),
+    ((12, 24, 34), (8, 12, 18)),
+)
+
+
+def _sanitize_pillow_text(text: str) -> str:
+    """Strip emojis, pictographs, and variation selectors unsupported by CJK Pillow fonts."""
+    cleaned = _PILLOW_UNSUPPORTED_EMOJI_RE.sub("", str(text or ""))
+    return " ".join(cleaned.strip().split())
+
+
+def _rgb_close(a: tuple[int, int, int], b: tuple[int, int, int], tol: int = 3) -> bool:
+    return (
+        abs(a[0] - b[0]) <= tol
+        and abs(a[1] - b[1]) <= tol
+        and abs(a[2] - b[2]) <= tol
+    )
+
+
+def _is_offline_placeholder_card(path: Path) -> bool:
+    """Detect Pillow-rendered offline character portrait cards (via PNG metadata or exact legacy signature)."""
+    try:
+        with Image.open(path) as img:
+            if str(img.info.get("ai_novel_card_type") or "").strip().lower() == "offline_portrait":
+                return True
+
+            # Legacy fallback for offline portrait cards generated before PNG metadata chunk was added:
+            # exact 768x1024 dimensions + portrait_* filename + exact 3-palette vertical gradient corners + gold frame.
+            if not path.name.lower().startswith("portrait_"):
+                return False
+            if img.size != (768, 1024):
+                return False
+
+            rgb_img = img.convert("RGB")
+            top_left = rgb_img.getpixel((0, 0))
+            top_mid = rgb_img.getpixel((384, 0))
+            top_right = rgb_img.getpixel((767, 0))
+            bot_left = rgb_img.getpixel((0, 1023))
+            bot_right = rgb_img.getpixel((767, 1023))
+
+            palette_matched = any(
+                _rgb_close(top_left, top_rgb)
+                and _rgb_close(top_mid, top_rgb)
+                and _rgb_close(top_right, top_rgb)
+                and _rgb_close(bot_left, bot_rgb)
+                and _rgb_close(bot_right, bot_rgb)
+                for top_rgb, bot_rgb in _OFFLINE_PORTRAIT_PALETTES
+            )
+            if not palette_matched:
+                return False
+
+            # Double-check outer gold cinematic frame corner at m_outer = int(768 * 0.036) = 27
+            frame_px = rgb_img.getpixel((27, 27))
+            return (
+                frame_px[0] >= 175
+                and frame_px[1] >= 140
+                and frame_px[2] <= 125
+                and frame_px[0] > frame_px[1] > frame_px[2]
+            )
+    except Exception:
+        return False
+
+
+def _measure_text_w(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> int:
+    if not text:
+        return 0
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return int(bbox[2] - bbox[0])
+
+
 def _wrap_text_lines(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -319,29 +412,81 @@ def _wrap_text_lines(
     max_width: int,
     max_lines: int = 4,
 ) -> list[str]:
-    cleaned = re.sub(
-        r"[\U00010000-\U0010FFFF\ufe0f\u200d]+", "", str(text or "")
-    )
-    cleaned = " ".join(cleaned.strip().split())
+    """Pixel-width text wrapper with Chinese kinsoku (避头尾标点) support."""
+    cleaned = _sanitize_pillow_text(text)
     if not cleaned:
         return []
-    lines: list[str] = []
+
+    all_lines: list[str] = []
     buf = ""
     for ch in cleaned:
+        if not buf and ch == " ":
+            continue
+        if not buf and ch in _NO_LINE_START_PUNCT and all_lines:
+            all_lines[-1] = all_lines[-1] + ch
+            continue
+
         cand = buf + ch
-        bbox = draw.textbbox((0, 0), cand, font=font)
-        if (bbox[2] - bbox[0]) <= max_width or not buf:
+        if _measure_text_w(draw, cand, font) <= max_width or not buf:
             buf = cand
-        else:
-            lines.append(buf)
-            buf = ch
-            if len(lines) >= max_lines:
-                break
-    if buf and len(lines) < max_lines:
-        lines.append(buf)
-    if len(lines) == max_lines and len("".join(lines)) < len(cleaned):
-        last = lines[-1]
-        lines[-1] = (last[:-1] if len(last) > 1 else last) + "…"
+            continue
+
+        # Overflow: break cleanly while honoring Chinese kinsoku rules
+        if ch == " ":
+            all_lines.append(buf.rstrip())
+            buf = ""
+            continue
+
+        if ch in _NO_LINE_START_PUNCT:
+            # Pull preceding char(s) down with forbidden line-start punctuation so no line starts with it
+            cut = len(buf) - 1
+            while cut > 0 and buf[cut] in _NO_LINE_START_PUNCT:
+                cut -= 1
+            while cut > 0 and buf[cut - 1] in _NO_LINE_END_PUNCT:
+                cut -= 1
+            if cut > 0:
+                candidate_next = buf[cut:].lstrip() + ch
+                if (
+                    candidate_next
+                    and candidate_next[0] not in _NO_LINE_START_PUNCT
+                    and _measure_text_w(draw, candidate_next, font) <= max_width
+                ):
+                    all_lines.append(buf[:cut].rstrip())
+                    buf = candidate_next
+                    continue
+            # Rare edge case (e.g., ultra-narrow box or pure punctuation): hang punctuation onto current line
+            buf = buf + ch
+            continue
+
+        # Avoid leaving opening quotes/brackets dangling at the end of a line
+        cut = len(buf)
+        while cut > 0 and buf[cut - 1] in _NO_LINE_END_PUNCT:
+            cut -= 1
+        if 0 < cut < len(buf):
+            candidate_next = buf[cut:] + ch
+            if _measure_text_w(draw, candidate_next, font) <= max_width:
+                all_lines.append(buf[:cut].rstrip())
+                buf = candidate_next
+                continue
+
+        all_lines.append(buf.rstrip())
+        buf = ch
+
+    if buf.strip():
+        all_lines.append(buf.rstrip())
+
+    if len(all_lines) <= max_lines:
+        return all_lines
+
+    lines = all_lines[:max_lines]
+    last = lines[-1].rstrip()
+    while last and last[-1] in _NO_LINE_END_PUNCT:
+        last = last[:-1]
+    while len(last) > 1 and _measure_text_w(draw, last + "…", font) > max_width:
+        last = last[:-1]
+        while len(last) > 1 and last[-1] in _NO_LINE_END_PUNCT:
+            last = last[:-1]
+    lines[-1] = (last if last else lines[-1][:1]) + "…"
     return lines
 
 
@@ -1123,9 +1268,11 @@ def _find_promo_hero_still(novel_root: Path) -> Path | None:
         return None
     for slot in ("cover", "protagonist", "highlight", "world"):
         if slot in hero_slots and hero_slots[slot][0].is_file():
-            return hero_slots[slot][0]
+            cand = hero_slots[slot][0]
+            if not _is_offline_placeholder_card(cand):
+                return cand
     for _, (path, _) in hero_slots.items():
-        if path.is_file():
+        if path.is_file() and not _is_offline_placeholder_card(path):
             return path
     return None
 
@@ -1186,18 +1333,20 @@ def render_promo_card_image(
                 ).convert("RGBA")
             canvas.paste(fitted, (0, 0))
 
-            # Top vignette for pill contrast + smooth bottom scrim melting into dark panel
+            # Top vignette for pill contrast + strong bottom scrim reaching full opacity by y=635
+            # (strictly above editorial title anchor cur_y=665 so hero art never collides with text)
             scrim = Image.new("RGBA", (_PROMO_WIDTH, _PROMO_HEIGHT), (0, 0, 0, 0))
             sdraw = ImageDraw.Draw(scrim)
             for y in range(0, 180):
                 alpha = int(150 * (1.0 - y / 180.0))
                 sdraw.line([(0, y), (_PROMO_WIDTH, y)], fill=(*scrim_rgb, alpha))
-            fade_start = 340
-            for y in range(fade_start, hero_h + 2):
-                ratio = (y - fade_start) / max(1, hero_h - fade_start)
-                alpha = int(255 * (ratio ** 1.45))
+            fade_start = 300
+            fade_end = 635
+            for y in range(fade_start, fade_end + 1):
+                ratio = (y - fade_start) / max(1, fade_end - fade_start)
+                alpha = 255 if y >= fade_end else int(255 * (ratio ** 1.35))
                 sdraw.line([(0, y), (_PROMO_WIDTH, y)], fill=(*scrim_rgb, min(255, alpha)))
-            sdraw.rectangle([(0, hero_h), (_PROMO_WIDTH, _PROMO_HEIGHT)], fill=(*scrim_rgb, 255))
+            sdraw.rectangle([(0, fade_end), (_PROMO_WIDTH, _PROMO_HEIGHT)], fill=(*scrim_rgb, 255))
             canvas = Image.alpha_composite(canvas, scrim)
             used_hero_still = True
         except Exception as exc:
@@ -1216,7 +1365,7 @@ def render_promo_card_image(
 
     # Top row: Genre pill (left) + Platform badge (right)
     pill_font = _load_cjk_font(30)
-    pill_text = genre[:12]
+    pill_text = (_sanitize_pillow_text(genre) or "原创好书")[:12]
     pb = draw.textbbox((0, 0), pill_text, font=pill_font)
     pw = (pb[2] - pb[0]) + 48
     ph = (pb[3] - pb[1]) + 22
@@ -1229,7 +1378,7 @@ def render_promo_card_image(
     )
     draw.text((100, 84), pill_text, font=pill_font, fill=(*accent, 255))
 
-    plat_label = PLATFORM_LABELS.get(platform, platform or "好书推荐")
+    plat_label = _sanitize_pillow_text(PLATFORM_LABELS.get(platform, platform or "好书推荐")) or "好书推荐"
     plb = draw.textbbox((0, 0), plat_label, font=pill_font)
     plw = (plb[2] - plb[0]) + 42
     draw.rounded_rectangle(
@@ -1252,12 +1401,13 @@ def render_promo_card_image(
     # Small eyebrow accent bar
     draw.rectangle([(76, cur_y), (144, cur_y + 6)], fill=(*accent, 255))
     eyebrow_font = _load_cjk_font(24)
-    eyebrow = "NEW RELEASE · 精品推书"
+    eyebrow = _sanitize_pillow_text("NEW RELEASE · 精品推书")
     draw.text((162, cur_y - 11), eyebrow, font=eyebrow_font, fill=(*accent, 235))
     cur_y += 42
 
     # Book title
-    title_display = f"《{title}》"
+    safe_title = _sanitize_pillow_text(title) or novel_id
+    title_display = _sanitize_pillow_text(f"《{safe_title}》")
     title_font = _load_cjk_font(74 if len(title_display) <= 10 else 60)
     title_lines = _wrap_text_lines(draw, title_display, title_font, _PROMO_WIDTH - 152, max_lines=2)
     title_step = 90 if len(title_display) <= 10 else 76
@@ -1268,8 +1418,9 @@ def render_promo_card_image(
     cur_y += 12
 
     # Hook headline
+    safe_headline = _sanitize_pillow_text(resolved_headline) or f"年度高燃{pill_text}力作"
     head_font = _load_cjk_font(38)
-    head_lines = _wrap_text_lines(draw, resolved_headline, head_font, _PROMO_WIDTH - 152, max_lines=2)
+    head_lines = _wrap_text_lines(draw, safe_headline, head_font, _PROMO_WIDTH - 152, max_lines=2)
     for hl in head_lines:
         draw.text((76, cur_y), hl, font=head_font, fill=(*accent, 255))
         cur_y += 54
@@ -1277,8 +1428,12 @@ def render_promo_card_image(
     cur_y += 26
 
     # Quote block with vertical accent bar
+    safe_quote = (
+        _sanitize_pillow_text(resolved_quote).strip("“”\"'「」『』 ")
+        or f"翻开《{safe_title}》，步入一场不可逆转的命运风暴。"
+    )
     quote_font = _load_cjk_font(31)
-    quote_lines = _wrap_text_lines(draw, f"“{resolved_quote}”", quote_font, _PROMO_WIDTH - 220, max_lines=4)
+    quote_lines = _wrap_text_lines(draw, f"“{safe_quote}”", quote_font, _PROMO_WIDTH - 220, max_lines=4)
     box_h = max(120, len(quote_lines) * 48 + 44)
     box_bottom = min(cur_y + box_h, _PROMO_HEIGHT - 190)
     draw.rounded_rectangle(
@@ -1301,10 +1456,11 @@ def render_promo_card_image(
     footer_y = _PROMO_HEIGHT - 150
     draw.line([(76, footer_y), (_PROMO_WIDTH - 76, footer_y)], fill=(*accent_soft, 130), width=1)
 
-    tag_items: list[str] = [f"#{genre}", f"#{title}"]
-    for t in tags[:3]:
-        if isinstance(t, str) and t.strip():
-            ht = f"#{t.strip().lstrip('#')}"
+    tag_items: list[str] = []
+    for raw_tag in (pill_text, safe_title, *(t for t in tags[:3] if isinstance(t, str))):
+        clean_tag = _sanitize_pillow_text(raw_tag).lstrip("#").strip()
+        if clean_tag:
+            ht = f"#{clean_tag}"
             if ht not in tag_items:
                 tag_items.append(ht)
     if len(tag_items) < 4:
@@ -1314,7 +1470,8 @@ def render_promo_card_image(
     tag_font = _load_cjk_font(26)
     draw.text((76, footer_y + 28), hashtag_line, font=tag_font, fill=(*accent, 235))
 
-    credit = f"作者：{author}" if author else f"AI 创作工坊 · {plat_label}"
+    safe_author = _sanitize_pillow_text(author)
+    credit = _sanitize_pillow_text(f"作者：{safe_author}" if safe_author else f"AI 创作工坊 · {plat_label}")
     cb = draw.textbbox((0, 0), credit, font=tag_font)
     draw.text(
         (_PROMO_WIDTH - 76 - (cb[2] - cb[0]), footer_y + 74),

@@ -10,21 +10,38 @@ export const inputCls =
 export const labelCls =
   "mb-1.5 block text-xs font-semibold uppercase tracking-[0.15em] text-slate-500";
 export const tabCls =
-  "px-4 py-2 text-sm font-semibold rounded-xl transition cursor-pointer whitespace-nowrap";
-export const tabActive = tabCls + " bg-accent text-white";
-export const tabInactive = tabCls + " text-slate-500 hover:bg-shell hover:text-ink";
+  "inline-flex items-center px-3.5 py-2 text-sm font-semibold rounded-xl transition cursor-pointer whitespace-nowrap";
+export const tabActive = tabCls + " bg-accent text-white shadow-sm";
+export const tabInactive = tabCls + " text-slate-600 hover:bg-shell hover:text-ink";
 
-export type NovelTabKey =
+export const subTabCls =
+  "inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer whitespace-nowrap";
+export const subTabActive =
+  subTabCls + " bg-white text-accent shadow-sm ring-1 ring-slate-200/80";
+export const subTabInactive =
+  subTabCls + " text-slate-500 hover:bg-white/70 hover:text-ink";
+
+export type NovelStageKey =
   | "overview"
   | "chapters"
-  | "settings"
   | "assets"
   | "editorial"
-  | "publish"
-  | "feedback"
-  | "edit"
-  | "agent"
-  | "narrative";
+  | "publish";
+
+export type AssetsSubTab = "bible" | "settings" | "narrative";
+export type EditorialSubTab = "studio" | "agent" | "feedback" | "edit";
+export type PublishSubTab = "publishing" | "media";
+
+// Kept for backward compatibility
+export type NovelTabKey = NovelStageKey;
+
+export interface StudioNavigateTarget {
+  stage: NovelStageKey;
+  chapterNum?: number;
+  assetsSubTab?: AssetsSubTab;
+  editorialSubTab?: EditorialSubTab;
+  publishSubTab?: PublishSubTab;
+}
 
 export interface DrawerChapterTarget {
   chapterNum: number;

@@ -713,6 +713,20 @@ def _run_d1_volume_audit(
 # ---------------------------------------------------------------------------
 
 
+_DEBT_WRAPPER_PREFIX_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*|(?:应兑现的叙事债务未体现|未兑现伏笔|未回收伏笔|叙事债|伏笔未回收)[:：]\s*)+"
+)
+_DEBT_NORM_PUNCT_RE = re.compile(r"[\s，。！？、；：,.!?;:'\"“”‘’()（）【】\[\]《》—\-_…·]+")
+
+
+def _normalize_debt_dedup_key(desc: str) -> str:
+    """Normalize debt description for semantic deduplication across wrappers/punctuation/whitespace."""
+    stripped = _DEBT_WRAPPER_PREFIX_RE.sub("", str(desc or "").strip()).strip()
+    base = stripped or str(desc or "").strip()
+    norm = _DEBT_NORM_PUNCT_RE.sub("", base).lower()
+    return norm[:80]
+
+
 def _normalize_urgency(raw_urgency: Any, status: str) -> str:
     low = str(raw_urgency or "").strip().lower()
     if low in {"high", "urgent", "critical", "must_pay_next", "高", "紧急"} or status == "overdue":
@@ -786,7 +800,7 @@ def _aggregate_unfulfilled_debts(
                 except Exception:
                     pass
 
-    seen: set[tuple[str, str]] = set()
+    seen: set[str] = set()
     results: list[dict[str, Any]] = []
 
     for idx, (source, item) in enumerate(raw_items, start=1):
@@ -825,8 +839,8 @@ def _aggregate_unfulfilled_debts(
             except (TypeError, ValueError):
                 src_ch = None
 
-        dedup_key = (str(src_ch or ""), desc[:80])
-        if dedup_key in seen:
+        dedup_key = _normalize_debt_dedup_key(desc)
+        if not dedup_key or dedup_key in seen:
             continue
         seen.add(dedup_key)
 
@@ -1019,7 +1033,7 @@ def run_volume_health_audit(
         key=lambda a: (sev_rank.get(a.get("severity", "medium"), 1), a.get("chapter_number") or 0)
     )
 
-    # 5. Compute Overall Health Score (0 - 100)
+    # 5. Compute Overall Health Score (0 - 100) with per-category caps
     avg_tension = sum(p["tension_score"] for p in pacing_curve) / len(pacing_curve)
     avg_hook = sum(p["hook_score"] for p in pacing_curve) / len(pacing_curve)
     avg_tics = sum(p["ai_tic_count"] for p in pacing_curve) / len(pacing_curve)
@@ -1029,20 +1043,41 @@ def run_volume_health_audit(
         score -= (35.0 - avg_tension) * 0.45
     if avg_hook < 48.0:
         score -= (48.0 - avg_hook) * 0.35
-    if avg_tics > 2.0:
-        score -= min(12.0, (avg_tics - 2.0) * 3.0)
 
+    avg_tic_penalty = min(12.0, (avg_tics - 2.0) * 3.0) if avg_tics > 2.0 else 0.0
+
+    cat_penalties: dict[str, float] = {
+        "deceased_resurrection": 0.0,
+        "d1_critical": 0.0,
+        "flat_pacing_streak": 0.0,
+        "ai_flavor_spike": 0.0,
+        "other": 0.0,
+    }
     for alert in consistency_alerts:
-        sev = alert.get("severity")
-        if sev == "high":
-            score -= 14.0
-        elif sev == "medium":
-            score -= 7.0
+        atype = str(alert.get("type") or "")
+        if atype == "deceased_resurrection":
+            cat_penalties["deceased_resurrection"] += 14.0
+        elif atype in {"d1_power_consistency", "d1_character_coherence"}:
+            cat_penalties["d1_critical"] += 10.0
+        elif atype == "flat_pacing_streak":
+            cat_penalties["flat_pacing_streak"] += 6.0
+        elif atype == "ai_flavor_spike":
+            cat_penalties["ai_flavor_spike"] += 3.0
         else:
-            score -= 3.0
+            cat_penalties["other"] += 4.0
 
-    for mc in missing_characters:
-        score -= 7.0 if mc["severity"] == "high" else 3.5
+    # Combine average AI-tic deduction and per-chapter ai_flavor_spike under a single -15.0 cap
+    ai_spike_penalty = min(12.0, cat_penalties["ai_flavor_spike"])
+    score -= min(15.0, avg_tic_penalty + ai_spike_penalty)
+    score -= min(28.0, cat_penalties["deceased_resurrection"])
+    score -= min(20.0, cat_penalties["d1_critical"])
+    score -= min(12.0, cat_penalties["flat_pacing_streak"])
+    score -= min(12.0, cat_penalties["other"])
+
+    missing_penalty = sum(
+        7.0 if mc["severity"] == "high" else 3.5 for mc in missing_characters
+    )
+    score -= min(14.0, missing_penalty)
 
     high_debts = sum(1 for d in unfulfilled_debts if d["urgency"] == "high")
     other_debts = len(unfulfilled_debts) - high_debts
