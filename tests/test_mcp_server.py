@@ -547,7 +547,7 @@ class TestMCPServerMeta:
         assert "video_list_projects" in tool_names
 
     def test_total_tool_count(self):
-        """Should have 30 tools total (10 novel legacy + 11 three-stage + 4 video + 5 ppt)."""
+        """Should have 42 tools total (10 novel legacy + 11 three-stage + 12 studio/analytics + 4 video + 5 ppt)."""
         import asyncio
         import mcp_server
 
@@ -555,4 +555,4 @@ class TestMCPServerMeta:
             return await mcp_server.mcp.list_tools()
 
         tools = asyncio.run(_list())
-        assert len(tools) == 30
+        assert len(tools) == 42

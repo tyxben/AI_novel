@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v4.4-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v4.5-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -37,7 +37,12 @@
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
 
-### 音画成片质量升级 & 工程架构瘦身（v4.4） `NEW`
+### MCP & CLI 全链路工坊打通 & 后端核心模块化收口（v4.5） `NEW`
+- **42 个全链路 MCP 工具（`mcp_server.py` 1,260→125 行 + `src/mcp_tools/` 6 模块）** — 新增 12 个 v3.1–v4.4 创意工坊与成本统计 MCP 工具（`novel_asset_bible_get/sync`、`novel_generate_portraits`、`novel_audio_drama_build`、`novel_storyboard_build`、`novel_auto_produce`、`novel_editorial_audit`、`novel_golden_three_polish`、`novel_export_epub`、`novel_publishing_kit`、`novel_export_ip_bundle`、`analytics_usage_summary`），Claude Code / Cursor / Antigravity 可一句话驱动从立项到成片、EPUB、宣发图和交付包的完整流水线
+- **22 个 `novel` CLI 子命令 + `analytics`（`main.py` 1,635→87 行 + `src/cli/` 7 模块）** — 补齐 `novel asset-bible / portrait / audio-drama / storyboard / auto-produce / audit / golden-three / epub / publish / bundle` 与顶层 `analytics` 命令，全部支持 `--json` 机器可读输出与 Rich 终端表格
+- **全仓巨型入口全面模块化** — 后端 `src/novel/pipeline.py`（3,710→513 行，`src/novel/pipeline_ops/` 9 模块）与 `src/novel/services/agent_chat.py`（2,391→501 行，`src/novel/services/agent_chat_ops/` 5 模块）连同 `mcp_server.py` / `main.py` / 前端 `novel/[id]/page.tsx` 全部完成零破坏性拆解
+
+### 音画成片质量升级 & 工程架构瘦身（v4.4）
 - **自定义音色克隆 / 外部 TTS 引擎（`src/tts/custom_voice_provider.py`）** — 支持 OpenAI 兼容 `/v1/audio/speech`、Fish Speech `/v1/tts` 与 CosyVoice 零样本参考音频克隆（资产圣经角色支持绑定 `reference_audio` 参考样音，严格 SSRF 与路径白名单隔离，异常自动平滑回退 Edge TTS，费用实时记入 `/analytics`）
 - **漫剧影院级 `xfade` 转场 & 人声 BGM 自动闪避（`storyboard_renderer.py` + `audio_drama.py`）** — 支持电影淡入淡出 / 平滑横推 / 溶解 / 推进转场并自动同步校准 SRT 字幕时间轴；内置 FFmpeg `sidechaincompress` 人声触发 BGM 自动闪避混音（旧版 FFmpeg 自动降级 `amix`）
 - **前端巨型页面模块化瘦身 + 三路严格 CI 门禁** — 将 4,674 行 `/novel/[id]` 单体页面拆分为 8 个清晰模块并接入 `next/dynamic` 按需懒加载（主文件减至 320 行、页面自身包体缩减 88%）；全仓 Ruff 0 告警严格必过 + 4,994 Pytest + 5 条离线 Playwright 浏览器冒烟门禁全绿
