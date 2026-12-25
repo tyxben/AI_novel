@@ -1077,6 +1077,10 @@ class TestV47PreCommitSecurityAuditRegressions:
 
         # 1) storyboard_renderer closes owned video_gen even when rendering raises
         with (
+            patch(
+                "src.video.storyboard_renderer.shutil.which",
+                return_value="/usr/bin/ffmpeg",
+            ),
             patch("src.config_manager.load_config", return_value={"videogen": {}}),
             patch(
                 "src.videogen.video_generator.create_video_generator",
@@ -1099,9 +1103,15 @@ class TestV47PreCommitSecurityAuditRegressions:
         # 2) Caller-injected video_gen must NOT be closed by storyboard_renderer
         injected_gen = MagicMock()
         injected_gen._provider_name = "siliconflow"
-        with patch(
-            "src.video.storyboard_renderer._render_storyboard_body",
-            side_effect=RuntimeError("boom-injected"),
+        with (
+            patch(
+                "src.video.storyboard_renderer.shutil.which",
+                return_value="/usr/bin/ffmpeg",
+            ),
+            patch(
+                "src.video.storyboard_renderer._render_storyboard_body",
+                side_effect=RuntimeError("boom-injected"),
+            ),
         ):
             with pytest.raises(RuntimeError, match="boom-injected"):
                 render_storyboard_to_video(
