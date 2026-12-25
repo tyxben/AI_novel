@@ -16,9 +16,15 @@ import {
   Users,
   Sparkles,
   ShieldCheck,
+  Volume2,
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
+import {
+  api,
+  type CustomTtsProvider,
+  type CustomTtsTestResponse,
+} from "@/lib/api-client";
 
 /* ------------------------------------------------------------------ */
 /*  Constants                                                         */
@@ -319,6 +325,26 @@ export default function SettingsPage() {
   const [dgProbeError, setDgProbeError] = useState<string | null>(null);
   const [dgSaveStatus, setDgSaveStatus] = useState<{ status: "idle" | "saving" | "ok" | "error"; message?: string }>({ status: "idle" });
   const [dgTestResult, setDgTestResult] = useState<DecisionGateTestResult>({ status: "idle" });
+
+  // Custom Clone TTS / External TTS Engine
+  const [ttsEnabled, setTtsEnabled] = useState(false);
+  const [ttsProvider, setTtsProvider] = useState<CustomTtsProvider>("openai_compat");
+  const [ttsBaseUrl, setTtsBaseUrl] = useState("");
+  const [ttsApiKey, setTtsApiKey] = useState("");
+  const [ttsShowApiKey, setTtsShowApiKey] = useState(false);
+  const [ttsModel, setTtsModel] = useState("");
+  const [ttsDefaultVoice, setTtsDefaultVoice] = useState("");
+  const [ttsTimeout, setTtsTimeout] = useState("30");
+  const [ttsCostPer100Chars, setTtsCostPer100Chars] = useState("0");
+  const [ttsSaveStatus, setTtsSaveStatus] = useState<{
+    status: "idle" | "saving" | "ok" | "error";
+    message?: string;
+  }>({ status: "idle" });
+  const [ttsTestState, setTtsTestState] = useState<{
+    status: "idle" | "testing" | "done" | "error";
+    result?: CustomTtsTestResponse;
+    error?: string;
+  }>({ status: "idle" });
 
   const mountedRef = useRef(true);
   const probeAbortRef = useRef<AbortController | null>(null);
@@ -694,10 +720,119 @@ export default function SettingsPage() {
     }
   };
 
+  const loadBackendTtsSettings = useCallback(async () => {
+    try {
+      const data = await api.getSettings();
+      if (!mountedRef.current) return;
+      const custom = data?.tts?.custom_provider ?? data?.config?.tts?.custom_provider;
+      if (custom && typeof custom === "object") {
+        if (typeof custom.enabled === "boolean") setTtsEnabled(custom.enabled);
+        if (
+          custom.provider === "openai_compat" ||
+          custom.provider === "fish_speech" ||
+          custom.provider === "cosyvoice"
+        ) {
+          setTtsProvider(custom.provider);
+        }
+        if (typeof custom.base_url === "string") setTtsBaseUrl(custom.base_url);
+        if (typeof custom.api_key === "string") setTtsApiKey(custom.api_key);
+        if (typeof custom.model === "string") setTtsModel(custom.model);
+        if (typeof custom.default_voice === "string") {
+          setTtsDefaultVoice(custom.default_voice);
+        }
+        if (typeof custom.timeout === "number" && Number.isFinite(custom.timeout)) {
+          setTtsTimeout(String(custom.timeout));
+        }
+        if (
+          typeof custom.cost_per_100_chars_usd === "number" &&
+          Number.isFinite(custom.cost_per_100_chars_usd)
+        ) {
+          setTtsCostPer100Chars(String(custom.cost_per_100_chars_usd));
+        }
+      }
+    } catch {
+      // ignore when backend is offline
+    }
+  }, []);
+
+  const handleSaveCustomTts = async () => {
+    setTtsSaveStatus({ status: "saving" });
+    try {
+      const parsedTimeout = Number(ttsTimeout);
+      const timeoutVal =
+        Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 30;
+      const parsedCost = Number(ttsCostPer100Chars);
+      const costVal =
+        Number.isFinite(parsedCost) && parsedCost >= 0 ? parsedCost : 0;
+
+      await api.updateSettings({
+        tts: {
+          custom_provider: {
+            enabled: ttsEnabled,
+            provider: ttsProvider,
+            base_url: ttsBaseUrl.trim(),
+            api_key: ttsApiKey.trim(),
+            model: ttsModel.trim(),
+            default_voice: ttsDefaultVoice.trim(),
+            timeout: timeoutVal,
+            cost_per_100_chars_usd: costVal,
+          },
+        },
+      });
+      if (!mountedRef.current) return;
+      setTtsSaveStatus({
+        status: "ok",
+        message: ttsEnabled
+          ? "已保存并启用自定义 TTS / 语音克隆引擎"
+          : "已保存配置（当前未启用，配音走 Edge TTS）",
+      });
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setTtsSaveStatus({
+        status: "error",
+        message: e instanceof Error ? `保存失败: ${e.message}` : "保存失败",
+      });
+    }
+  };
+
+  const handleTestCustomTts = async () => {
+    const baseUrl = ttsBaseUrl.trim();
+    if (!baseUrl) {
+      setTtsTestState({
+        status: "error",
+        error: "请先填写自定义 TTS 服务地址 (Base URL)",
+      });
+      return;
+    }
+    setTtsTestState({ status: "testing" });
+    try {
+      const parsedTimeout = Number(ttsTimeout);
+      const timeoutVal =
+        Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 30;
+      const res = await api.testCustomTts({
+        provider: ttsProvider,
+        base_url: baseUrl,
+        api_key: ttsApiKey.trim() || undefined,
+        model: ttsModel.trim() || undefined,
+        default_voice: ttsDefaultVoice.trim() || undefined,
+        timeout: timeoutVal,
+      });
+      if (!mountedRef.current) return;
+      setTtsTestState({ status: "done", result: res });
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setTtsTestState({
+        status: "error",
+        error: e instanceof Error ? e.message : "测试连通性失败",
+      });
+    }
+  };
+
   useEffect(() => {
     checkHealth();
     probeDecisionGate();
-  }, [probeDecisionGate]);
+    loadBackendTtsSettings();
+  }, [probeDecisionGate, loadBackendTtsSettings]);
 
   return (
     <>
@@ -1009,6 +1144,252 @@ export default function SettingsPage() {
                       </div>
                     ))}
                   </div>
+                )}
+              </div>
+            )}
+          </div>
+        </Panel>
+
+        {/* Custom Clone TTS / External TTS Engine */}
+        <Panel
+          title="自定义音色克隆 / 外部 TTS 引擎"
+          description="接入 OpenAI 兼容、Fish Speech 或 CosyVoice 零样本音色克隆服务；开启后广播剧与漫剧配音优先走此引擎，异常自动平滑回退 Edge TTS。"
+        >
+          <div className="space-y-4">
+            {/* Enable Toggle + Provider Selector */}
+            <div className="grid gap-4 md:grid-cols-2">
+              <label className="flex cursor-pointer items-center justify-between rounded-[14px] border border-slate-200 px-3.5 py-2.5">
+                <div className="pr-3">
+                  <p className="text-sm font-medium text-ink">
+                    启用自定义外部 TTS / 语音克隆
+                  </p>
+                  <p className="text-xs text-slate-400">
+                    开启后广播剧与漫剧配音优先走此引擎，异常自动平滑回退 Edge TTS
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={ttsEnabled}
+                  onChange={(e) => setTtsEnabled(e.target.checked)}
+                  className="h-4 w-4 shrink-0 accent-accent"
+                />
+              </label>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  TTS 服务协议 / 引擎类型
+                </label>
+                <select
+                  value={ttsProvider}
+                  onChange={(e) =>
+                    setTtsProvider(e.target.value as CustomTtsProvider)
+                  }
+                  className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                >
+                  <option value="openai_compat">
+                    OpenAI 兼容（/v1/audio/speech）
+                  </option>
+                  <option value="fish_speech">
+                    Fish Speech（/v1/tts 零样本克隆）
+                  </option>
+                  <option value="cosyvoice">
+                    CosyVoice（/inference_zero_shot 零样本克隆）
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            {/* Connection & Voice Parameters */}
+            <div className="grid gap-3 md:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  服务地址 (Base URL)
+                </label>
+                <input
+                  type="text"
+                  value={ttsBaseUrl}
+                  onChange={(e) => setTtsBaseUrl(e.target.value)}
+                  placeholder={
+                    ttsProvider === "cosyvoice"
+                      ? "http://127.0.0.1:50000"
+                      : ttsProvider === "fish_speech"
+                      ? "http://127.0.0.1:8080"
+                      : "http://127.0.0.1:8080 或 https://api.openai.com"
+                  }
+                  className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  API Key（可选）
+                </label>
+                <div className="relative">
+                  <input
+                    type={ttsShowApiKey ? "text" : "password"}
+                    value={ttsApiKey}
+                    onChange={(e) => setTtsApiKey(e.target.value)}
+                    placeholder="留空或保持掩码不覆盖已保存密钥"
+                    className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 pr-14 text-sm text-ink placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setTtsShowApiKey((v) => !v)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded px-2 py-1 text-xs text-slate-400 hover:text-slate-600"
+                  >
+                    {ttsShowApiKey ? "隐藏" : "显示"}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  模型名称 (Model)
+                </label>
+                <input
+                  type="text"
+                  value={ttsModel}
+                  onChange={(e) => setTtsModel(e.target.value)}
+                  placeholder="如 tts-1 / speech-1.5"
+                  className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  默认音色 (Default Voice)
+                </label>
+                <input
+                  type="text"
+                  value={ttsDefaultVoice}
+                  onChange={(e) => setTtsDefaultVoice(e.target.value)}
+                  placeholder="如 alloy / narrator"
+                  className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  请求超时（秒）
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={300}
+                  step={1}
+                  value={ttsTimeout}
+                  onChange={(e) => setTtsTimeout(e.target.value)}
+                  placeholder="30"
+                  className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  每百字成本 USD（计入 /analytics）
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.0001"
+                  value={ttsCostPer100Chars}
+                  onChange={(e) => setTtsCostPer100Chars(e.target.value)}
+                  placeholder="0.0015"
+                  className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                />
+              </div>
+            </div>
+
+            {/* Action Buttons */}
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleSaveCustomTts}
+                disabled={ttsSaveStatus.status === "saving"}
+                className="inline-flex items-center gap-1.5 rounded-[12px] bg-accent px-3.5 py-2 text-xs font-medium text-white transition hover:bg-accent/90 disabled:opacity-50"
+              >
+                {ttsSaveStatus.status === "saving" && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
+                保存 TTS 配置
+              </button>
+
+              <button
+                type="button"
+                onClick={handleTestCustomTts}
+                disabled={ttsTestState.status === "testing"}
+                className="inline-flex items-center gap-1.5 rounded-[12px] border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-shell disabled:opacity-50"
+              >
+                {ttsTestState.status === "testing" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5 text-accent" />
+                )}
+                测试连通性与试音
+              </button>
+
+              {ttsSaveStatus.message && (
+                <span
+                  className={`text-xs ${
+                    ttsSaveStatus.status === "ok"
+                      ? "text-emerald-600"
+                      : "text-rose-600"
+                  }`}
+                >
+                  {ttsSaveStatus.message}
+                </span>
+              )}
+            </div>
+
+            {/* Test Result Banner */}
+            {ttsTestState.status === "error" && ttsTestState.error && (
+              <div className="flex items-start gap-2 rounded-[14px] border border-rose-200 bg-rose-50/70 p-3 text-xs text-rose-700">
+                <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="flex-1">
+                  <span className="mr-2 inline-flex rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-semibold text-rose-700">
+                    连通失败
+                  </span>
+                  <span>{ttsTestState.error}</span>
+                </div>
+              </div>
+            )}
+
+            {ttsTestState.status === "done" && ttsTestState.result && (
+              <div
+                className={`rounded-[14px] border p-3 text-xs ${
+                  ttsTestState.result.valid
+                    ? "border-emerald-200 bg-emerald-50/60 text-emerald-800"
+                    : "border-rose-200 bg-rose-50/70 text-rose-700"
+                }`}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                      ttsTestState.result.valid
+                        ? "bg-emerald-100 text-emerald-800"
+                        : "bg-rose-100 text-rose-800"
+                    }`}
+                  >
+                    {ttsTestState.result.valid ? (
+                      <CheckCircle2 className="h-3 w-3" />
+                    ) : (
+                      <XCircle className="h-3 w-3" />
+                    )}
+                    {ttsTestState.result.valid ? "试音成功" : "试音失败"}
+                  </span>
+                  <span className="rounded-full bg-white/80 px-2 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200">
+                    延迟 {Math.round(ttsTestState.result.latency_ms)} ms
+                  </span>
+                  <span className="rounded-full bg-white/80 px-2 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200">
+                    合成音频 {ttsTestState.result.audio_bytes.toLocaleString()} bytes
+                  </span>
+                </div>
+                {ttsTestState.result.message && (
+                  <p className="mt-1.5 leading-relaxed">
+                    {ttsTestState.result.message}
+                  </p>
                 )}
               </div>
             )}

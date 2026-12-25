@@ -32,7 +32,57 @@ export interface ChatMessageData {
   created_at: string;
 }
 
-const API_BASE =
+export type CustomTtsProvider = "openai_compat" | "fish_speech" | "cosyvoice";
+
+export interface CustomTtsConfig {
+  enabled?: boolean;
+  provider?: CustomTtsProvider;
+  base_url?: string;
+  api_key?: string;
+  model?: string;
+  default_voice?: string;
+  timeout?: number;
+  cost_per_100_chars_usd?: number;
+}
+
+export interface CustomTtsTestPayload {
+  provider: CustomTtsProvider;
+  base_url: string;
+  api_key?: string;
+  model?: string;
+  default_voice?: string;
+  timeout?: number;
+}
+
+export interface CustomTtsTestResponse {
+  valid: boolean;
+  provider: string;
+  latency_ms: number;
+  audio_bytes: number;
+  message: string;
+}
+
+export interface CharacterReferenceAudioUploadResponse {
+  status: string;
+  character_name: string;
+  reference_audio: string;
+  reference_audio_text?: string;
+  audio_url?: string;
+  size_bytes?: number;
+  asset_bible?: any;
+  stills?: any[];
+  stats?: any;
+}
+
+export interface CharacterReferenceAudioDeleteResponse {
+  status: string;
+  character_name: string;
+  asset_bible?: any;
+  stills?: any[];
+  stats?: any;
+}
+
+export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 export class ApiError extends Error {
@@ -112,6 +162,87 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+async function requestFormData<T>(
+  path: string,
+  formData: FormData,
+  init?: Omit<RequestInit, "body">
+): Promise<T> {
+  const apiKeys = getStoredApiKeys();
+  const extraHeaders: Record<string, string> = {};
+  if (apiKeys) extraHeaders["x-api-keys"] = apiKeys;
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: "POST",
+      ...init,
+      headers: {
+        ...extraHeaders,
+        ...(init?.headers ?? {}),
+      },
+      body: formData,
+      cache: "no-store",
+    });
+  } catch {
+    throw new ApiError(0, "无法连接到后端服务，请确认服务器已启动。");
+  }
+
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const body = await response.json();
+      if (typeof body?.detail === "string") detail = body.detail;
+      else if (body?.detail) detail = JSON.stringify(body.detail);
+      else if (typeof body?.message === "string") detail = body.message;
+    } catch {
+      // ignore parse errors
+    }
+    throw new ApiError(response.status, `API ${response.status}: ${detail}`);
+  }
+
+  return response.json() as Promise<T>;
+}
+
+export function getTaskStreamUrl(taskId: string): string {
+  return `${API_BASE}/api/tasks/${encodeURIComponent(taskId)}/stream`;
+}
+
+export function uploadCharacterReferenceAudio(
+  novelId: string,
+  characterName: string,
+  file: File,
+  referenceAudioText?: string
+): Promise<CharacterReferenceAudioUploadResponse> {
+  const formData = new FormData();
+  formData.append("file", file);
+  if (referenceAudioText !== undefined) {
+    formData.append("reference_audio_text", referenceAudioText);
+  }
+  return requestFormData<CharacterReferenceAudioUploadResponse>(
+    `/api/novels/${encodeURIComponent(novelId)}/asset-bible/characters/${encodeURIComponent(characterName)}/reference-audio`,
+    formData
+  );
+}
+
+export function deleteCharacterReferenceAudio(
+  novelId: string,
+  characterName: string
+): Promise<CharacterReferenceAudioDeleteResponse> {
+  return request<CharacterReferenceAudioDeleteResponse>(
+    `/api/novels/${encodeURIComponent(novelId)}/asset-bible/characters/${encodeURIComponent(characterName)}/reference-audio`,
+    { method: "DELETE" }
+  );
+}
+
+export function testCustomTts(
+  payload: CustomTtsTestPayload
+): Promise<CustomTtsTestResponse> {
+  return request<CustomTtsTestResponse>("/api/settings/test-custom-tts", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export const api = {
   // Health
   health: () => request<{ status: string }>("/api/health"),
@@ -123,10 +254,15 @@ export const api = {
   getTasks: (limit?: number) =>
     request<TaskDetail[]>(`/api/tasks?limit=${limit ?? 50}`),
   getTask: (id: string) => request<TaskDetail>(`/api/tasks/${id}`),
+  getTaskStreamUrl,
   cancelTask: (id: string) =>
     request<any>(`/api/tasks/${id}/cancel`, { method: "POST" }),
   deleteTask: (id: string) =>
     request<void>(`/api/tasks/${id}`, { method: "DELETE" }),
+
+  // Asset Bible - Character Reference Audio
+  uploadCharacterReferenceAudio,
+  deleteCharacterReferenceAudio,
 
   // Novels
   listNovels: () => request<ProjectSummary[]>("/api/novels"),
@@ -309,6 +445,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(params),
     }),
+  testCustomTts,
 
   // Prompts
   listBlocks: (params?: { agent?: string; block_type?: string; active_only?: boolean }) => {

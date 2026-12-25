@@ -31,6 +31,7 @@ import {
   Palette,
   Zap,
 } from "lucide-react";
+import { subscribeTaskProgress } from "@/lib/use-task-stream";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
@@ -170,7 +171,6 @@ interface AutoProduceResultPayload {
 
 const RENDER_TIMEOUT_MS = 180_000;
 const AUTO_PRODUCE_POLL_INTERVAL_MS = 1500;
-const MAX_POLL_RETRIES = 3;
 
 function parseTaskResult<T>(raw: TaskPollResponse["result"]): T | null {
   if (!raw) return null;
@@ -429,6 +429,8 @@ export function StoryboardStudioDrawer({
   const [promotedLabelMap, setPromotedLabelMap] = useState<Record<string, string>>({});
 
   const [renderTaskId, setRenderTaskId] = useState<string | null>(null);
+  const [renderProgress, setRenderProgress] = useState<number>(0);
+  const [renderProgressMsg, setRenderProgressMsg] = useState<string>("");
   const [useMultiRoleAudio, setUseMultiRoleAudio] = useState<boolean>(true);
   const [useAiVideo, setUseAiVideo] = useState<boolean>(false);
   const [transition, setTransition] = useState<TransitionType>("fade");
@@ -452,9 +454,11 @@ export function StoryboardStudioDrawer({
 
   const abortRef = useRef<AbortController | null>(null);
   const renderAbortRef = useRef<AbortController | null>(null);
+  const renderUnsubRef = useRef<(() => void) | null>(null);
+  const renderRunSeqRef = useRef<number>(0);
   const actionAbortRef = useRef<AbortController | null>(null);
   const autoAbortRef = useRef<AbortController | null>(null);
-  const autoPollTimerRef = useRef<number | null>(null);
+  const autoUnsubRef = useRef<(() => void) | null>(null);
   const autoRunSeqRef = useRef<number>(0);
   const regenAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const promoteAbortMapRef = useRef<Map<string, AbortController>>(new Map());
@@ -475,27 +479,36 @@ export function StoryboardStudioDrawer({
 
   const stopAutoProducePolling = useCallback(() => {
     autoRunSeqRef.current += 1;
-    if (autoPollTimerRef.current !== null) {
-      window.clearTimeout(autoPollTimerRef.current);
-      autoPollTimerRef.current = null;
+    if (autoUnsubRef.current) {
+      autoUnsubRef.current();
+      autoUnsubRef.current = null;
     }
     autoAbortRef.current?.abort();
     autoAbortRef.current = null;
   }, []);
 
-  const abortAllPending = useCallback(() => {
-    stopAutoProducePolling();
-    abortRef.current?.abort();
-    abortRef.current = null;
+  const stopRenderTracking = useCallback(() => {
+    renderRunSeqRef.current += 1;
+    if (renderUnsubRef.current) {
+      renderUnsubRef.current();
+      renderUnsubRef.current = null;
+    }
     renderAbortRef.current?.abort();
     renderAbortRef.current = null;
+  }, []);
+
+  const abortAllPending = useCallback(() => {
+    stopAutoProducePolling();
+    stopRenderTracking();
+    abortRef.current?.abort();
+    abortRef.current = null;
     actionAbortRef.current?.abort();
     actionAbortRef.current = null;
     regenAbortMapRef.current.forEach((ctrl) => ctrl.abort());
     regenAbortMapRef.current.clear();
     promoteAbortMapRef.current.forEach((ctrl) => ctrl.abort());
     promoteAbortMapRef.current.clear();
-  }, [stopAutoProducePolling]);
+  }, [stopAutoProducePolling, stopRenderTracking]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -642,6 +655,8 @@ export function StoryboardStudioDrawer({
     setError(null);
     setNotice(null);
     setRenderTaskId(null);
+    setRenderProgress(0);
+    setRenderProgressMsg("");
     setGenerating(false);
     setSaving(false);
     setRendering(false);
@@ -800,12 +815,16 @@ export function StoryboardStudioDrawer({
       return;
     }
     const reqBasePath = basePath;
+    stopRenderTracking();
+    const renderSeq = renderRunSeqRef.current;
+
     setRendering(true);
     setError(null);
     setNotice(null);
     setRenderTaskId(null);
+    setRenderProgress(0);
+    setRenderProgressMsg("");
 
-    renderAbortRef.current?.abort();
     const controller = new AbortController();
     renderAbortRef.current = controller;
     let timedOut = false;
@@ -813,6 +832,8 @@ export function StoryboardStudioDrawer({
       timedOut = true;
       controller.abort();
     }, RENDER_TIMEOUT_MS);
+
+    let trackingAsyncTask = false;
 
     try {
       // Auto-save unsaved edits before submitting render task
@@ -877,10 +898,72 @@ export function StoryboardStudioDrawer({
               : ""
           }），已在顶部播放器就绪！`
         );
-      } else if (json.status === "queued" || json.task_id) {
-        const taskId = json.task_id ? String(json.task_id) : "已加入队列";
+      } else if (json.task_id) {
+        const taskId = String(json.task_id);
+        trackingAsyncTask = true;
         setRenderTaskId(taskId);
-        setNotice(`竖屏漫剧 MP4 合成任务已排队（任务 ID：${taskId}）。`);
+        setRenderProgress(0.05);
+        setRenderProgressMsg("竖屏漫剧 MP4 合成任务已入队，实时监听进度中...");
+
+        const isRenderStale = () =>
+          !mountedRef.current ||
+          activeBasePathRef.current !== reqBasePath ||
+          renderRunSeqRef.current !== renderSeq;
+
+        renderUnsubRef.current = subscribeTaskProgress(taskId, {
+          pollIntervalMs: AUTO_PRODUCE_POLL_INTERVAL_MS,
+          onUpdate: (task) => {
+            if (isRenderStale()) return;
+            if (
+              typeof task.progress === "number" &&
+              Number.isFinite(task.progress)
+            ) {
+              setRenderProgress(Math.max(0, Math.min(1, task.progress)));
+            }
+            if (
+              typeof task.progress_msg === "string" &&
+              task.progress_msg.trim()
+            ) {
+              setRenderProgressMsg(task.progress_msg);
+            }
+          },
+          onDone: (task) => {
+            if (isRenderStale()) return;
+            renderUnsubRef.current = null;
+            if (task.status === "completed") {
+              setRenderProgress(1);
+              setRenderProgressMsg("合成完成，正在刷新成片预览...");
+              void (async () => {
+                await loadStoryboard();
+                if (isRenderStale()) return;
+                setRendering(false);
+                setRenderTaskId(null);
+                setNotice("竖屏漫剧 MP4 异步合成完成，已在顶部播放器就绪！");
+              })();
+              return;
+            }
+            setRendering(false);
+            setRenderTaskId(null);
+            setError(
+              task.status === "cancelled"
+                ? "竖屏漫剧合成任务已被取消。"
+                : formatTaskError(task.error, "竖屏漫剧合成任务执行失败")
+            );
+          },
+          onError: (err) => {
+            if (isRenderStale()) return;
+            renderUnsubRef.current = null;
+            setRendering(false);
+            setError(
+              err instanceof Error
+                ? `实时监听合成任务失败：${err.message}`
+                : "实时监听合成任务失败"
+            );
+          },
+        });
+      } else if (json.status === "queued") {
+        setRenderTaskId("已加入队列");
+        setNotice("竖屏漫剧 MP4 合成任务已排队。");
       } else {
         setNotice(json.message || "竖屏漫剧 MP4 合成请求已完成。");
       }
@@ -904,7 +987,11 @@ export function StoryboardStudioDrawer({
       if (renderAbortRef.current === controller) {
         renderAbortRef.current = null;
       }
-      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+      if (
+        !trackingAsyncTask &&
+        mountedRef.current &&
+        activeBasePathRef.current === reqBasePath
+      ) {
         setRendering(false);
       }
     }
@@ -979,122 +1066,78 @@ export function StoryboardStudioDrawer({
       setAutoProgress(0.05);
       setAutoProgressMsg("任务已入队，准备执行分镜出图、d1 质检与 MP4 合成...");
 
-      let consecutivePollErrors = 0;
-
-      const pollTask = async () => {
-        if (isStale()) return;
-        const pollCtrl = new AbortController();
-        autoAbortRef.current = pollCtrl;
-
-        const isPollStale = () =>
-          pollCtrl.signal.aborted ||
-          !mountedRef.current ||
-          activeBasePathRef.current !== reqBasePath ||
-          autoRunSeqRef.current !== runSeq;
-
-        try {
-          const pollRes = await fetch(
-            `${API_BASE}/api/tasks/${encodeURIComponent(taskId)}`,
-            {
-              signal: pollCtrl.signal,
-              headers: {
-                ...getStoredApiKeysHeader(),
-              },
-              cache: "no-store",
-            }
-          );
-          if (isPollStale()) return;
-
-          if (!pollRes.ok) {
-            throw new Error(await extractErrorDetail(pollRes));
-          }
-
-          const task = (await pollRes.json()) as TaskPollResponse;
-          if (isPollStale()) return;
-
-          consecutivePollErrors = 0;
-
+      autoUnsubRef.current = subscribeTaskProgress(taskId, {
+        pollIntervalMs: AUTO_PRODUCE_POLL_INTERVAL_MS,
+        onUpdate: (task) => {
+          if (isStale()) return;
           if (typeof task.progress === "number" && Number.isFinite(task.progress)) {
             setAutoProgress(Math.max(0, Math.min(1, task.progress)));
           }
           if (typeof task.progress_msg === "string" && task.progress_msg.trim()) {
             setAutoProgressMsg(task.progress_msg);
           }
+        },
+        onDone: (task) => {
+          if (isStale()) return;
+          autoUnsubRef.current = null;
 
           if (task.status === "completed") {
             const result = parseTaskResult<AutoProduceResultPayload>(task.result);
             setAutoProgress(1);
             setAutoProgressMsg("全自动出片完成，正在刷新分镜与成片预览...");
-            await loadStoryboard();
-            if (isPollStale()) return;
+            void (async () => {
+              await loadStoryboard();
+              if (isStale()) return;
 
-            setAutoProducing(false);
-            setAutoTaskId(null);
+              setAutoProducing(false);
+              setAutoTaskId(null);
 
-            const renderedCount =
-              typeof result?.images_generated === "number"
-                ? result.images_generated
-                : typeof result?.shot_count === "number"
-                  ? result.shot_count
-                  : shotCount;
-            const qcRetries =
-              typeof result?.qc_retries_total === "number"
-                ? result.qc_retries_total
-                : 0;
-            const fallbackCount =
-              typeof result?.image_fallback_count === "number"
-                ? result.image_fallback_count
-                : 0;
-            const syncedStills =
-              typeof result?.synced_stills_filled === "number"
-                ? result.synced_stills_filled
-                : 0;
+              const renderedCount =
+                typeof result?.images_generated === "number"
+                  ? result.images_generated
+                  : typeof result?.shot_count === "number"
+                    ? result.shot_count
+                    : shotCount;
+              const qcRetries =
+                typeof result?.qc_retries_total === "number"
+                  ? result.qc_retries_total
+                  : 0;
+              const fallbackCount =
+                typeof result?.image_fallback_count === "number"
+                  ? result.image_fallback_count
+                  : 0;
+              const syncedStills =
+                typeof result?.synced_stills_filled === "number"
+                  ? result.synced_stills_filled
+                  : 0;
 
-            const extras: string[] = [];
-            if (fallbackCount > 0) {
-              extras.push(`降级分镜卡 ${fallbackCount} 镜`);
-            }
-            if (syncedStills > 0) {
-              extras.push(`回填资产圣经 ${syncedStills} 槽位`);
-            }
-            const extraText = extras.length > 0 ? `（${extras.join(" · ")}）` : "";
+              const extras: string[] = [];
+              if (fallbackCount > 0) {
+                extras.push(`降级分镜卡 ${fallbackCount} 镜`);
+              }
+              if (syncedStills > 0) {
+                extras.push(`回填资产圣经 ${syncedStills} 槽位`);
+              }
+              const extraText = extras.length > 0 ? `（${extras.join(" · ")}）` : "";
 
-            setNotice(
-              `全自动出片完成：出图 ${renderedCount} 镜 · 质检重绘 ${qcRetries} 次 · 已生成成片 MP4${extraText}`
-            );
+              setNotice(
+                `全自动出片完成：出图 ${renderedCount} 镜 · 质检重绘 ${qcRetries} 次 · 已生成成片 MP4${extraText}`
+              );
+            })();
             return;
           }
 
-          if (task.status === "failed" || task.status === "cancelled") {
-            setAutoProducing(false);
-            setAutoTaskId(null);
-            setError(
-              task.status === "cancelled"
-                ? "全自动出片任务已被取消。"
-                : formatTaskError(task.error, "全自动出片任务执行失败")
-            );
-            return;
-          }
-
-          autoPollTimerRef.current = window.setTimeout(
-            pollTask,
-            AUTO_PRODUCE_POLL_INTERVAL_MS
+          setAutoProducing(false);
+          setAutoTaskId(null);
+          setError(
+            task.status === "cancelled"
+              ? "全自动出片任务已被取消。"
+              : formatTaskError(task.error, "全自动出片任务执行失败")
           );
-        } catch (pollErr) {
-          if (pollErr instanceof DOMException && pollErr.name === "AbortError") {
-            return;
-          }
-          if (isPollStale()) return;
-
-          consecutivePollErrors += 1;
-          if (consecutivePollErrors < MAX_POLL_RETRIES) {
-            autoPollTimerRef.current = window.setTimeout(
-              pollTask,
-              AUTO_PRODUCE_POLL_INTERVAL_MS * 2
-            );
-            return;
-          }
-
+        },
+        onError: (pollErr) => {
+          if (isStale()) return;
+          autoUnsubRef.current = null;
           setAutoProducing(false);
           setAutoTaskId(null);
           setError(
@@ -1102,13 +1145,8 @@ export function StoryboardStudioDrawer({
               ? `查询全自动出片任务进度失败：${pollErr.message}`
               : "查询全自动出片任务进度失败"
           );
-        }
-      };
-
-      autoPollTimerRef.current = window.setTimeout(
-        pollTask,
-        AUTO_PRODUCE_POLL_INTERVAL_MS
-      );
+        },
+      });
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
       if (
@@ -1686,23 +1724,46 @@ export function StoryboardStudioDrawer({
 
           {/* Render Task Submitted Callout */}
           {renderTaskId && (
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/25 bg-accent/5 px-3.5 py-2.5 text-xs">
-              <div className="flex items-center gap-2 text-ink">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-accent" />
-                <span>
-                  竖屏漫剧合成任务已提交，任务 ID：
-                  <code className="ml-1 rounded bg-white px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent ring-1 ring-accent/20">
-                    {renderTaskId}
-                  </code>
-                </span>
+            <div className="mt-3 space-y-2 rounded-xl border border-accent/25 bg-accent/5 px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2 text-ink">
+                  {rendering ? (
+                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-accent" />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-accent" />
+                  )}
+                  <span className="truncate">
+                    {renderProgressMsg || "竖屏漫剧合成任务已提交"}
+                    <code className="ml-1.5 rounded bg-white px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent ring-1 ring-accent/20">
+                      {renderTaskId}
+                    </code>
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {rendering && (
+                    <span className="font-mono text-xs font-semibold text-accent">
+                      {Math.round(renderProgress * 100)}%
+                    </span>
+                  )}
+                  <Link
+                    href="/tasks"
+                    className="inline-flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-accent/90"
+                  >
+                    前往任务中心查看进度
+                    <ExternalLink className="h-3 w-3" />
+                  </Link>
+                </div>
               </div>
-              <Link
-                href="/tasks"
-                className="inline-flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-accent/90"
-              >
-                前往任务中心查看进度
-                <ExternalLink className="h-3 w-3" />
-              </Link>
+              {rendering && (
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/80">
+                  <div
+                    className="h-full rounded-full bg-accent transition-all duration-300"
+                    style={{
+                      width: `${Math.max(4, Math.min(100, Math.round(renderProgress * 100)))}%`,
+                    }}
+                  />
+                </div>
+              )}
             </div>
           )}
         </div>

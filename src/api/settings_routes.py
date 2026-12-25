@@ -5,12 +5,20 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Optional
 
 import yaml
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
+
+from src.tts.custom_voice_provider import (
+    SUPPORTED_CUSTOM_TTS_PROVIDERS,
+    CustomVoiceProviderConfig,
+    synthesize_with_custom_provider,
+    validate_tts_endpoint_url,
+)
 
 log = logging.getLogger("api.settings")
 
@@ -49,6 +57,16 @@ class DecisionGateTestRequest(BaseModel):
     pass_threshold: float = 0.75
     fail_threshold: float = 0.40
     allow_fast_skip_review: bool = False
+
+
+class CustomTtsTestRequest(BaseModel):
+    """Test custom clone / external TTS provider connectivity."""
+    provider: str = "openai_compat"
+    base_url: str
+    api_key: str = ""
+    model: str = "tts-1"
+    default_voice: str = ""
+    timeout: float = 15.0
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +165,27 @@ def _deep_merge(dst: dict, src: dict) -> dict:
     return dst
 
 
+def _strip_masked_sensitive_values(values: dict) -> dict:
+    """递归剔除包含脱敏占位符（'****'）的敏感字段，防止表单保存覆盖真实密钥。
+
+    显式传入空字符串 '' 仍会保留，允许用户主动清空已存密钥。
+    """
+    cleaned: dict = {}
+    for k, v in values.items():
+        if isinstance(v, dict):
+            if not v:
+                cleaned[k] = {}
+            else:
+                sub = _strip_masked_sensitive_values(v)
+                if sub:
+                    cleaned[k] = sub
+        elif _is_sensitive_key(k) and isinstance(v, str) and "****" in v:
+            continue
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
 _LOCAL_ONLY_SECTIONS = frozenset({"decision_gate"})
 
 
@@ -217,7 +256,7 @@ def update_settings(req: SettingsUpdateRequest):
     敏感字段（api_key 等）写入 gitignored 的 config.local.yaml，
     其余字段仍写入 config.yaml，避免密钥随 git 入库。
     """
-    updates = req.model_dump(exclude_none=True)
+    updates = _strip_masked_sensitive_values(req.model_dump(exclude_none=True))
     base_updates, local_updates = _split_updates(updates)
 
     if base_updates:
@@ -345,6 +384,81 @@ def test_key(req: TestKeyRequest):
 
     except Exception as exc:
         return {"status": "error", "message": f"Connection failed: {exc}"}
+
+
+@router.post("/test-custom-tts")
+def test_custom_tts(req: CustomTtsTestRequest):
+    """测试自定义语音克隆 / 外部专业 TTS 端点连通性与最小音频合成。"""
+    provider = (req.provider or "").strip().lower()
+    if provider not in SUPPORTED_CUSTOM_TTS_PROVIDERS:
+        raise HTTPException(
+            400,
+            f"Unsupported custom TTS provider: {req.provider!r}. "
+            f"Supported: {', '.join(SUPPORTED_CUSTOM_TTS_PROVIDERS)}",
+        )
+
+    try:
+        safe_url = validate_tts_endpoint_url(req.base_url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    api_key = (req.api_key or "").strip()
+    if not api_key or "****" in api_key:
+        cfg_data = _load_config()
+        stored_cp = (cfg_data.get("tts") or {}).get("custom_provider") or {}
+        if isinstance(stored_cp, dict):
+            api_key = str(stored_cp.get("api_key") or "").strip()
+
+    timeout = min(max(float(req.timeout or 15.0), 2.0), 30.0)
+    cfg = CustomVoiceProviderConfig(
+        enabled=True,
+        provider=provider,
+        base_url=safe_url,
+        api_key=api_key,
+        model=(req.model or "tts-1").strip() or "tts-1",
+        default_voice=(req.default_voice or "").strip(),
+        timeout=timeout,
+    )
+
+    t0 = time.perf_counter()
+    audio_bytes = 0
+    ok = False
+    err_msg = ""
+    with tempfile.TemporaryDirectory(prefix="custom_tts_test_") as tmp_dir:
+        tmp_file = Path(tmp_dir) / "probe.wav"
+        try:
+            ok = bool(
+                synthesize_with_custom_provider(
+                    text="你好，音色连通性测试。",
+                    output_path=tmp_file,
+                    config=cfg,
+                )
+            )
+            if ok and tmp_file.is_file():
+                audio_bytes = tmp_file.stat().st_size
+        except Exception as exc:
+            ok = False
+            err_msg = str(exc)
+
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    if ok and audio_bytes > 0:
+        return {
+            "valid": True,
+            "provider": provider,
+            "latency_ms": latency_ms,
+            "audio_bytes": audio_bytes,
+            "message": f"{provider} 连通性测试成功（返回 {audio_bytes} 字节音频，耗时 {latency_ms} ms）",
+        }
+
+    reason = err_msg or "语音合成返回空数据或连接失败，请检查端点地址、服务状态与认证密钥"
+    return {
+        "valid": False,
+        "provider": provider,
+        "latency_ms": latency_ms,
+        "audio_bytes": 0,
+        "message": f"{provider} 连通性测试失败：{reason}",
+    }
 
 
 @router.get("/decision-gate/probe")

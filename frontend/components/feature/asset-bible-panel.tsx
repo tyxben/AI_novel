@@ -29,7 +29,11 @@ import {
   Download,
   Layers,
   Archive,
+  Upload,
+  Volume2,
 } from "lucide-react";
+import { api } from "@/lib/api-client";
+import { subscribeTaskProgress } from "@/lib/use-task-stream";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
@@ -43,8 +47,12 @@ export interface CharacterAsset {
   voice_notes: string;
   appearance_prompt: string;
   reference_image: string | null;
+  reference_audio?: string | null;
+  reference_audio_text?: string;
   locked: boolean;
 }
+
+export type CharacterAssetEntry = CharacterAsset;
 
 export interface SceneAsset {
   scene_id: string;
@@ -192,7 +200,8 @@ interface ExportBundleResponse {
 }
 
 const BATCH_POLL_INTERVAL_MS = 1500;
-const MAX_BATCH_POLL_RETRIES = 3;
+const MAX_REFERENCE_AUDIO_BYTES = 10 * 1024 * 1024;
+const ALLOWED_REFERENCE_AUDIO_EXTS = [".wav", ".mp3", ".m4a", ".ogg", ".flac"];
 
 const BUNDLE_SECTION_LABELS: Array<{
   key: keyof NonNullable<ExportBundleManifest["sections"]>;
@@ -424,6 +433,8 @@ function normalizeBible(raw: IPAssetBible, novelId: string): IPAssetBible {
           voice_notes: c.voice_notes ?? "",
           appearance_prompt: c.appearance_prompt ?? "",
           reference_image: c.reference_image ?? null,
+          reference_audio: c.reference_audio ?? null,
+          reference_audio_text: c.reference_audio_text ?? "",
           locked: Boolean(c.locked),
         }))
       : [],
@@ -468,6 +479,9 @@ export function AssetBiblePanel({
   const [generatingPortraitChar, setGeneratingPortraitChar] = useState<string | null>(null);
   const [portraitBust, setPortraitBust] = useState<Record<string, number>>({});
   const [portraitFeedback, setPortraitFeedback] = useState<Record<string, PortraitFeedback>>({});
+  const [uploadingAudioChar, setUploadingAudioChar] = useState<string | null>(null);
+  const [deletingAudioChar, setDeletingAudioChar] = useState<string | null>(null);
+  const [audioBust, setAudioBust] = useState<Record<string, number>>({});
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -499,8 +513,9 @@ export function AssetBiblePanel({
   const actionAbortRef = useRef<AbortController | null>(null);
   const portraitAbortRef = useRef<AbortController | null>(null);
   const batchAbortRef = useRef<AbortController | null>(null);
-  const batchPollTimerRef = useRef<number | null>(null);
+  const batchUnsubRef = useRef<(() => void) | null>(null);
   const batchRunSeqRef = useRef<number>(0);
+  const audioInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const bundleAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const activeNovelIdRef = useRef(novelId);
@@ -513,9 +528,9 @@ export function AssetBiblePanel({
 
   const stopBatchAudioPolling = useCallback(() => {
     batchRunSeqRef.current += 1;
-    if (batchPollTimerRef.current !== null) {
-      window.clearTimeout(batchPollTimerRef.current);
-      batchPollTimerRef.current = null;
+    if (batchUnsubRef.current) {
+      batchUnsubRef.current();
+      batchUnsubRef.current = null;
     }
     batchAbortRef.current?.abort();
     batchAbortRef.current = null;
@@ -619,6 +634,9 @@ export function AssetBiblePanel({
     setGeneratingPortraitChar(null);
     setPortraitBust({});
     setPortraitFeedback({});
+    setUploadingAudioChar(null);
+    setDeletingAudioChar(null);
+    setAudioBust({});
     setDirty(false);
     setError(null);
     setNotice(null);
@@ -994,6 +1012,203 @@ export function AssetBiblePanel({
     }
   };
 
+  const handleUploadReferenceAudio = async (
+    ch: CharacterAsset,
+    idx: number,
+    file: File
+  ) => {
+    const charName = ch.name?.trim();
+    if (!bible || !charName) return;
+    const reqNovelId = novelId;
+
+    if (file.size > MAX_REFERENCE_AUDIO_BYTES) {
+      setError(
+        `参考音频不能超过 10 MB（当前文件为 ${formatFileSize(file.size) || `${file.size} B`}），请裁剪为 5–15 秒清晰人声后重试。`
+      );
+      return;
+    }
+
+    const lowerName = file.name.toLowerCase();
+    const hasValidExt = ALLOWED_REFERENCE_AUDIO_EXTS.some((ext) =>
+      lowerName.endsWith(ext)
+    );
+    if (!hasValidExt && !file.type.startsWith("audio/")) {
+      setError(
+        "参考音频格式不支持，请上传 .wav、.mp3、.m4a、.ogg 或 .flac 音频文件。"
+      );
+      return;
+    }
+
+    setUploadingAudioChar(ch.name);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.uploadCharacterReferenceAudio(
+        reqNovelId,
+        ch.name,
+        file,
+        ch.reference_audio_text ?? ""
+      );
+      if (!mountedRef.current || activeNovelIdRef.current !== reqNovelId) {
+        return;
+      }
+
+      const targetName = res.character_name || ch.name;
+      if (dirty && res.asset_bible) {
+        const normalizedServer = normalizeBible(res.asset_bible, reqNovelId);
+        const serverChar = normalizedServer.characters.find(
+          (c) => c.name === targetName
+        );
+        setBible((prev) => {
+          if (!prev) return normalizedServer;
+          return {
+            ...prev,
+            characters: prev.characters.map((c, i) =>
+              i === idx || c.name === targetName
+                ? {
+                    ...c,
+                    reference_audio:
+                      res.reference_audio ||
+                      serverChar?.reference_audio ||
+                      c.reference_audio ||
+                      null,
+                    reference_audio_text:
+                      res.reference_audio_text ??
+                      serverChar?.reference_audio_text ??
+                      c.reference_audio_text ??
+                      "",
+                  }
+                : c
+            ),
+            updated_at: normalizedServer.updated_at || prev.updated_at,
+          };
+        });
+        if (Array.isArray(res.stills)) setStills(res.stills);
+        if (res.stats) setServerStats(res.stats);
+      } else if (res.asset_bible) {
+        applyPayload(
+          {
+            status: res.status,
+            asset_bible: res.asset_bible,
+            stills: res.stills,
+            stats: res.stats,
+          },
+          reqNovelId
+        );
+      } else {
+        setBible((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            characters: prev.characters.map((c, i) =>
+              i === idx || c.name === targetName
+                ? {
+                    ...c,
+                    reference_audio: res.reference_audio || c.reference_audio || null,
+                    reference_audio_text:
+                      res.reference_audio_text ?? c.reference_audio_text ?? "",
+                  }
+                : c
+            ),
+          };
+        });
+      }
+
+      const bustTs = Date.now();
+      setAudioBust((prev) => ({
+        ...prev,
+        [ch.name]: bustTs,
+        [targetName]: bustTs,
+      }));
+      const sizeHint = formatFileSize(res.size_bytes ?? file.size);
+      setNotice(
+        `已为角色「${targetName}」上传克隆参考音色${sizeHint ? `（${sizeHint}）` : ""}，启用外部克隆 TTS 时将自动复用该声纹。`
+      );
+    } catch (e) {
+      if (mountedRef.current && activeNovelIdRef.current === reqNovelId) {
+        setError(
+          e instanceof Error
+            ? `上传角色「${ch.name}」参考音频失败：${e.message}`
+            : `上传角色「${ch.name}」参考音频失败`
+        );
+      }
+    } finally {
+      if (mountedRef.current && activeNovelIdRef.current === reqNovelId) {
+        setUploadingAudioChar(null);
+      }
+    }
+  };
+
+  const handleDeleteReferenceAudio = async (ch: CharacterAsset, idx: number) => {
+    const charName = ch.name?.trim();
+    if (!bible || !charName) return;
+    const reqNovelId = novelId;
+
+    setDeletingAudioChar(ch.name);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.deleteCharacterReferenceAudio(reqNovelId, ch.name);
+      if (!mountedRef.current || activeNovelIdRef.current !== reqNovelId) {
+        return;
+      }
+
+      const targetName = res.character_name || ch.name;
+      if (dirty && res.asset_bible) {
+        const normalizedServer = normalizeBible(res.asset_bible, reqNovelId);
+        setBible((prev) => {
+          if (!prev) return normalizedServer;
+          return {
+            ...prev,
+            characters: prev.characters.map((c, i) =>
+              i === idx || c.name === targetName
+                ? { ...c, reference_audio: null }
+                : c
+            ),
+            updated_at: normalizedServer.updated_at || prev.updated_at,
+          };
+        });
+        if (Array.isArray(res.stills)) setStills(res.stills);
+        if (res.stats) setServerStats(res.stats);
+      } else if (res.asset_bible) {
+        applyPayload(
+          {
+            status: res.status,
+            asset_bible: res.asset_bible,
+            stills: res.stills,
+            stats: res.stats,
+          },
+          reqNovelId
+        );
+      } else {
+        setBible((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            characters: prev.characters.map((c, i) =>
+              i === idx || c.name === targetName
+                ? { ...c, reference_audio: null }
+                : c
+            ),
+          };
+        });
+      }
+      setNotice(`已清除角色「${targetName}」的克隆参考音色。`);
+    } catch (e) {
+      if (mountedRef.current && activeNovelIdRef.current === reqNovelId) {
+        setError(
+          e instanceof Error
+            ? `清除角色「${ch.name}」参考音频失败：${e.message}`
+            : `清除角色「${ch.name}」参考音频失败`
+        );
+      }
+    } finally {
+      if (mountedRef.current && activeNovelIdRef.current === reqNovelId) {
+        setDeletingAudioChar(null);
+      }
+    }
+  };
+
   const updateBible = (updater: (prev: IPAssetBible) => IPAssetBible) => {
     setBible((prev) => (prev ? updater(prev) : prev));
     setDirty(true);
@@ -1142,47 +1357,20 @@ export function AssetBiblePanel({
           : "";
       setBatchProgressMsg(`任务已入队（${countHint}正在准备合成）...`);
 
-      let consecutivePollErrors = 0;
-
-      const pollTask = async () => {
-        if (isStale()) return;
-        const pollCtrl = new AbortController();
-        batchAbortRef.current = pollCtrl;
-
-        const isPollStale = () =>
-          pollCtrl.signal.aborted ||
-          !mountedRef.current ||
-          activeNovelIdRef.current !== reqNovelId ||
-          batchRunSeqRef.current !== runSeq;
-
-        try {
-          const pollRes = await fetch(
-            `${API_BASE}/api/tasks/${encodeURIComponent(taskId)}`,
-            {
-              signal: pollCtrl.signal,
-              headers: {
-                ...getStoredApiKeysHeader(),
-              },
-              cache: "no-store",
-            }
-          );
-          if (isPollStale()) return;
-
-          if (!pollRes.ok) {
-            throw new Error(await extractErrorDetail(pollRes));
-          }
-
-          const task = (await pollRes.json()) as TaskPollResponse;
-          if (isPollStale()) return;
-
-          consecutivePollErrors = 0;
-
+      batchUnsubRef.current = subscribeTaskProgress(taskId, {
+        pollIntervalMs: BATCH_POLL_INTERVAL_MS,
+        onUpdate: (task) => {
+          if (isStale()) return;
           if (typeof task.progress === "number" && Number.isFinite(task.progress)) {
             setBatchProgress(Math.max(0, Math.min(1, task.progress)));
           }
           if (typeof task.progress_msg === "string" && task.progress_msg.trim()) {
             setBatchProgressMsg(task.progress_msg);
           }
+        },
+        onDone: (task) => {
+          if (isStale()) return;
+          batchUnsubRef.current = null;
 
           if (task.status === "completed") {
             const parsed = parseTaskResult<BatchAudioDramaResult>(task.result);
@@ -1200,36 +1388,17 @@ export function AssetBiblePanel({
             return;
           }
 
-          if (task.status === "failed" || task.status === "cancelled") {
-            setBatchRunning(false);
-            setBatchTaskId(null);
-            setBatchError(
-              task.status === "cancelled"
-                ? "整卷广播剧批量生成任务已被取消。"
-                : formatTaskError(task.error, "整卷广播剧批量生成失败")
-            );
-            return;
-          }
-
-          batchPollTimerRef.current = window.setTimeout(
-            pollTask,
-            BATCH_POLL_INTERVAL_MS
+          setBatchRunning(false);
+          setBatchTaskId(null);
+          setBatchError(
+            task.status === "cancelled"
+              ? "整卷广播剧批量生成任务已被取消。"
+              : formatTaskError(task.error, "整卷广播剧批量生成失败")
           );
-        } catch (pollErr) {
-          if (pollErr instanceof DOMException && pollErr.name === "AbortError") {
-            return;
-          }
-          if (isPollStale()) return;
-
-          consecutivePollErrors += 1;
-          if (consecutivePollErrors < MAX_BATCH_POLL_RETRIES) {
-            batchPollTimerRef.current = window.setTimeout(
-              pollTask,
-              BATCH_POLL_INTERVAL_MS * 2
-            );
-            return;
-          }
-
+        },
+        onError: (pollErr) => {
+          if (isStale()) return;
+          batchUnsubRef.current = null;
           setBatchRunning(false);
           setBatchTaskId(null);
           setBatchError(
@@ -1237,13 +1406,8 @@ export function AssetBiblePanel({
               ? `查询批量广播剧任务进度失败：${pollErr.message}`
               : "查询批量广播剧任务进度失败"
           );
-        }
-      };
-
-      batchPollTimerRef.current = window.setTimeout(
-        pollTask,
-        BATCH_POLL_INTERVAL_MS
-      );
+        },
+      });
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
       if (
@@ -1656,6 +1820,18 @@ export function AssetBiblePanel({
                     assigningKey !== null &&
                     assigningKey.startsWith(`character:${ch.name}:`);
                   const isGeneratingPortrait = generatingPortraitChar === ch.name;
+                  const isUploadingAudio = uploadingAudioChar === ch.name;
+                  const isDeletingAudio = deletingAudioChar === ch.name;
+                  const audioBusy =
+                    uploadingAudioChar !== null || deletingAudioChar !== null;
+                  const audioRefKey = `${ch.name}-${idx}`;
+                  const referenceAudioUrl = ch.reference_audio
+                    ? buildMediaUrl(
+                        novelId,
+                        ch.reference_audio,
+                        audioBust[ch.name] ?? 0
+                      )
+                    : null;
                   const feedback = portraitFeedback[ch.name];
 
                   return (
@@ -1873,6 +2049,121 @@ export function AssetBiblePanel({
                             ))}
                           </select>
                         </div>
+                      </div>
+
+                      {/* Clone Reference Audio */}
+                      <div className="rounded-xl border border-slate-200/80 bg-shell/40 p-2.5 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <Volume2 className="h-3.5 w-3.5 shrink-0 text-accent" />
+                            <span className="text-[11px] font-semibold text-ink">
+                              克隆参考音色
+                            </span>
+                            {ch.reference_audio ? (
+                              <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                                已绑定样音
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-slate-400">
+                                5–15 秒干声 · ≤10 MB
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              ref={(el) => {
+                                audioInputRefs.current[audioRefKey] = el;
+                              }}
+                              type="file"
+                              accept=".wav,.mp3,.m4a,.ogg,.flac,audio/*"
+                              aria-label={`上传 ${ch.name} 克隆参考音色`}
+                              className="hidden"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = "";
+                                if (file) {
+                                  void handleUploadReferenceAudio(ch, idx, file);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                audioInputRefs.current[audioRefKey]?.click()
+                              }
+                              disabled={
+                                !ch.name?.trim() ||
+                                audioBusy ||
+                                saving ||
+                                syncing
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-ink transition hover:border-accent/40 hover:bg-accent/5 hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {isUploadingAudio ? (
+                                <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                              ) : (
+                                <Upload className="h-3 w-3 text-accent" />
+                              )}
+                              {isUploadingAudio
+                                ? "上传中..."
+                                : ch.reference_audio
+                                  ? "替换样音"
+                                  : "上传样音"}
+                            </button>
+
+                            {ch.reference_audio && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleDeleteReferenceAudio(ch, idx)
+                                }
+                                disabled={
+                                  !ch.name?.trim() ||
+                                  audioBusy ||
+                                  saving ||
+                                  syncing
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-semibold text-rose-700 transition hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {isDeletingAudio ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Trash2 className="h-3 w-3" />
+                                )}
+                                {isDeletingAudio ? "清除中..." : "清除样音"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {referenceAudioUrl ? (
+                          <div className="space-y-2">
+                            <audio
+                              key={`${ch.reference_audio}-${audioBust[ch.name] ?? 0}`}
+                              controls
+                              preload="none"
+                              className="h-8 w-full"
+                              src={referenceAudioUrl}
+                            />
+                            <input
+                              type="text"
+                              aria-label={`${ch.name} 参考音频对应台词`}
+                              value={ch.reference_audio_text ?? ""}
+                              onChange={(e) =>
+                                updateCharacter(idx, {
+                                  reference_audio_text: e.target.value,
+                                })
+                              }
+                              placeholder="参考音频对应台词（供 Fish Speech / CosyVoice 零样本克隆使用）"
+                              className={inputCls}
+                            />
+                          </div>
+                        ) : (
+                          <p className="text-[10px] leading-relaxed text-slate-400">
+                            上传角色专属参考人声（.wav / .mp3 / .m4a / .ogg / .flac），启用自定义克隆 TTS 后自动用于零样本声纹克隆。
+                          </p>
+                        )}
                       </div>
 
                       {/* Appearance Prompt */}

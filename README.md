@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v4.5-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v4.6-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -37,7 +37,12 @@
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
 
-### MCP & CLI 全链路工坊打通 & 后端核心模块化收口（v4.5） `NEW`
+### Web 端克隆音色交互 & SSE 实时任务流（v4.6） `NEW`
+- **资产圣经参考音频上传 / 在线试听 / 清除（`asset_bible_routes.py` + `asset-bible-panel.tsx`）** — 角色卡支持直接上传 `.wav/.mp3/.m4a/.ogg/.flac`（≤10 MB，严格隔离于 `assets/voice_refs/`）、内置 `<audio>` 实时试听、编辑参考台词并一键清除，免命令行配置零样本音色克隆
+- **设置页自定义克隆 TTS 引擎可视化配置 & 一键试音（`settings_routes.py` + `settings/page.tsx`）** — 支持网页可视化配置 `openai_compat` / `fish_speech` / `cosyvoice` 及单价，内置 `POST /api/settings/test-custom-tts`（含 SSRF 拦截与真实试音延迟/体积探测），保存设置自动保护掩码密钥不被覆盖
+- **全工作台任务进度 SSE 实时流（`GET /api/tasks/{task_id}/stream` + `frontend/lib/use-task-stream.ts`）** — 小说写作、批量有声剧、漫剧全自动出片与视频渲染全面升级 `EventSource` 毫秒级推送（断线自动平滑回退轮询）
+
+### MCP & CLI 全链路工坊打通 & 后端核心模块化收口（v4.5）
 - **42 个全链路 MCP 工具（`mcp_server.py` 1,260→125 行 + `src/mcp_tools/` 6 模块）** — 新增 12 个 v3.1–v4.4 创意工坊与成本统计 MCP 工具（`novel_asset_bible_get/sync`、`novel_generate_portraits`、`novel_audio_drama_build`、`novel_storyboard_build`、`novel_auto_produce`、`novel_editorial_audit`、`novel_golden_three_polish`、`novel_export_epub`、`novel_publishing_kit`、`novel_export_ip_bundle`、`analytics_usage_summary`），Claude Code / Cursor / Antigravity 可一句话驱动从立项到成片、EPUB、宣发图和交付包的完整流水线
 - **22 个 `novel` CLI 子命令 + `analytics`（`main.py` 1,635→87 行 + `src/cli/` 7 模块）** — 补齐 `novel asset-bible / portrait / audio-drama / storyboard / auto-produce / audit / golden-three / epub / publish / bundle` 与顶层 `analytics` 命令，全部支持 `--json` 机器可读输出与 Rich 终端表格
 - **全仓巨型入口全面模块化** — 后端 `src/novel/pipeline.py`（3,710→513 行，`src/novel/pipeline_ops/` 9 模块）与 `src/novel/services/agent_chat.py`（2,391→501 行，`src/novel/services/agent_chat_ops/` 5 模块）连同 `mcp_server.py` / `main.py` / 前端 `novel/[id]/page.tsx` 全部完成零破坏性拆解

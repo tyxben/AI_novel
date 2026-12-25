@@ -29,7 +29,10 @@ from src.tts.audio_drama import (
     NARRATOR_SPEAKER,
     assign_voices,
 )
-from src.tts.custom_voice_provider import resolve_safe_reference_audio_path
+from src.tts.custom_voice_provider import (
+    ALLOWED_VOICE_REF_EXTENSIONS,
+    resolve_safe_reference_audio_path,
+)
 
 log = logging.getLogger("novel.asset_bible")
 
@@ -39,6 +42,11 @@ MEDIA_TYPE_BY_EXT: dict[str, str] = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
 }
 
 HERO_STILL_SLOTS: tuple[str, ...] = ("cover", "protagonist", "world", "highlight")
@@ -70,11 +78,13 @@ def resolve_safe_novel_asset_path(
     novel_dir: Path,
     *,
     must_exist: bool = False,
+    allow_audio: bool = False,
 ) -> Path | None:
     """安全校验并解析小说受控媒体路径（仅限 ``storyboards/`` 与 ``assets/``）。
 
     - 空值或空白字符串返回 ``None``；
-    - 拒绝包含 ``..``、空字节、符号链接越权、受控目录外路径以及非白名单扩展名（抛出 ``ValueError``）；
+    - 拒绝包含 ``..``、空字节、符号链接、受控目录外路径以及非白名单扩展名（抛出 ``ValueError``）；
+    - 默认仅允许图片扩展名；当 ``allow_audio=True`` 时额外允许 ``assets/`` 目录内的受控参考音频格式；
     - 当 ``must_exist=True`` 且目标文件不存在时抛出 ``FileNotFoundError``。
     """
     if raw_path is None:
@@ -93,7 +103,12 @@ def resolve_safe_novel_asset_path(
 
     try:
         cand = raw_p.expanduser()
-        resolved = cand.resolve() if cand.is_absolute() else (novel_root / cand).resolve()
+        cand_abs = cand if cand.is_absolute() else (novel_root / cand)
+        if cand_abs.is_symlink():
+            raise ValueError(f"资产路径不允许使用符号链接: {raw_path!r}")
+        resolved = cand_abs.resolve()
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError(f"无法解析资产路径: {raw_path!r}") from exc
 
@@ -104,9 +119,22 @@ def resolve_safe_novel_asset_path(
             f"资产路径越权，必须位于 storyboards/ 或 assets/ 目录内: {raw_path!r}"
         )
 
-    if resolved.suffix.lower() not in ALLOWED_MEDIA_EXTENSIONS:
+    suffix = resolved.suffix.lower()
+    if suffix in ALLOWED_MEDIA_EXTENSIONS:
+        pass
+    elif allow_audio and suffix in ALLOWED_VOICE_REF_EXTENSIONS:
+        if not in_assets:
+            raise ValueError(
+                f"音频资产路径越权，必须位于 assets/ 目录内: {raw_path!r}"
+            )
+    else:
+        allowed_exts = (
+            ALLOWED_MEDIA_EXTENSIONS | ALLOWED_VOICE_REF_EXTENSIONS
+            if allow_audio
+            else ALLOWED_MEDIA_EXTENSIONS
+        )
         raise ValueError(
-            f"不支持的媒体文件扩展名 {resolved.suffix!r}，仅允许: {', '.join(sorted(ALLOWED_MEDIA_EXTENSIONS))}"
+            f"不支持的媒体文件扩展名 {resolved.suffix!r}，仅允许: {', '.join(sorted(allowed_exts))}"
         )
 
     if must_exist and not resolved.is_file():

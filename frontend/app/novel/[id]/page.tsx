@@ -1,8 +1,11 @@
 "use client";
 
-import { useState, use, useCallback } from "react";
+import { useState, use, useCallback, useEffect, useMemo, useRef } from "react";
 import dynamic from "next/dynamic";
-import { useNovel } from "@/lib/hooks";
+import { useQueryClient } from "@tanstack/react-query";
+import { useNovel, useTasks } from "@/lib/hooks";
+import { subscribeTaskProgress } from "@/lib/use-task-stream";
+import type { TaskDetail } from "@/lib/types";
 import { PageHeader } from "@/components/layout/page-header";
 import { OverviewSection } from "@/components/feature/novel/overview-section";
 import { ActiveTaskPanel } from "@/components/feature/novel/active-task-panel";
@@ -109,6 +112,90 @@ export default function NovelDetailPage({
   }, [handleSelectTab]);
 
   const { data: novel, isLoading, isError, error } = useNovel(id);
+  const qc = useQueryClient();
+  const { data: tasks } = useTasks(20);
+  const taskStreamsRef = useRef<Map<string, () => void>>(new Map());
+
+  const activeTaskIds = useMemo(() => {
+    if (!tasks) return [];
+    return tasks
+      .filter(
+        (t: TaskDetail) =>
+          (t.status === "pending" || t.status === "running") &&
+          (t.params?.project_path?.includes(id) ||
+            t.params?.novel_id === id ||
+            t.params?.project_id === id)
+      )
+      .map((t) => t.task_id)
+      .sort();
+  }, [tasks, id]);
+
+  const activeTaskIdsKey = activeTaskIds.join(",");
+
+  // Real-time SSE streaming for active tasks in this novel workspace
+  // (with automatic polling fallback inside subscribeTaskProgress)
+  useEffect(() => {
+    const activeSet = new Set(activeTaskIds);
+    const streams = taskStreamsRef.current;
+
+    // Unsubscribe tasks that are no longer active
+    for (const [taskId, unsub] of streams.entries()) {
+      if (!activeSet.has(taskId)) {
+        unsub();
+        streams.delete(taskId);
+      }
+    }
+
+    const patchTaskCaches = (updated: TaskDetail) => {
+      qc.setQueryData<TaskDetail>(["task", updated.task_id], updated);
+      qc.setQueriesData<TaskDetail[]>({ queryKey: ["tasks"] }, (prev) => {
+        if (!Array.isArray(prev)) return prev;
+        let found = false;
+        const next = prev.map((item) => {
+          if (item.task_id === updated.task_id) {
+            found = true;
+            return { ...item, ...updated };
+          }
+          return item;
+        });
+        return found ? next : [updated, ...prev];
+      });
+    };
+
+    for (const taskId of activeTaskIds) {
+      if (streams.has(taskId)) continue;
+      const unsub = subscribeTaskProgress(taskId, {
+        pollIntervalMs: 2000,
+        onUpdate: (updatedTask) => {
+          patchTaskCaches(updatedTask);
+        },
+        onDone: (finalTask) => {
+          patchTaskCaches(finalTask);
+          streams.delete(taskId);
+          qc.invalidateQueries({ queryKey: ["tasks"] });
+          qc.invalidateQueries({ queryKey: ["novel", id] });
+          qc.removeQueries({ queryKey: ["chapter", id] });
+          qc.invalidateQueries({ queryKey: ["novel-settings", id] });
+        },
+        onError: () => {
+          streams.delete(taskId);
+        },
+      });
+      streams.set(taskId, unsub);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTaskIdsKey, id, qc]);
+
+  // Clean up all task SSE subscriptions when switching novels or unmounting
+  useEffect(() => {
+    const streams = taskStreamsRef.current;
+    return () => {
+      for (const unsub of streams.values()) {
+        unsub();
+      }
+      streams.clear();
+    };
+  }, [id]);
 
   if (isLoading) {
     return (
