@@ -437,12 +437,13 @@ class TestSettingsMaskedKeyAndCustomTts:
     ):
         client, _, _ = settings_client
 
-        # Store a real key in config.local.yaml first
+        # Store a real key + matching base_url in config.local.yaml first
         client.put(
             "/api/settings",
             json={
                 "tts": {
                     "custom_provider": {
+                        "base_url": "http://127.0.0.1:50000/inference_zero_shot",
                         "api_key": "sk-stored-tts-secret-5566",
                     }
                 }
@@ -526,6 +527,152 @@ class TestSettingsMaskedKeyAndCustomTts:
         assert data_exc["audio_bytes"] == 0
         assert "connection refused" in data_exc["message"]
 
+    def test_custom_tts_does_not_leak_stored_key_to_mismatched_origin(
+        self, settings_client
+    ):
+        client, _, _ = settings_client
+        r_save = client.put(
+            "/api/settings",
+            json={
+                "tts": {
+                    "custom_provider": {
+                        "enabled": True,
+                        "provider": "cosyvoice",
+                        "base_url": "http://127.0.0.1:50000/inference_zero_shot",
+                        "api_key": "sk-top-secret-tts-key-9999",
+                    }
+                }
+            },
+        )
+        assert r_save.status_code == 200
+
+        seen_keys: list[str] = []
+
+        def fake_synth(*, text: str, output_path: Path, config: Any, **_kwargs) -> bool:
+            seen_keys.append(config.api_key)
+            Path(output_path).write_bytes(b"RIFF" + b"\x00" * 16)
+            return True
+
+        with patch(
+            "src.api.settings_routes.synthesize_with_custom_provider",
+            side_effect=fake_synth,
+        ):
+            # 1. Same origin (different path) -> allowed to reuse stored secret
+            r_same = client.post(
+                "/api/settings/test-custom-tts",
+                json={
+                    "provider": "cosyvoice",
+                    "base_url": "http://127.0.0.1:50000/inference_sft",
+                    "api_key": "sk-t****9999",
+                },
+            )
+            assert r_same.status_code == 200
+            assert seen_keys[-1] == "sk-top-secret-tts-key-9999"
+
+            # 2. Different host / port / scheme -> MUST NOT leak stored secret
+            for cross_origin_url, submitted_key in (
+                ("http://attacker.example.com:50000/inference_zero_shot", "sk-t****9999"),
+                ("http://attacker.example.com:50000/inference_zero_shot", ""),
+                ("http://127.0.0.1:50001/inference_zero_shot", "sk-t****9999"),
+                ("https://127.0.0.1:50000/inference_zero_shot", ""),
+            ):
+                r_cross = client.post(
+                    "/api/settings/test-custom-tts",
+                    json={
+                        "provider": "cosyvoice",
+                        "base_url": cross_origin_url,
+                        "api_key": submitted_key,
+                    },
+                )
+                assert r_cross.status_code == 200
+                assert seen_keys[-1] == "", (
+                    f"Stored api_key must NOT be leaked to cross-origin {cross_origin_url!r}"
+                )
+
+    def test_put_settings_validates_custom_tts_provider_and_base_url(
+        self, settings_client
+    ):
+        client, _, _ = settings_client
+
+        # Unsupported provider -> 400
+        r_bad_prov = client.put(
+            "/api/settings",
+            json={
+                "tts": {
+                    "custom_provider": {
+                        "enabled": False,
+                        "provider": "gpt_sovits_invalid",
+                    }
+                }
+            },
+        )
+        assert r_bad_prov.status_code == 400
+
+        # enabled=True with empty base_url -> 400
+        r_empty_enabled = client.put(
+            "/api/settings",
+            json={
+                "tts": {
+                    "custom_provider": {
+                        "enabled": True,
+                        "provider": "openai_compat",
+                        "base_url": "",
+                    }
+                }
+            },
+        )
+        assert r_empty_enabled.status_code == 400
+
+        # SSRF URL rejected even when enabled=False
+        for ssrf_url in (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://2852039166/latest/meta-data/",
+            "file:///etc/passwd",
+        ):
+            r_ssrf_disabled = client.put(
+                "/api/settings",
+                json={
+                    "tts": {
+                        "custom_provider": {
+                            "enabled": False,
+                            "provider": "openai_compat",
+                            "base_url": ssrf_url,
+                        }
+                    }
+                },
+            )
+            assert r_ssrf_disabled.status_code == 400, f"Expected 400 for {ssrf_url!r}"
+
+        # Valid enabled config succeeds
+        r_ok = client.put(
+            "/api/settings",
+            json={
+                "tts": {
+                    "custom_provider": {
+                        "enabled": True,
+                        "provider": "fish_speech",
+                        "base_url": "http://127.0.0.1:8080",
+                    }
+                }
+            },
+        )
+        assert r_ok.status_code == 200
+
+        # Clearing base_url while merged enabled remains True -> 400
+        r_clear_while_enabled = client.put(
+            "/api/settings",
+            json={"tts": {"custom_provider": {"base_url": ""}}},
+        )
+        assert r_clear_while_enabled.status_code == 400
+
+        # Disabling and clearing base_url together -> 200
+        r_disable_clear = client.put(
+            "/api/settings",
+            json={"tts": {"custom_provider": {"enabled": False, "base_url": ""}}},
+        )
+        assert r_disable_clear.status_code == 200
+
 
 # ---------------------------------------------------------------------------
 # 3. Real-Time Task Progress SSE Stream
@@ -549,6 +696,7 @@ class TestTaskProgressSSE:
             assert resp.headers["content-type"].startswith("text/event-stream")
             assert resp.headers["cache-control"] == "no-cache"
             assert resp.headers["x-accel-buffering"] == "no"
+            assert "connection" not in {k.lower() for k in resp.headers.keys()}
             raw = resp.read().decode("utf-8")
 
         events = _parse_sse_events(raw)
@@ -617,3 +765,42 @@ class TestTaskProgressSSE:
         error_events = [e for e in events if e.get("event") == "error"]
         assert len(error_events) == 1
         assert error_events[0]["data"] == {"error": "Task deleted"}
+
+    def test_sse_returns_503_when_db_not_initialized(self):
+        app = FastAPI()
+        task_routes.register_task_routes(
+            app,
+            get_db=lambda: None,
+            get_executor=lambda: MagicMock(),
+        )
+        client = TestClient(app)
+        resp = client.get("/api/tasks/any_task/stream")
+        assert resp.status_code == 503
+
+    def test_sse_handles_consecutive_db_errors_gracefully(self, task_sse_env):
+        client, db = task_sse_env
+        task = db.create_task(TaskType.novel_generate, {"novel_id": "n_err"})
+        db.update_status(task.task_id, TaskStatus.running)
+
+        real_get_task = db.get_task
+        call_count = 0
+
+        def flaky_get_task(tid: str):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return real_get_task(tid)
+            raise RuntimeError("database is locked")
+
+        with patch.object(db, "get_task", side_effect=flaky_get_task):
+            with client.stream("GET", f"/api/tasks/{task.task_id}/stream") as resp:
+                assert resp.status_code == 200
+                raw = resp.read().decode("utf-8")
+
+        events = _parse_sse_events(raw)
+        assert events[0]["event"] == "progress"
+        error_events = [e for e in events if e.get("event") == "error"]
+        assert len(error_events) == 1
+        assert error_events[0]["data"] == {"error": "Task status stream error"}
+        # 1 initial lookup + 3 consecutive failed polls
+        assert call_count == 4

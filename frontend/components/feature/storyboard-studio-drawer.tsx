@@ -954,6 +954,8 @@ export function StoryboardStudioDrawer({
             if (isRenderStale()) return;
             renderUnsubRef.current = null;
             setRendering(false);
+            setRenderTaskId(null);
+            setRenderProgressMsg("");
             setError(
               err instanceof Error
                 ? `实时监听合成任务失败：${err.message}`

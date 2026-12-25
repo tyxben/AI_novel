@@ -421,6 +421,100 @@ class TestAudioDramaBuild:
         assert "error" in res
         assert "不支持" in res["error"]
 
+    def test_audio_drama_docstring_and_unconfigured_custom_provider_warning(
+        self, studio_project
+    ):
+        import mcp_server
+
+        doc = mcp_server.novel_audio_drama_build.__doc__ or ""
+        assert "gpt_sovits" not in doc
+        for slug in ("openai_compat", "fish_speech", "cosyvoice"):
+            assert slug in doc
+
+        _, novel_dir = studio_project
+
+        def _fake_render(script, output_mp3, **kwargs):
+            output_mp3.parent.mkdir(parents=True, exist_ok=True)
+            output_mp3.write_bytes(b"ID3fake")
+            return {"line_count": len(script.lines), "duration_sec": 3.0, "size_bytes": 7}
+
+        with (
+            patch(
+                "src.tts.custom_voice_provider.load_configured_custom_tts",
+                return_value=None,
+            ),
+            patch("src.tts.audio_drama.render_audio_drama", side_effect=_fake_render),
+        ):
+            res = mcp_server.novel_audio_drama_build(
+                str(novel_dir),
+                chapter_number=1,
+                custom_tts_provider="fish_speech",
+            )
+
+        assert res["status"] == "ok"
+        assert res["custom_tts_provider"] == "default"
+        assert "custom_tts_warning" in res
+        assert "fish_speech" in res["custom_tts_warning"]
+
+    def test_audio_drama_custom_provider_failure_falls_back_directly_to_edge_tts(
+        self, studio_project, tmp_path: Path
+    ):
+        import mcp_server
+        from src.tts.custom_voice_provider import CustomVoiceProviderConfig
+
+        _, novel_dir = studio_project
+        fake_cfg = CustomVoiceProviderConfig(
+            enabled=True,
+            provider="openai_compat",
+            base_url="http://127.0.0.1:8880/v1/audio/speech",
+        )
+        edge_calls: list[str] = []
+
+        async def _fake_edge(line, seg_path: Path):
+            edge_calls.append(line.text)
+            seg_path.write_bytes(b"ID3edgefallback")
+
+        def _fake_render(script, output_mp3, *, tts_fn=None, **kwargs):
+            assert tts_fn is not None
+            seg = tmp_path / "seg_000.mp3"
+            tts_fn(script.lines[0], seg)
+            assert seg.read_bytes() == b"ID3edgefallback"
+            output_mp3.parent.mkdir(parents=True, exist_ok=True)
+            output_mp3.write_bytes(b"ID3out")
+            return {"line_count": len(script.lines), "duration_sec": 2.0, "size_bytes": 6}
+
+        with (
+            patch(
+                "src.tts.custom_voice_provider.load_configured_custom_tts",
+                return_value=fake_cfg,
+            ),
+            patch(
+                "src.tts.custom_voice_provider.synthesize_with_custom_provider",
+                return_value=False,
+            ) as mock_custom,
+            patch(
+                "src.tts.audio_drama._edge_tts_synthesize_line",
+                side_effect=_fake_edge,
+            ),
+            patch(
+                "src.tts.audio_drama._default_tts_synthesize",
+                side_effect=AssertionError("Must not retry custom TTS via _default_tts_synthesize"),
+            ),
+            patch("src.tts.audio_drama.render_audio_drama", side_effect=_fake_render),
+        ):
+            res = mcp_server.novel_audio_drama_build(
+                str(novel_dir),
+                chapter_number=1,
+                custom_tts_provider="cosyvoice",
+            )
+
+        assert res["status"] == "ok"
+        assert res["custom_tts_provider"] == "cosyvoice"
+        assert "custom_tts_warning" not in res
+        # Called exactly ONCE (no redundant retry via _default_tts_synthesize)
+        mock_custom.assert_called_once()
+        assert len(edge_calls) == 1
+
 
 # ---------------------------------------------------------------------------
 # 5. Storyboard Build
@@ -688,6 +782,28 @@ class TestPublishingTools:
         assert res2["status"] == "ok"
         assert Path(res2["epub_path"]) == custom_out.resolve()
         assert custom_out.is_file()
+
+        # Directory output_path resolves to <dir>/<filename>.epub and reports real file size
+        dir_out = ws / "epub_dir"
+        dir_out.mkdir(parents=True, exist_ok=True)
+        res_dir = mcp_server.novel_export_epub(str(novel_dir), output_path=str(dir_out))
+        assert res_dir["status"] == "ok"
+        resolved_epub = Path(res_dir["epub_path"])
+        assert resolved_epub.parent == dir_out.resolve()
+        assert resolved_epub.suffix == ".epub"
+        assert resolved_epub.is_file()
+        assert res_dir["filename"].endswith(".epub")
+        assert res_dir["size_bytes"] == resolved_epub.stat().st_size
+
+        # Reject overwriting non-.epub files such as novel.json
+        novel_json_path = novel_dir / "novel.json"
+        original_json = novel_json_path.read_text(encoding="utf-8")
+        res_bad = mcp_server.novel_export_epub(
+            str(novel_dir), output_path=str(novel_json_path)
+        )
+        assert "error" in res_bad
+        assert ".epub" in res_bad["error"]
+        assert novel_json_path.read_text(encoding="utf-8") == original_json
 
     def test_publishing_kit_multi_platform(self, studio_project):
         import mcp_server

@@ -331,6 +331,8 @@ export default function SettingsPage() {
   const [ttsProvider, setTtsProvider] = useState<CustomTtsProvider>("openai_compat");
   const [ttsBaseUrl, setTtsBaseUrl] = useState("");
   const [ttsApiKey, setTtsApiKey] = useState("");
+  const [ttsHasSavedKey, setTtsHasSavedKey] = useState(false);
+  const [ttsClearingKey, setTtsClearingKey] = useState(false);
   const [ttsShowApiKey, setTtsShowApiKey] = useState(false);
   const [ttsModel, setTtsModel] = useState("");
   const [ttsDefaultVoice, setTtsDefaultVoice] = useState("");
@@ -735,7 +737,12 @@ export default function SettingsPage() {
           setTtsProvider(custom.provider);
         }
         if (typeof custom.base_url === "string") setTtsBaseUrl(custom.base_url);
-        if (typeof custom.api_key === "string") setTtsApiKey(custom.api_key);
+        if (typeof custom.api_key === "string") {
+          setTtsApiKey(custom.api_key);
+          setTtsHasSavedKey(Boolean(custom.api_key.trim()));
+        } else {
+          setTtsHasSavedKey(false);
+        }
         if (typeof custom.model === "string") setTtsModel(custom.model);
         if (typeof custom.default_voice === "string") {
           setTtsDefaultVoice(custom.default_voice);
@@ -756,6 +763,14 @@ export default function SettingsPage() {
   }, []);
 
   const handleSaveCustomTts = async () => {
+    if (ttsEnabled && !ttsBaseUrl.trim()) {
+      setTtsSaveStatus({
+        status: "error",
+        message: "启用自定义外部 TTS 时必须填写服务地址 (Base URL)",
+      });
+      return;
+    }
+
     setTtsSaveStatus({ status: "saving" });
     try {
       const parsedTimeout = Number(ttsTimeout);
@@ -765,21 +780,36 @@ export default function SettingsPage() {
       const costVal =
         Number.isFinite(parsedCost) && parsedCost >= 0 ? parsedCost : 0;
 
-      await api.updateSettings({
+      const trimmedKey = ttsApiKey.trim();
+      const customProviderPayload: Record<string, unknown> = {
+        enabled: ttsEnabled,
+        provider: ttsProvider,
+        base_url: ttsBaseUrl.trim(),
+        model: ttsModel.trim(),
+        default_voice: ttsDefaultVoice.trim(),
+        timeout: timeoutVal,
+        cost_per_100_chars_usd: costVal,
+      };
+      if (trimmedKey && !trimmedKey.includes("****")) {
+        customProviderPayload.api_key = trimmedKey;
+      }
+
+      const res = await api.updateSettings({
         tts: {
-          custom_provider: {
-            enabled: ttsEnabled,
-            provider: ttsProvider,
-            base_url: ttsBaseUrl.trim(),
-            api_key: ttsApiKey.trim(),
-            model: ttsModel.trim(),
-            default_voice: ttsDefaultVoice.trim(),
-            timeout: timeoutVal,
-            cost_per_100_chars_usd: costVal,
-          },
+          custom_provider: customProviderPayload,
         },
       });
       if (!mountedRef.current) return;
+
+      const savedCustom =
+        res?.config?.tts?.custom_provider ?? res?.tts?.custom_provider;
+      if (savedCustom && typeof savedCustom.api_key === "string") {
+        setTtsApiKey(savedCustom.api_key);
+        setTtsHasSavedKey(Boolean(savedCustom.api_key.trim()));
+      } else if (trimmedKey && !trimmedKey.includes("****")) {
+        setTtsHasSavedKey(true);
+      }
+
       setTtsSaveStatus({
         status: "ok",
         message: ttsEnabled
@@ -792,6 +822,38 @@ export default function SettingsPage() {
         status: "error",
         message: e instanceof Error ? `保存失败: ${e.message}` : "保存失败",
       });
+    }
+  };
+
+  const handleClearCustomTtsKey = async () => {
+    setTtsClearingKey(true);
+    setTtsSaveStatus({ status: "idle" });
+    try {
+      await api.updateSettings({
+        tts: {
+          custom_provider: {
+            api_key: "",
+          },
+        },
+      });
+      if (!mountedRef.current) return;
+      setTtsApiKey("");
+      setTtsHasSavedKey(false);
+      setTtsSaveStatus({
+        status: "ok",
+        message: "已清除已保存的自定义 TTS API Key",
+      });
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setTtsSaveStatus({
+        status: "error",
+        message:
+          e instanceof Error ? `清除密钥失败: ${e.message}` : "清除密钥失败",
+      });
+    } finally {
+      if (mountedRef.current) {
+        setTtsClearingKey(false);
+      }
     }
   };
 
@@ -1229,7 +1291,7 @@ export default function SettingsPage() {
                     type={ttsShowApiKey ? "text" : "password"}
                     value={ttsApiKey}
                     onChange={(e) => setTtsApiKey(e.target.value)}
-                    placeholder="留空或保持掩码不覆盖已保存密钥"
+                    placeholder="留空或保持掩码不修改已保存密钥"
                     className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 pr-14 text-sm text-ink placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
                   />
                   <button
@@ -1307,7 +1369,7 @@ export default function SettingsPage() {
               <button
                 type="button"
                 onClick={handleSaveCustomTts}
-                disabled={ttsSaveStatus.status === "saving"}
+                disabled={ttsSaveStatus.status === "saving" || ttsClearingKey}
                 className="inline-flex items-center gap-1.5 rounded-[12px] bg-accent px-3.5 py-2 text-xs font-medium text-white transition hover:bg-accent/90 disabled:opacity-50"
               >
                 {ttsSaveStatus.status === "saving" && (
@@ -1319,7 +1381,7 @@ export default function SettingsPage() {
               <button
                 type="button"
                 onClick={handleTestCustomTts}
-                disabled={ttsTestState.status === "testing"}
+                disabled={ttsTestState.status === "testing" || ttsClearingKey}
                 className="inline-flex items-center gap-1.5 rounded-[12px] border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-shell disabled:opacity-50"
               >
                 {ttsTestState.status === "testing" ? (
@@ -1329,6 +1391,20 @@ export default function SettingsPage() {
                 )}
                 测试连通性与试音
               </button>
+
+              {ttsHasSavedKey && (
+                <button
+                  type="button"
+                  onClick={handleClearCustomTtsKey}
+                  disabled={ttsClearingKey || ttsSaveStatus.status === "saving"}
+                  className="inline-flex items-center gap-1.5 rounded-[12px] border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-600 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
+                >
+                  {ttsClearingKey && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  清除已存密钥
+                </button>
+              )}
 
               {ttsSaveStatus.message && (
                 <span

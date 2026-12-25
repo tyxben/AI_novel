@@ -1032,7 +1032,7 @@ export function AssetBiblePanel({
     const hasValidExt = ALLOWED_REFERENCE_AUDIO_EXTS.some((ext) =>
       lowerName.endsWith(ext)
     );
-    if (!hasValidExt && !file.type.startsWith("audio/")) {
+    if (!hasValidExt) {
       setError(
         "参考音频格式不支持，请上传 .wav、.mp3、.m4a、.ogg 或 .flac 音频文件。"
       );
@@ -1162,7 +1162,7 @@ export function AssetBiblePanel({
             ...prev,
             characters: prev.characters.map((c, i) =>
               i === idx || c.name === targetName
-                ? { ...c, reference_audio: null }
+                ? { ...c, reference_audio: null, reference_audio_text: "" }
                 : c
             ),
             updated_at: normalizedServer.updated_at || prev.updated_at,
@@ -1187,7 +1187,7 @@ export function AssetBiblePanel({
             ...prev,
             characters: prev.characters.map((c, i) =>
               i === idx || c.name === targetName
-                ? { ...c, reference_audio: null }
+                ? { ...c, reference_audio: null, reference_audio_text: "" }
                 : c
             ),
           };
@@ -2076,7 +2076,7 @@ export function AssetBiblePanel({
                                 audioInputRefs.current[audioRefKey] = el;
                               }}
                               type="file"
-                              accept=".wav,.mp3,.m4a,.ogg,.flac,audio/*"
+                              accept=".wav,.mp3,.m4a,.ogg,.flac"
                               aria-label={`上传 ${ch.name} 克隆参考音色`}
                               className="hidden"
                               onChange={(e) => {

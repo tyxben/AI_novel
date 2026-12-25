@@ -141,10 +141,48 @@ def _resolve_volume_chapter_range(
     return 1, None
 
 
-def _build_custom_tts_fn(provider_name: str):
-    """Build a per-line TTS callback for ``--custom-tts-provider``."""
+def _fallback_edge_tts_line(line: Any, seg_path: Path) -> None:
+    """Direct Edge TTS + macOS say fallback without re-invoking custom TTS."""
+    import asyncio
+    import concurrent.futures
+
+    from src.tts.audio_drama import (
+        _edge_tts_synthesize_line,
+        _macos_say_fallback,
+    )
+
+    try:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop and loop.is_running():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    asyncio.run, _edge_tts_synthesize_line(line, seg_path)
+                )
+                future.result()
+        else:
+            asyncio.run(_edge_tts_synthesize_line(line, seg_path))
+    except Exception as exc:
+        if _macos_say_fallback(line, seg_path):
+            log.warning("edge-tts 合成失败（%s），已自动降级为 macOS 离线语音", exc)
+            return
+        raise
+
+
+def _build_custom_tts_fn(provider_name: str, *, quiet: bool = False):
+    """Build a per-line TTS callback for ``--custom-tts-provider``.
+
+    Returns ``None`` (and logs a warning unless ``quiet=True``) when
+    ``tts.custom_provider`` is not configured with a valid ``base_url``. On
+    per-line custom synthesis failure, gracefully falls back to Edge TTS
+    instead of raising.
+    """
     from dataclasses import replace
 
+    from src.tts.audio_drama import _rate_to_speed
     from src.tts.custom_voice_provider import (
         ALLOWED_VOICE_REF_EXTENSIONS,
         SUPPORTED_CUSTOM_TTS_PROVIDERS,
@@ -160,7 +198,13 @@ def _build_custom_tts_fn(provider_name: str):
         )
 
     cfg = load_configured_custom_tts()
-    if cfg is None:
+    if cfg is None or not cfg.base_url:
+        if not quiet:
+            log.warning(
+                "请求的自定义 TTS 提供商 (%s) 未配置有效的 tts.custom_provider.base_url，"
+                "将自动回退默认语音引擎",
+                normalized,
+            )
         return None
 
     eff_cfg = replace(cfg, provider=normalized)
@@ -176,11 +220,16 @@ def _build_custom_tts_fn(provider_name: str):
             seg_path,
             config=eff_cfg,
             voice=getattr(line, "voice", "") or eff_cfg.default_voice,
+            speed=_rate_to_speed(getattr(line, "rate", None)),
             reference_audio=ref_path,
             reference_text=getattr(line, "reference_audio_text", "") or "",
         )
-        if not ok:
-            raise RuntimeError(f"自定义 TTS ({normalized}) 合成失败")
+        if not (ok and seg_path.is_file() and seg_path.stat().st_size > 0):
+            log.warning(
+                "自定义 TTS (%s) 单句合成失败，自动回退 Edge TTS",
+                normalized,
+            )
+            _fallback_edge_tts_line(line, seg_path)
 
     return _tts_fn
 
@@ -402,7 +451,10 @@ def novel_audio_drama(
     as_json: bool,
 ):
     """为指定章节生成多角色广播剧台本与成品音频。"""
-    from src.novel.services.asset_bible import get_global_voice_map
+    from src.novel.services.asset_bible import (
+        get_character_reference_audio_map,
+        get_global_voice_map,
+    )
     from src.tts.audio_drama import parse_chapter_to_script, render_audio_drama
 
     if chapter_num < 1:
@@ -412,11 +464,21 @@ def novel_audio_drama(
     chapter_text, chapter_title = _load_chapter_text_and_title(novel_dir, chapter_num)
 
     tts_fn = None
+    active_custom_provider: str | None = None
+    custom_tts_warning: str | None = None
     if custom_tts_provider:
-        tts_fn = _build_custom_tts_fn(custom_tts_provider)
+        tts_fn = _build_custom_tts_fn(custom_tts_provider, quiet=True)
+        if tts_fn is not None:
+            active_custom_provider = custom_tts_provider.strip().lower()
+        else:
+            custom_tts_warning = (
+                f"请求的自定义 TTS ({custom_tts_provider.strip().lower()}) 未配置有效的 "
+                f"tts.custom_provider.base_url，已回退默认语音引擎"
+            )
 
     try:
         global_voices = get_global_voice_map(novel_dir)
+        ref_audio_map = get_character_reference_audio_map(novel_dir)
         script = parse_chapter_to_script(
             chapter_text=chapter_text,
             characters=novel_data.get("characters") or [],
@@ -425,6 +487,13 @@ def novel_audio_drama(
             title=chapter_title,
             custom_cast=global_voices or None,
         )
+        # Attach Asset Bible reference audio paths for voice cloning
+        for line in script.lines:
+            if line.speaker in ref_audio_map and not line.reference_audio:
+                ref_path, ref_text = ref_audio_map[line.speaker]
+                line.reference_audio = str(ref_path)
+                line.reference_audio_text = ref_text
+
         drama_dir = novel_dir / "audio_drama"
         script_path = drama_dir / f"chapter_{chapter_num:03d}_script.json"
         _atomic_write_json(script_path, script.to_dict())
@@ -449,13 +518,19 @@ def novel_audio_drama(
         "script_path": str(script_path),
         "audio_path": str(out_mp3),
         "bgm_ducking": bgm_ducking,
-        "custom_tts_provider": custom_tts_provider,
+        "custom_tts_provider": active_custom_provider,
+        "reference_audio_speakers": sorted(ref_audio_map.keys()),
         **render_info,
     }
+    if custom_tts_warning:
+        payload["custom_tts_warning"] = custom_tts_warning
 
     if as_json:
         _emit_json(payload)
         return
+
+    if custom_tts_warning:
+        console.print(f"[yellow]⚠️  {custom_tts_warning}[/]")
 
     table = Table(title=f"多角色广播剧 - 第 {chapter_num} 章")
     table.add_column("项目", style="cyan")
@@ -466,8 +541,8 @@ def novel_audio_drama(
     table.add_row("时长 (秒)", str(render_info.get("duration_sec", 0)))
     table.add_row("大小 (字节)", f"{int(render_info.get('size_bytes', 0)):,}")
     table.add_row("BGM 闪避", "开启" if bgm_ducking else "关闭")
-    if custom_tts_provider:
-        table.add_row("自定义 TTS", custom_tts_provider)
+    if active_custom_provider:
+        table.add_row("自定义 TTS", active_custom_provider)
     table.add_row("音频路径", str(out_mp3))
     console.print(table)
 
@@ -553,17 +628,17 @@ def novel_storyboard(
 
     table = Table(title=f"章节分镜表 - 第 {chapter_num} 章（共 {len(shots)} 镜）")
     table.add_column("镜号", style="cyan")
-    table.add_column("景别", style="yellow")
+    table.add_column("模式", style="yellow")
     table.add_column("运镜", style="white")
     table.add_column("时长", style="green")
     table.add_column("旁白 / 台词", style="dim")
     for s in shots[:24]:
         table.add_row(
             str(s.get("shot_id", "")),
-            str(s.get("shot_type", "")),
-            str(s.get("camera_movement", "")),
+            str(s.get("asset_mode", "")),
+            str(s.get("camera", "")),
             f"{s.get('duration_sec', 0)}s",
-            str(s.get("narration_text") or s.get("visual_prompt") or "")[:45],
+            str(s.get("narration") or s.get("visual_prompt") or "")[:45],
         )
     console.print(table)
 
@@ -599,7 +674,10 @@ def novel_auto_produce(
     as_json: bool,
 ):
     """无人值守全自动生产管线（多章广播剧 / 漫剧视频 / 可选路演 PPT）。"""
-    from src.novel.services.asset_bible import get_global_voice_map
+    from src.novel.services.asset_bible import (
+        get_character_reference_audio_map,
+        get_global_voice_map,
+    )
     from src.ppt.novel_ip_deck import generate_novel_ip_deck
     from src.tts.audio_drama import parse_chapter_to_script, render_audio_drama
     from src.video.storyboard_auto_producer import auto_produce_chapter_storyboard
@@ -626,6 +704,7 @@ def novel_auto_produce(
             elif not no_audio_drama:
                 ch_text, ch_title = _load_chapter_text_and_title(novel_dir, ch_num)
                 global_voices = get_global_voice_map(novel_dir)
+                ref_audio_map = get_character_reference_audio_map(novel_dir)
                 script = parse_chapter_to_script(
                     chapter_text=ch_text,
                     characters=novel_data.get("characters") or [],
@@ -634,6 +713,11 @@ def novel_auto_produce(
                     title=ch_title,
                     custom_cast=global_voices or None,
                 )
+                for line in script.lines:
+                    if line.speaker in ref_audio_map and not line.reference_audio:
+                        ref_path, ref_text = ref_audio_map[line.speaker]
+                        line.reference_audio = str(ref_path)
+                        line.reference_audio_text = ref_text
                 drama_dir = novel_dir / "audio_drama"
                 _atomic_write_json(
                     drama_dir / f"chapter_{ch_num:03d}_script.json", script.to_dict()

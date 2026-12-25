@@ -38,6 +38,7 @@ from src.tts.custom_voice_provider import (
     SUPPORTED_CUSTOM_TTS_PROVIDERS,
     CustomVoiceProviderConfig,
     load_configured_custom_tts,
+    normalize_tts_endpoint_url,
     resolve_safe_reference_audio_path,
     synthesize_with_custom_provider,
     validate_tts_endpoint_url,
@@ -172,6 +173,19 @@ class TestSecurityValidators:
             validate_tts_endpoint_url("https://api.openai.com/v1/audio/speech")
             == "https://api.openai.com/v1/audio/speech"
         )
+        # RFC1918 private LAN addresses allowed for self-hosted TTS engines
+        assert (
+            validate_tts_endpoint_url("http://10.0.0.8:8080/v1/tts")
+            == "http://10.0.0.8:8080/v1/tts"
+        )
+        assert (
+            validate_tts_endpoint_url("http://172.16.1.20:8880/v1/audio/speech")
+            == "http://172.16.1.20:8880/v1/audio/speech"
+        )
+        assert (
+            validate_tts_endpoint_url("http://192.168.1.50:50000/inference_zero_shot")
+            == "http://192.168.1.50:50000/inference_zero_shot"
+        )
 
     @pytest.mark.parametrize(
         "bad_url",
@@ -184,6 +198,18 @@ class TestSecurityValidators:
             "http://169.254.169.254/latest/meta-data/",
             "http://169.254.170.2/v2/credentials",
             "http://169.254.10.20/v1/tts",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[::ffff:100.100.100.200]/latest/meta-data/",
+            "http://0.0.0.0:8080/v1/tts",
+            "http://0/v1/tts",
+            "http://[::]:8080/v1/tts",
+            "http://224.0.0.1/v1/tts",
+            "http://[ff02::1]/v1/tts",
+            # Alternative IPv4 encodings for 169.254.169.254 (caught offline via inet_aton)
+            "http://2852039166/latest/meta-data/",
+            "http://0xa9fea9fe/latest/meta-data/",
+            "http://0251.0376.0251.0376/latest/meta-data/",
+            "http://169.254.43518/latest/meta-data/",
             "http://metadata.google.internal/computeMetadata/v1/",
             "http://sub.metadata.google.internal/",
             "http://[fe80::1]:8080/v1/tts",
@@ -194,6 +220,98 @@ class TestSecurityValidators:
     def test_validate_tts_endpoint_url_blocks_ssrf_and_bad_schemes(self, bad_url: str):
         with pytest.raises(ValueError):
             validate_tts_endpoint_url(bad_url)
+
+    def test_validate_tts_endpoint_url_blocks_dns_resolved_imds_and_allows_offline_domain(
+        self,
+    ):
+        import socket
+
+        # Mocked DNS resolving to AWS IMDS, Alibaba IMDS, and IPv6 IMDS
+        for host, resolved_ip, family in (
+            ("169.254.169.254.nip.io", "169.254.169.254", socket.AF_INET),
+            ("imds.ali.example.com", "100.100.100.200", socket.AF_INET),
+            ("imds.v6.example.com", "fd00:ec2::254", socket.AF_INET6),
+            ("unspec.example.com", "0.0.0.0", socket.AF_INET),
+        ):
+            fake_infos = [(family, socket.SOCK_STREAM, 6, "", (resolved_ip, 80))]
+            with patch(
+                "src.tts.custom_voice_provider.socket.getaddrinfo",
+                return_value=fake_infos,
+            ):
+                with pytest.raises(ValueError):
+                    validate_tts_endpoint_url(f"http://{host}/v1/tts")
+
+        # Offline genuine domain (getaddrinfo raises gaierror) passes cleanly,
+        # while decimal/hex/octal IPv4 shorthands are STILL blocked offline
+        with patch(
+            "src.tts.custom_voice_provider.socket.getaddrinfo",
+            side_effect=socket.gaierror("offline"),
+        ):
+            assert (
+                validate_tts_endpoint_url("https://tts.example.com/v1/audio/speech")
+                == "https://tts.example.com/v1/audio/speech"
+            )
+            with pytest.raises(ValueError):
+                validate_tts_endpoint_url("http://2852039166/latest/meta-data/")
+            with pytest.raises(ValueError):
+                validate_tts_endpoint_url("http://0xa9fea9fe/latest/meta-data/")
+
+    def test_normalize_tts_endpoint_url_all_providers(self):
+        # openai_compat
+        assert (
+            normalize_tts_endpoint_url("http://127.0.0.1:8880", "openai_compat")
+            == "http://127.0.0.1:8880/v1/audio/speech"
+        )
+        assert (
+            normalize_tts_endpoint_url("http://127.0.0.1:8880/", "openai_compat")
+            == "http://127.0.0.1:8880/v1/audio/speech"
+        )
+        assert (
+            normalize_tts_endpoint_url("http://127.0.0.1:8880/v1", "openai_compat")
+            == "http://127.0.0.1:8880/v1/audio/speech"
+        )
+        assert (
+            normalize_tts_endpoint_url(
+                "http://127.0.0.1:8880/v1/?api-version=2024", "openai_compat"
+            )
+            == "http://127.0.0.1:8880/v1/audio/speech?api-version=2024"
+        )
+        assert (
+            normalize_tts_endpoint_url(
+                "http://127.0.0.1:8880/custom/speech", "openai_compat"
+            )
+            == "http://127.0.0.1:8880/custom/speech"
+        )
+
+        # fish_speech
+        assert (
+            normalize_tts_endpoint_url("http://127.0.0.1:8080", "fish_speech")
+            == "http://127.0.0.1:8080/v1/tts"
+        )
+        assert (
+            normalize_tts_endpoint_url("http://127.0.0.1:8080/?k=1", "fish_speech")
+            == "http://127.0.0.1:8080/v1/tts?k=1"
+        )
+        assert (
+            normalize_tts_endpoint_url("http://127.0.0.1:8080/api/tts", "fish_speech")
+            == "http://127.0.0.1:8080/api/tts"
+        )
+
+        # cosyvoice
+        assert (
+            normalize_tts_endpoint_url("http://127.0.0.1:50000", "cosyvoice")
+            == "http://127.0.0.1:50000/inference_zero_shot"
+        )
+        assert (
+            normalize_tts_endpoint_url("http://127.0.0.1:50000/?lang=zh", "cosyvoice")
+            == "http://127.0.0.1:50000/inference_zero_shot?lang=zh"
+        )
+        assert (
+            normalize_tts_endpoint_url(
+                "http://127.0.0.1:50000/inference_sft", "cosyvoice"
+            )
+            == "http://127.0.0.1:50000/inference_sft"
+        )
 
     def test_resolve_safe_reference_audio_path_and_asset_bible_roundtrip(self, tmp_path: Path):
         novel_dir = _create_sample_novel(tmp_path)
@@ -229,6 +347,16 @@ class TestSecurityValidators:
         escape_link.symlink_to(outside_wav)
         with pytest.raises(ValueError):
             resolve_safe_reference_audio_path(escape_link, novel_dir)
+
+        # Internal leaf symlink pointing inside assets/ is ALSO rejected for consistency
+        internal_link = novel_dir / "assets" / "voices" / "internal_link.wav"
+        internal_link.symlink_to(voice_file)
+        with pytest.raises(ValueError):
+            resolve_safe_reference_audio_path(internal_link, novel_dir)
+        with pytest.raises(ValueError):
+            resolve_safe_reference_audio_path(
+                "assets/voices/internal_link.wav", novel_dir
+            )
 
         # Asset Bible 保存与重载：规范化为 POSIX 相对路径并支持 get_character_reference_audio_map
         bible = load_or_init_asset_bible(novel_dir, persist_if_new=False)
@@ -489,6 +617,52 @@ class TestCustomVoiceProvider:
         assert mock_custom.call_args.kwargs["reference_audio"] == ref_wav
         assert edge_called == ["不可轻举妄动。"]
         assert seg_path.read_bytes() == wav_bytes
+
+    def test_synthesize_normalizes_root_url_and_disables_redirects(
+        self, tmp_path: Path
+    ):
+        wav_bytes = _make_wav_bytes(0.15)
+        seen_client_kwargs: list[dict[str, Any]] = []
+        seen_urls: list[str] = []
+
+        class _FakeClient:
+            def __init__(self, **kwargs):
+                seen_client_kwargs.append(kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                seen_urls.append(url)
+                return httpx.Response(
+                    200, content=wav_bytes, request=httpx.Request("POST", url)
+                )
+
+        with (
+            patch("src.tts.custom_voice_provider.httpx.Client", _FakeClient),
+            patch("src.tts.custom_voice_provider.record_media_usage"),
+        ):
+            for provider, base_url, expected_url in (
+                ("openai_compat", "http://127.0.0.1:8880/v1", "http://127.0.0.1:8880/v1/audio/speech"),
+                ("fish_speech", "http://127.0.0.1:8080", "http://127.0.0.1:8080/v1/tts"),
+                ("cosyvoice", "http://127.0.0.1:50000/", "http://127.0.0.1:50000/inference_zero_shot"),
+            ):
+                cfg = CustomVoiceProviderConfig(
+                    enabled=True,
+                    provider=provider,
+                    base_url=base_url,
+                )
+                ok = synthesize_with_custom_provider(
+                    "路径归一化测试",
+                    tmp_path / f"{provider}.wav",
+                    config=cfg,
+                )
+                assert ok is True
+                assert seen_urls[-1] == expected_url
+                assert seen_client_kwargs[-1]["follow_redirects"] is False
 
 
 # ---------------------------------------------------------------------------

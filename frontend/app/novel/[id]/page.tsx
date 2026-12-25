@@ -119,13 +119,20 @@ export default function NovelDetailPage({
   const activeTaskIds = useMemo(() => {
     if (!tasks) return [];
     return tasks
-      .filter(
-        (t: TaskDetail) =>
-          (t.status === "pending" || t.status === "running") &&
-          (t.params?.project_path?.includes(id) ||
-            t.params?.novel_id === id ||
-            t.params?.project_id === id)
-      )
+      .filter((t: TaskDetail) => {
+        if (t.status !== "pending" && t.status !== "running") return false;
+        const projectPath = String(t.params?.project_path || "").replace(/[\\/]+$/, "");
+        const matchesPath =
+          Boolean(projectPath) &&
+          (projectPath === id ||
+            projectPath.endsWith(`/${id}`) ||
+            projectPath.endsWith(`\\${id}`));
+        return (
+          matchesPath ||
+          t.params?.novel_id === id ||
+          t.params?.project_id === id
+        );
+      })
       .map((t) => t.task_id)
       .sort();
   }, [tasks, id]);

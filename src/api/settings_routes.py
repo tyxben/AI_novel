@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import yaml
 from fastapi import APIRouter, HTTPException
@@ -210,6 +212,27 @@ def _split_updates(values: dict) -> tuple[dict, dict]:
     return base, local
 
 
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    """Parse an http(s) URL into a normalized ``(scheme, host, effective_port)`` origin tuple."""
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            return None
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not hostname:
+            return None
+        port = parsed.port
+        if port is None:
+            port = 443 if scheme == "https" else 80
+        return (scheme, hostname, port)
+    except ValueError:
+        return None
+
+
 def _load_config() -> dict:
     """Load config.yaml merged with the local (gitignored) override."""
     config = _read_yaml(_CONFIG_PATH)
@@ -257,6 +280,44 @@ def update_settings(req: SettingsUpdateRequest):
     其余字段仍写入 config.yaml，避免密钥随 git 入库。
     """
     updates = _strip_masked_sensitive_values(req.model_dump(exclude_none=True))
+
+    tts_update = updates.get("tts")
+    if isinstance(tts_update, dict) and isinstance(tts_update.get("custom_provider"), dict):
+        incoming_cp = tts_update["custom_provider"]
+        existing_cfg = _load_config()
+        existing_cp = (existing_cfg.get("tts") or {}).get("custom_provider")
+        merged_cp: dict[str, Any] = (
+            copy.deepcopy(existing_cp) if isinstance(existing_cp, dict) else {}
+        )
+        _deep_merge(merged_cp, incoming_cp)
+
+        eff_provider = str(merged_cp.get("provider") or "").strip().lower()
+        if eff_provider and eff_provider not in SUPPORTED_CUSTOM_TTS_PROVIDERS:
+            raise HTTPException(
+                400,
+                f"Unsupported custom TTS provider: {merged_cp.get('provider')!r}. "
+                f"Supported: {', '.join(SUPPORTED_CUSTOM_TTS_PROVIDERS)}",
+            )
+
+        incoming_base_url = str(incoming_cp.get("base_url") or "").strip()
+        if incoming_base_url:
+            try:
+                validate_tts_endpoint_url(incoming_base_url)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+
+        if merged_cp.get("enabled"):
+            eff_base_url = str(merged_cp.get("base_url") or "").strip()
+            if not eff_base_url:
+                raise HTTPException(
+                    400,
+                    "启用自定义 TTS 时必须提供有效的 base_url",
+                )
+            try:
+                validate_tts_endpoint_url(eff_base_url)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+
     base_updates, local_updates = _split_updates(updates)
 
     if base_updates:
@@ -406,8 +467,21 @@ def test_custom_tts(req: CustomTtsTestRequest):
     if not api_key or "****" in api_key:
         cfg_data = _load_config()
         stored_cp = (cfg_data.get("tts") or {}).get("custom_provider") or {}
-        if isinstance(stored_cp, dict):
+        stored_origin = (
+            _origin_key(str(stored_cp.get("base_url") or ""))
+            if isinstance(stored_cp, dict)
+            else None
+        )
+        target_origin = _origin_key(safe_url)
+        if (
+            isinstance(stored_cp, dict)
+            and target_origin is not None
+            and stored_origin is not None
+            and target_origin == stored_origin
+        ):
             api_key = str(stored_cp.get("api_key") or "").strip()
+        else:
+            api_key = ""
 
     timeout = min(max(float(req.timeout or 15.0), 2.0), 30.0)
     cfg = CustomVoiceProviderConfig(

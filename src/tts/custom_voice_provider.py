@@ -17,11 +17,12 @@ import base64
 import ipaddress
 import logging
 import os
+import socket
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import httpx
 
@@ -48,6 +49,7 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {
         "169.254.169.254",
         "169.254.170.2",
+        "100.100.100.200",
         "metadata.google.internal",
         "metadata.goog",
         "metadata",
@@ -57,8 +59,11 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
 )
 
 _IPV4_LINK_LOCAL_NET = ipaddress.ip_network("169.254.0.0/16")
+_ALIBABA_IMDS_NET = ipaddress.ip_network("100.100.100.200/32")
+_IPV4_UNSPECIFIED_NET = ipaddress.ip_network("0.0.0.0/8")
 _IPV6_LINK_LOCAL_NET = ipaddress.ip_network("fe80::/10")
 _AWS_IPV6_IMDS_NET = ipaddress.ip_network("fd00:ec2::254/128")
+_IPV6_UNSPECIFIED_NET = ipaddress.ip_network("::/128")
 
 
 # ---------------------------------------------------------------------------
@@ -66,8 +71,48 @@ _AWS_IPV6_IMDS_NET = ipaddress.ip_network("fd00:ec2::254/128")
 # ---------------------------------------------------------------------------
 
 
+def _validate_ip_address(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    raw_host: str,
+) -> None:
+    """校验单个 IP 地址：放行本地 loopback 与 RFC1918 内网，拦截云元数据/链路本地/未指定/组播地址。"""
+    ipv4_mapped = getattr(ip_obj, "ipv4_mapped", None)
+    check_ip = ipv4_mapped if ipv4_mapped is not None else ip_obj
+
+    if isinstance(check_ip, ipaddress.IPv4Address):
+        if check_ip in _IPV4_LINK_LOCAL_NET or check_ip.is_link_local:
+            raise ValueError(f"禁止访问链路本地/云元数据 IP 地址: {raw_host!r}")
+        if check_ip in _ALIBABA_IMDS_NET:
+            raise ValueError(f"禁止访问阿里云元数据 IP 地址: {raw_host!r}")
+        if check_ip in _IPV4_UNSPECIFIED_NET or check_ip.is_unspecified:
+            raise ValueError(f"禁止访问未指定 IP 地址: {raw_host!r}")
+        if check_ip.is_multicast:
+            raise ValueError(f"禁止访问组播 IP 地址: {raw_host!r}")
+        return
+
+    # IPv6 checks (also inspect embedded 6to4 / Teredo IPv4 addresses if present)
+    if (
+        check_ip in _IPV6_LINK_LOCAL_NET
+        or check_ip in _AWS_IPV6_IMDS_NET
+        or check_ip.is_link_local
+    ):
+        raise ValueError(f"禁止访问 IPv6 链路本地/云元数据地址: {raw_host!r}")
+    if check_ip in _IPV6_UNSPECIFIED_NET or check_ip.is_unspecified:
+        raise ValueError(f"禁止访问 IPv6 未指定地址: {raw_host!r}")
+    if check_ip.is_multicast:
+        raise ValueError(f"禁止访问 IPv6 组播地址: {raw_host!r}")
+
+    sixtofour = getattr(check_ip, "sixtofour", None)
+    if sixtofour is not None:
+        _validate_ip_address(sixtofour, raw_host)
+    teredo = getattr(check_ip, "teredo", None)
+    if teredo is not None:
+        _validate_ip_address(teredo[0], raw_host)
+        _validate_ip_address(teredo[1], raw_host)
+
+
 def validate_tts_endpoint_url(url: str) -> str:
-    """校验外部 TTS 端点 URL：仅允许 http/https，放行本地服务，严格拦截云元数据与 link-local SSRF。"""
+    """校验外部 TTS 端点 URL：仅允许 http/https，放行本地与内网服务，严格拦截云元数据、畸形 IP 与 DNS 重绑定 SSRF。"""
     raw = str(url or "").strip()
     if not raw:
         raise ValueError("TTS 端点 URL 不能为空")
@@ -81,6 +126,9 @@ def validate_tts_endpoint_url(url: str) -> str:
             f"不支持的 TTS 端点协议 {scheme!r}，仅允许 http:// 或 https://"
         )
 
+    # Accessing parsed.port validates port syntax/range (raises ValueError on invalid port)
+    port = parsed.port or (443 if scheme == "https" else 80)
+
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise ValueError(f"TTS 端点 URL 缺少有效主机名: {url!r}")
@@ -92,27 +140,76 @@ def validate_tts_endpoint_url(url: str) -> str:
     ):
         raise ValueError(f"禁止访问云元数据地址: {hostname!r}")
 
-    # 检查 IP 字面量（含 IPv4-mapped IPv6，例如 ::ffff:169.254.169.254）
+    # 1. 标准 IP 字面量（含 IPv4-mapped IPv6，例如 ::ffff:169.254.169.254）
+    host_no_zone = hostname.split("%", 1)[0]
     try:
-        ip_obj = ipaddress.ip_address(hostname)
+        ip_obj = ipaddress.ip_address(host_no_zone)
     except ValueError:
         ip_obj = None
 
     if ip_obj is not None:
-        ipv4_mapped = getattr(ip_obj, "ipv4_mapped", None)
-        check_ip = ipv4_mapped if ipv4_mapped is not None else ip_obj
-        if isinstance(check_ip, ipaddress.IPv4Address):
-            if check_ip in _IPV4_LINK_LOCAL_NET or check_ip.is_link_local:
-                raise ValueError(f"禁止访问链路本地/云元数据 IP 地址: {hostname!r}")
-        else:
-            if (
-                check_ip in _IPV6_LINK_LOCAL_NET
-                or check_ip in _AWS_IPV6_IMDS_NET
-                or check_ip.is_link_local
-            ):
-                raise ValueError(f"禁止访问 IPv6 链路本地/云元数据地址: {hostname!r}")
+        _validate_ip_address(ip_obj, hostname)
+        return raw
+
+    # 2. 非标准 IPv4 编码字面量（十进制/十六进制/八进制/简写，如 2852039166 / 0xa9fea9fe / 0251.0376.0251.0376 / 169.254.43518）
+    # 离线环境下亦可直接拦截，无需依赖 DNS
+    try:
+        packed_v4 = socket.inet_aton(hostname)
+    except OSError:
+        packed_v4 = None
+
+    if packed_v4 is not None:
+        _validate_ip_address(ipaddress.IPv4Address(packed_v4), hostname)
+        return raw
+
+    # 3. 域名 DNS 解析校验：拦截指向云元数据/链路本地/未指定/组播地址的域名（如 169.254.169.254.nip.io）
+    try:
+        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        # 仅在 hostname 非 IP 字面量且处于离线/不可解析域名场景下放行（便于离线测试域名）
+        return raw
+
+    for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
+        resolved_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(resolved_str)
+        except ValueError:
+            continue
+        _validate_ip_address(resolved_ip, hostname)
 
     return raw
+
+
+def normalize_tts_endpoint_url(url: str, provider: str) -> str:
+    """按 provider 自动补全未填写完整端点路径的 ``base_url``，并保留 query string。
+
+    - ``openai_compat``：空路径 / ``/`` / ``/v1`` / ``/v1/`` → 补全至 ``/v1/audio/speech``；其余自定义路径原样保留。
+    - ``fish_speech``：空路径 / ``/`` → 补全至 ``/v1/tts``；其余自定义路径原样保留。
+    - ``cosyvoice``：空路径 / ``/`` → 补全至 ``/inference_zero_shot``；其余自定义路径原样保留。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return raw
+
+    prov = str(provider or "").strip().lower()
+    parsed = urlsplit(raw)
+    path = parsed.path or ""
+    stripped = path.rstrip("/")
+
+    new_path = path
+    if prov == "openai_compat":
+        if stripped in ("", "/v1"):
+            new_path = "/v1/audio/speech"
+    elif prov == "fish_speech":
+        if stripped == "":
+            new_path = "/v1/tts"
+    elif prov == "cosyvoice":
+        if stripped == "":
+            new_path = "/inference_zero_shot"
+
+    if new_path == path:
+        return raw
+    return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
 
 
 def resolve_safe_reference_audio_path(
@@ -144,7 +241,12 @@ def resolve_safe_reference_audio_path(
 
     try:
         cand = raw_p.expanduser()
-        resolved = cand.resolve() if cand.is_absolute() else (novel_root / cand).resolve()
+        full_cand = cand if cand.is_absolute() else (novel_root / cand)
+        if full_cand.is_symlink():
+            raise ValueError(f"参考音频路径不允许为符号链接: {raw_path!r}")
+        resolved = full_cand.resolve()
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError(f"无法解析参考音频路径: {raw_path!r}") from exc
 
@@ -299,6 +401,8 @@ def synthesize_with_custom_provider(
         log.warning("自定义 TTS 端点校验失败（%s），将自动回退默认语音引擎", exc)
         return False
 
+    safe_url = normalize_tts_endpoint_url(safe_url, provider)
+
     eff_voice = (voice or config.default_voice or "").strip()
     speed_float = max(0.25, min(4.0, float(speed or 1.0)))
     ref_path: Path | None = None
@@ -313,7 +417,10 @@ def synthesize_with_custom_provider(
 
     t0 = time.perf_counter()
     try:
-        with httpx.Client(timeout=float(config.timeout or 45.0)) as client:
+        with httpx.Client(
+            timeout=float(config.timeout or 45.0),
+            follow_redirects=False,
+        ) as client:
             if provider == "openai_compat":
                 payload = {
                     "model": config.model or "tts-1",
@@ -416,6 +523,7 @@ __all__ = [
     "SUPPORTED_CUSTOM_TTS_PROVIDERS",
     "CustomVoiceProviderConfig",
     "load_configured_custom_tts",
+    "normalize_tts_endpoint_url",
     "resolve_safe_reference_audio_path",
     "synthesize_with_custom_provider",
     "validate_tts_endpoint_url",

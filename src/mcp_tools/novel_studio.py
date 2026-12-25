@@ -364,6 +364,37 @@ def novel_generate_portraits(
 # ---------------------------------------------------------------------------
 
 
+def _synthesize_edge_tts_fallback(line: Any, seg_path: Path) -> None:
+    """Direct Edge TTS + macOS say fallback without re-invoking custom TTS."""
+    import asyncio
+    import concurrent.futures
+
+    from src.tts.audio_drama import (
+        _edge_tts_synthesize_line,
+        _macos_say_fallback,
+    )
+
+    try:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop and loop.is_running():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    asyncio.run, _edge_tts_synthesize_line(line, seg_path)
+                )
+                future.result()
+        else:
+            asyncio.run(_edge_tts_synthesize_line(line, seg_path))
+    except Exception as exc:
+        if _macos_say_fallback(line, seg_path):
+            log.warning("edge-tts 合成失败（%s），已自动降级为 macOS 离线语音", exc)
+            return
+        raise
+
+
 def novel_audio_drama_build(
     project_path: str,
     chapter_number: int,
@@ -381,7 +412,7 @@ def novel_audio_drama_build(
         chapter_number: 1-based chapter number to build.
         bgm_ducking: Whether to enable FFmpeg sidechain BGM ducking (default True).
         custom_tts_provider: Optional custom TTS provider slug
-            (``openai_compat`` / ``fish_speech`` / ``gpt_sovits`` / ``cosyvoice``).
+            (``openai_compat`` / ``fish_speech`` / ``cosyvoice``).
             Empty string uses the configured default engine.
 
     Returns:
@@ -435,10 +466,12 @@ def novel_audio_drama_build(
 
         tts_fn = None
         provider_slug = (custom_tts_provider or "").strip().lower()
+        active_provider = "default"
+        custom_tts_warning: str | None = None
         if provider_slug:
             from dataclasses import replace
 
-            from src.tts.audio_drama import _default_tts_synthesize, _rate_to_speed
+            from src.tts.audio_drama import _rate_to_speed
             from src.tts.custom_voice_provider import (
                 SUPPORTED_CUSTOM_TTS_PROVIDERS,
                 load_configured_custom_tts,
@@ -454,8 +487,9 @@ def novel_audio_drama_build(
                 }
 
             configured = load_configured_custom_tts()
-            if configured is not None:
+            if configured is not None and configured.base_url:
                 override_cfg = replace(configured, provider=provider_slug)
+                active_provider = provider_slug
 
                 def _custom_tts_fn(line: Any, seg_path: Path) -> None:
                     ref_p = Path(line.reference_audio) if line.reference_audio else None
@@ -469,9 +503,19 @@ def novel_audio_drama_build(
                         reference_text=line.reference_audio_text or "",
                     )
                     if not (ok and seg_path.is_file() and seg_path.stat().st_size > 0):
-                        _default_tts_synthesize(line, seg_path)
+                        log.warning(
+                            "自定义 TTS (%s) 单句合成失败，直接回退 Edge TTS",
+                            provider_slug,
+                        )
+                        _synthesize_edge_tts_fallback(line, seg_path)
 
                 tts_fn = _custom_tts_fn
+            else:
+                custom_tts_warning = (
+                    f"请求的自定义 TTS provider ({provider_slug}) 未配置有效的 "
+                    f"tts.custom_provider.base_url，已回退默认语音引擎"
+                )
+                log.warning(custom_tts_warning)
 
         out_mp3 = validated / "audio_drama" / f"chapter_{chapter_number:03d}.mp3"
         render_info = render_audio_drama(
@@ -481,7 +525,7 @@ def novel_audio_drama_build(
             bgm_ducking=bgm_ducking,
         )
 
-        return {
+        payload: dict[str, Any] = {
             "status": "ok",
             "novel_id": novel_id,
             "chapter_number": chapter_number,
@@ -491,10 +535,13 @@ def novel_audio_drama_build(
             "duration_sec": render_info.get("duration_sec", 0.0),
             "size_bytes": render_info.get("size_bytes", 0),
             "bgm_ducking": bgm_ducking,
-            "custom_tts_provider": provider_slug or "default",
+            "custom_tts_provider": active_provider,
             "reference_audio_speakers": sorted(ref_audio_map.keys()),
             "cast": [c.to_dict() for c in script.cast],
         }
+        if custom_tts_warning:
+            payload["custom_tts_warning"] = custom_tts_warning
+        return payload
     except Exception as e:
         return {"error": str(e)}
 
@@ -817,9 +864,13 @@ def novel_export_epub(
 
     try:
         validated = _m._validate_project_path(project_path)
+        ws_root = _m.Path(_m._DEFAULT_WORKSPACE).resolve()
         dest_path: Path | None = None
         if output_path and output_path.strip():
             dest_path = _m._validate_project_path(output_path)
+            if not dest_path.is_dir():
+                if dest_path.suffix.lower() != ".epub" or dest_path.resolve() == ws_root:
+                    return {"error": "output_path 必须为 .epub 文件路径或目录"}
 
         from src.novel.services.epub_exporter import build_novel_epub
 
@@ -827,6 +878,10 @@ def novel_export_epub(
 
         if dest_path is not None:
             src_epub = Path(result["epub_path"])
+            if dest_path.is_dir():
+                dest_path = dest_path / src_epub.name
+            if dest_path.suffix.lower() != ".epub" or dest_path.resolve() == ws_root:
+                return {"error": "output_path 必须为 .epub 文件路径或目录"}
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             if dest_path.resolve() != src_epub.resolve():
                 shutil.copy2(src_epub, dest_path)

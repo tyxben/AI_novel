@@ -395,37 +395,167 @@ class TestMockedStudioCommands:
 
     @patch("src.tts.audio_drama.render_audio_drama")
     def test_audio_drama_options_and_json(self, mock_render, runner, tmp_path):
+        from src.novel.services.asset_bible import (
+            load_or_init_asset_bible,
+            save_asset_bible,
+        )
+        from src.tts.custom_voice_provider import CustomVoiceProviderConfig
+
         project = _create_studio_project(tmp_path)
+        # Seed reference audio in Asset Bible and verify CLI attaches it to script lines
+        ref_wav = project / "assets" / "voice_refs" / "linchen.wav"
+        ref_wav.parent.mkdir(parents=True, exist_ok=True)
+        ref_wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+        bible = load_or_init_asset_bible(project, persist_if_new=True)
+        for ch in bible.characters:
+            if ch.name == "林尘":
+                ch.reference_audio = "assets/voice_refs/linchen.wav"
+                ch.reference_audio_text = "这一剑，我等了三年。"
+        save_asset_bible(project, bible)
+
         mock_render.return_value = {
             "line_count": 4,
             "duration_sec": 12.5,
             "size_bytes": 48000,
         }
-
-        res = runner.invoke(
-            cli,
-            [
-                "novel",
-                "audio-drama",
-                str(project),
-                "--chapter",
-                "1",
-                "--no-bgm-ducking",
-                "--custom-tts-provider",
-                "fish_speech",
-                "--json",
-            ],
+        fake_cfg = CustomVoiceProviderConfig(
+            enabled=True,
+            provider="openai_compat",
+            base_url="http://127.0.0.1:8080/v1/tts",
         )
+
+        with patch(
+            "src.tts.custom_voice_provider.load_configured_custom_tts",
+            return_value=fake_cfg,
+        ):
+            res = runner.invoke(
+                cli,
+                [
+                    "novel",
+                    "audio-drama",
+                    str(project),
+                    "--chapter",
+                    "1",
+                    "--no-bgm-ducking",
+                    "--custom-tts-provider",
+                    "fish_speech",
+                    "--json",
+                ],
+            )
         assert res.exit_code == 0, res.output
         data = json.loads(res.output)
         assert data["status"] == "ok"
         assert data["chapter_number"] == 1
         assert data["bgm_ducking"] is False
         assert data["custom_tts_provider"] == "fish_speech"
+        assert "林尘" in data["reference_audio_speakers"]
         assert data["duration_sec"] == 12.5
 
         mock_render.assert_called_once()
         assert mock_render.call_args.kwargs["bgm_ducking"] is False
+        rendered_script = mock_render.call_args.args[0]
+        linchen_lines = [ln for ln in rendered_script.lines if ln.speaker == "林尘"]
+        assert linchen_lines
+        assert all(ln.reference_audio == str(ref_wav.resolve()) for ln in linchen_lines)
+        assert all(ln.reference_audio_text == "这一剑，我等了三年。" for ln in linchen_lines)
+
+    @patch("src.tts.audio_drama.render_audio_drama")
+    def test_audio_drama_unconfigured_custom_provider_warns_not_active(
+        self, mock_render, runner, tmp_path
+    ):
+        project = _create_studio_project(tmp_path)
+        mock_render.return_value = {
+            "line_count": 4,
+            "duration_sec": 8.0,
+            "size_bytes": 24000,
+        }
+
+        with patch(
+            "src.tts.custom_voice_provider.load_configured_custom_tts",
+            return_value=None,
+        ):
+            res = runner.invoke(
+                cli,
+                [
+                    "novel",
+                    "audio-drama",
+                    str(project),
+                    "--chapter",
+                    "1",
+                    "--custom-tts-provider",
+                    "fish_speech",
+                    "--json",
+                ],
+            )
+        assert res.exit_code == 0, res.output
+        data = json.loads(res.output)
+        assert data["status"] == "ok"
+        assert data["custom_tts_provider"] is None
+        assert "custom_tts_warning" in data
+        assert "fish_speech" in data["custom_tts_warning"]
+        assert mock_render.call_args.kwargs["tts_fn"] is None
+
+        # Human mode should also show the warning clearly
+        with patch(
+            "src.tts.custom_voice_provider.load_configured_custom_tts",
+            return_value=None,
+        ):
+            res_human = runner.invoke(
+                cli,
+                [
+                    "novel",
+                    "audio-drama",
+                    str(project),
+                    "--chapter",
+                    "1",
+                    "--custom-tts-provider",
+                    "fish_speech",
+                ],
+            )
+        assert res_human.exit_code == 0, res_human.output
+        assert "fish_speech" in res_human.output
+        assert "回退" in res_human.output
+
+    def test_build_custom_tts_fn_falls_back_to_edge_tts_on_failure(self, tmp_path):
+        from src.cli.novel_studio_commands import _build_custom_tts_fn
+        from src.tts.audio_drama import DramaLine
+        from src.tts.custom_voice_provider import CustomVoiceProviderConfig
+
+        fake_cfg = CustomVoiceProviderConfig(
+            enabled=True,
+            provider="openai_compat",
+            base_url="http://127.0.0.1:8880/v1/audio/speech",
+        )
+        edge_called: list[str] = []
+
+        async def _fake_edge(ln, seg_path: Path):
+            edge_called.append(ln.text)
+            seg_path.write_bytes(b"ID3fallback")
+
+        with (
+            patch(
+                "src.tts.custom_voice_provider.load_configured_custom_tts",
+                return_value=fake_cfg,
+            ),
+            patch(
+                "src.tts.custom_voice_provider.synthesize_with_custom_provider",
+                return_value=False,
+            ),
+            patch(
+                "src.tts.audio_drama._edge_tts_synthesize_line",
+                side_effect=_fake_edge,
+            ),
+        ):
+            tts_fn = _build_custom_tts_fn("cosyvoice")
+            assert tts_fn is not None
+            seg = tmp_path / "line_0.mp3"
+            tts_fn(
+                DramaLine(index=0, kind="dialogue", speaker="林尘", text="出剑！"),
+                seg,
+            )
+
+        assert edge_called == ["出剑！"]
+        assert seg.read_bytes() == b"ID3fallback"
 
     def test_audio_drama_invalid_custom_provider_fails(self, runner, tmp_path):
         project = _create_studio_project(tmp_path)
@@ -499,6 +629,85 @@ class TestMockedStudioCommands:
         assert kw["transition"] == "dissolve"
         assert kw["transition_duration"] == pytest.approx(0.6)
         assert kw["bgm_ducking"] is False
+
+    @patch("src.video.novel_to_storyboard.generate_chapter_storyboard")
+    def test_storyboard_human_table_displays_real_shot_fields(
+        self, mock_gen_sb, runner, tmp_path
+    ):
+        project = _create_studio_project(tmp_path)
+        fake_sb = MagicMock()
+        fake_sb.model_dump.return_value = {
+            "novel_id": "novel_studio_demo",
+            "chapter_number": 1,
+            "shots": [
+                {
+                    "shot_id": 1,
+                    "asset_mode": "ai_video",
+                    "camera": "低机位推镜",
+                    "duration_sec": 4.5,
+                    "narration": "霜剑破晓，雪落长街",
+                    "visual_prompt": "雪夜拔剑",
+                }
+            ],
+        }
+        mock_gen_sb.return_value = fake_sb
+
+        res = runner.invoke(
+            cli,
+            ["novel", "storyboard", str(project), "--chapter", "1"],
+        )
+        assert res.exit_code == 0, res.output
+        assert "ai_video" in res.output
+        assert "低机位推镜" in res.output
+        assert "霜剑破晓" in res.output
+
+    @patch("src.tts.audio_drama.render_audio_drama")
+    def test_auto_produce_audio_only_attaches_reference_audio(
+        self, mock_render, runner, tmp_path
+    ):
+        from src.novel.services.asset_bible import (
+            load_or_init_asset_bible,
+            save_asset_bible,
+        )
+
+        project = _create_studio_project(tmp_path)
+        ref_wav = project / "assets" / "voice_refs" / "suwan.wav"
+        ref_wav.parent.mkdir(parents=True, exist_ok=True)
+        ref_wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+        bible = load_or_init_asset_bible(project, persist_if_new=True)
+        for ch in bible.characters:
+            if ch.name == "苏婉":
+                ch.reference_audio = "assets/voice_refs/suwan.wav"
+                ch.reference_audio_text = "寒渊之外，强敌环伺。"
+        save_asset_bible(project, bible)
+
+        mock_render.return_value = {
+            "line_count": 4,
+            "duration_sec": 10.0,
+            "size_bytes": 32000,
+        }
+
+        res = runner.invoke(
+            cli,
+            [
+                "novel",
+                "auto-produce",
+                str(project),
+                "--start",
+                "1",
+                "--end",
+                "1",
+                "--no-storyboard",
+                "--json",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        mock_render.assert_called_once()
+        script_arg = mock_render.call_args.args[0]
+        suwan_lines = [ln for ln in script_arg.lines if ln.speaker == "苏婉"]
+        assert suwan_lines
+        assert all(ln.reference_audio == str(ref_wav.resolve()) for ln in suwan_lines)
+        assert all(ln.reference_audio_text == "寒渊之外，强敌环伺。" for ln in suwan_lines)
 
     @patch("src.ppt.novel_ip_deck.generate_novel_ip_deck")
     @patch("src.video.storyboard_auto_producer.auto_produce_chapter_storyboard")

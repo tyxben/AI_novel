@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import Any, Callable
 
@@ -17,8 +18,11 @@ from pydantic import BaseModel
 from .models import TaskStatus, TaskType
 from .workers import run_task
 
+log = logging.getLogger("task_queue.routes")
+
 _SSE_POLL_INTERVAL = 0.35
 _SSE_HEARTBEAT_INTERVAL = 15.0
+_SSE_MAX_CONSECUTIVE_ERRORS = 3
 _TERMINAL_STATUS_VALUES = frozenset(
     {
         TaskStatus.completed.value,
@@ -84,7 +88,9 @@ def register_task_routes(
     @app.get("/api/tasks/{task_id}/stream", tags=["tasks"])
     async def stream_task_progress(task_id: str, request: Request):
         db = get_db()
-        initial_task = db.get_task(task_id)
+        if db is None:
+            raise HTTPException(503, "Task queue not initialized")
+        initial_task = await asyncio.to_thread(db.get_task, task_id)
         if not initial_task:
             raise HTTPException(404, "Task not found")
 
@@ -103,13 +109,30 @@ def register_task_routes(
                 initial_task.result is not None,
             )
             last_emit_at = time.monotonic()
+            consecutive_errors = 0
 
             while True:
                 await asyncio.sleep(_SSE_POLL_INTERVAL)
                 if await request.is_disconnected():
                     break
 
-                cur = db.get_task(task_id)
+                try:
+                    cur = await asyncio.to_thread(db.get_task, task_id)
+                    consecutive_errors = 0
+                except Exception as exc:
+                    consecutive_errors += 1
+                    log.warning(
+                        "SSE poll error for task %s (%d/%d): %s",
+                        task_id,
+                        consecutive_errors,
+                        _SSE_MAX_CONSECUTIVE_ERRORS,
+                        exc,
+                    )
+                    if consecutive_errors >= _SSE_MAX_CONSECUTIVE_ERRORS:
+                        yield 'event: error\ndata: {"error": "Task status stream error"}\n\n'
+                        break
+                    continue
+
                 if cur is None:
                     yield 'event: error\ndata: {"error": "Task deleted"}\n\n'
                     break
@@ -139,7 +162,6 @@ def register_task_routes(
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
         )
