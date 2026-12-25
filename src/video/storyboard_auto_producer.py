@@ -178,10 +178,15 @@ def auto_produce_chapter_storyboard(
     use_decision_gate: bool = True,
     use_audio_drama: bool = True,
     use_ai_video: bool = False,
+    video_backend: str | None = None,
+    max_ai_video_shots: int = 3,
+    max_ai_video_budget_usd: float | None = None,
+    reuse_cached_i2v: bool = True,
     sync_to_asset_bible: bool = True,
     image_provider: str | None = None,
     generate_image_fn: Callable[[str, Path], Path] | None = None,
     tts_fn: Callable[..., Any] | None = None,
+    video_gen: Any | None = None,
     decision_gate: Any | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
@@ -190,6 +195,16 @@ def auto_produce_chapter_storyboard(
     chapter_num = int(chapter_number)
     if chapter_num < 1:
         raise ValueError(f"Invalid chapter_number: {chapter_number}")
+
+    normalized_video_backend: str | None = None
+    if video_backend is not None and str(video_backend).strip():
+        from src.videogen.video_generator import SUPPORTED_VIDEO_BACKENDS
+
+        normalized_video_backend = str(video_backend).strip().lower()
+        if normalized_video_backend not in SUPPORTED_VIDEO_BACKENDS:
+            raise ValueError(
+                f"不支持的 AI 视频后端 {video_backend!r}，可选: {', '.join(SUPPORTED_VIDEO_BACKENDS)}"
+            )
 
     retries_limit = max(0, int(max_qc_retries))
     warnings: list[str] = []
@@ -478,16 +493,29 @@ def auto_produce_chapter_storyboard(
     # ------------------------------------------------------------------
     # Step 5 (0.84 -> 1.00): Render Final 9:16 MP4 + Vertical SRT
     # ------------------------------------------------------------------
-    video_gen = None
-    if use_ai_video:
+    resolved_video_gen = video_gen
+    owned_video_gen = None
+    if (
+        use_ai_video
+        and resolved_video_gen is None
+        and max(0, int(max_ai_video_shots)) > 0
+    ):
         try:
             from src.config_manager import load_config
-            from src.videogen.video_generator import create_video_generator
+            from src.videogen.video_generator import (
+                build_videogen_config,
+                create_video_generator,
+            )
 
             cfg = load_config()
-            vg_cfg = cfg.get("videogen") or {}
-            if vg_cfg:
-                video_gen = create_video_generator(vg_cfg)
+            vg_cfg = build_videogen_config(
+                cfg,
+                normalized_video_backend,
+                project_id=sb.novel_id,
+                output_dir=novel_path / "storyboards" / "i2v_tmp",
+            )
+            resolved_video_gen = create_video_generator(vg_cfg)
+            owned_video_gen = resolved_video_gen
         except Exception as exc:
             log.warning("AI 视频后端初始化失败，自动降级为 Ken Burns: %s", exc)
             warnings.append(f"AI 视频后端未就绪，已降级为 Ken Burns 运镜：{exc}")
@@ -496,16 +524,27 @@ def auto_produce_chapter_storyboard(
         mapped = 0.84 + 0.15 * max(0.0, min(1.0, float(sub_pct)))
         _report(mapped, msg)
 
-    render_res = render_storyboard_to_video(
-        novel_path,
-        chapter_num,
-        use_multi_role_audio=use_audio_drama,
-        use_ai_video=use_ai_video,
-        decision_gate=gate,
-        tts_fn=tts_fn,
-        video_gen=video_gen,
-        progress_callback=_render_progress,
-    )
+    try:
+        render_res = render_storyboard_to_video(
+            novel_path,
+            chapter_num,
+            use_multi_role_audio=use_audio_drama,
+            use_ai_video=use_ai_video,
+            decision_gate=gate,
+            tts_fn=tts_fn,
+            video_gen=resolved_video_gen,
+            video_backend=normalized_video_backend,
+            max_ai_video_shots=max_ai_video_shots,
+            max_ai_video_budget_usd=max_ai_video_budget_usd,
+            reuse_cached_i2v=reuse_cached_i2v,
+            progress_callback=_render_progress,
+        )
+    finally:
+        if owned_video_gen is not None:
+            try:
+                owned_video_gen.close()
+            except Exception:
+                pass
 
     _report(1.0, f"第 {chapter_num} 章全自动有声漫剧生产完成！")
 
@@ -528,6 +567,12 @@ def auto_produce_chapter_storyboard(
         "subtitle_url": f"/api/novels/{sb.novel_id}/chapters/{chapter_num}/storyboard/subtitle",
         "duration_sec": render_res.get("duration_sec", 0.0),
         "size_bytes": render_res.get("size_bytes", 0),
+        "ai_video_shots": render_res.get("ai_video_shots", 0),
+        "ai_video_cached_hits": render_res.get("ai_video_cached_hits", 0),
+        "ai_video_generated": render_res.get("ai_video_generated", 0),
+        "ai_video_budget_skipped": render_res.get("ai_video_budget_skipped", 0),
+        "estimated_ai_video_cost_usd": render_res.get("estimated_ai_video_cost_usd", 0.0),
+        "video_backend": render_res.get("video_backend"),
         "warnings": warnings,
     }
 

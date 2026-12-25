@@ -25,6 +25,7 @@ from src.video.novel_to_storyboard import (
     generate_chapter_storyboard,
     load_storyboard,
     regenerate_shot_image,
+    resolve_safe_shot_clip_path,
     resolve_safe_shot_image_path,
     save_storyboard,
     storyboard_shot_image_path,
@@ -35,6 +36,10 @@ from src.video.storyboard_renderer import (
     render_storyboard_to_video,
     storyboard_subtitle_path,
     storyboard_video_path,
+)
+from src.videogen.video_generator import (
+    SUPPORTED_VIDEO_BACKENDS,
+    get_video_backends_status,
 )
 
 log = logging.getLogger("api.storyboard")
@@ -73,6 +78,10 @@ class StoryboardRenderRequest(BaseModel):
 
     use_multi_role_audio: bool = True
     use_ai_video: bool = False
+    video_backend: Optional[str] = None
+    max_ai_video_shots: int = Field(default=3, ge=0, le=20)
+    max_ai_video_budget_usd: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    reuse_cached_i2v: bool = True
     async_mode: bool = False
     bgm_path: Optional[str] = None
     bgm_volume: float = Field(default=0.12, ge=0.0, le=1.0)
@@ -98,6 +107,10 @@ class StoryboardAutoProduceRequest(BaseModel):
     use_decision_gate: bool = True
     use_audio_drama: bool = True
     use_ai_video: bool = False
+    video_backend: Optional[str] = None
+    max_ai_video_shots: int = Field(default=3, ge=0, le=20)
+    max_ai_video_budget_usd: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    reuse_cached_i2v: bool = True
     sync_to_asset_bible: bool = True
     image_provider: Optional[str] = None
     async_mode: bool = True
@@ -130,6 +143,18 @@ def _validate_chapter_num(chapter_num: int) -> None:
 def _validate_shot_id(shot_id: int) -> None:
     if shot_id < 1:
         raise HTTPException(400, f"Invalid shot_id: {shot_id}")
+
+
+def _validate_video_backend(video_backend: Optional[str]) -> Optional[str]:
+    if video_backend is None or not str(video_backend).strip():
+        return None
+    norm = str(video_backend).strip().lower()
+    if norm not in SUPPORTED_VIDEO_BACKENDS:
+        raise HTTPException(
+            400,
+            f"不支持的 AI 视频后端 {video_backend!r}，可选: {', '.join(SUPPORTED_VIDEO_BACKENDS)}",
+        )
+    return norm
 
 
 def _bgm_allowed_roots(novel_dir: Path) -> list[Path]:
@@ -186,7 +211,7 @@ def _resolve_storyboard_video(novel_dir: Path, chapter_num: int, sb: ChapterStor
 
 
 @router.get("/{novel_id}/chapters/{chapter_num}/storyboard")
-def get_chapter_storyboard(novel_id: str, chapter_num: int):
+def get_chapter_storyboard(novel_id: str, chapter_num: int, request: Request):
     """读取章节漫剧分镜表（未生成时返回 exists=false），并附带成片与字幕状态。"""
     _validate_chapter_num(chapter_num)
     novel_dir = _novel_dir(novel_id)
@@ -201,6 +226,22 @@ def get_chapter_storyboard(novel_id: str, chapter_num: int):
         probed = _probe_duration(video_file)
         if probed > 0:
             duration_sec = round(probed, 2)
+
+    keys = extract_api_keys(request)
+    if keys:
+        set_thread_keys(keys)
+    try:
+        try:
+            from src.config_manager import load_config
+
+            cfg = load_config()
+        except Exception:
+            cfg = None
+        video_backends = get_video_backends_status(cfg)
+    finally:
+        if keys:
+            clear_thread_keys()
+
     return {
         "novel_id": novel_id,
         "chapter_number": chapter_num,
@@ -223,6 +264,7 @@ def get_chapter_storyboard(novel_id: str, chapter_num: int):
             else None
         ),
         "asset_bible_linked": (novel_dir / "asset_bible.json").is_file(),
+        "video_backends": video_backends,
     }
 
 
@@ -277,12 +319,20 @@ def save_storyboard_endpoint(
     except ValidationError as exc:
         raise HTTPException(422, f"分镜表格式校验失败: {exc}") from exc
 
-    # 严格校验所有 shot.image_path 与 video_path 位于 storyboards 受控目录内
+    # 严格校验所有 shot.image_path、shot.i2v_clip_path 与 video_path 位于 storyboards 受控目录内
     try:
+        sb_root = (novel_dir / "storyboards").resolve()
         for shot in sb.shots:
             if shot.image_path:
                 resolved = resolve_safe_shot_image_path(shot.image_path, novel_dir)
                 shot.image_path = str(resolved) if resolved is not None else None
+            if shot.i2v_clip_path:
+                resolved_clip = resolve_safe_shot_clip_path(shot.i2v_clip_path, novel_dir)
+                shot.i2v_clip_path = (
+                    f"storyboards/{resolved_clip.relative_to(sb_root).as_posix()}"
+                    if resolved_clip is not None
+                    else None
+                )
         if sb.video_path:
             resolved_vid = resolve_safe_shot_image_path(sb.video_path, novel_dir)
             sb.video_path = str(resolved_vid) if resolved_vid is not None else None
@@ -430,7 +480,9 @@ def render_storyboard_endpoint(
             "script_path": str(script_path),
         }
 
-    # 提前校验 bgm_path（无论同步还是异步模式，越权均直接返回 HTTP 400）
+    # 提前校验 video_backend 与 bgm_path（无论同步还是异步模式，均直接返回 HTTP 400）
+    norm_video_backend = _validate_video_backend(body.video_backend)
+
     safe_bgm_str: str | None = None
     if body.bgm_path:
         try:
@@ -449,6 +501,10 @@ def render_storyboard_endpoint(
                 "chapter_number": chapter_num,
                 "use_multi_role_audio": body.use_multi_role_audio,
                 "use_ai_video": body.use_ai_video,
+                "video_backend": norm_video_backend,
+                "max_ai_video_shots": body.max_ai_video_shots,
+                "max_ai_video_budget_usd": body.max_ai_video_budget_usd,
+                "reuse_cached_i2v": body.reuse_cached_i2v,
                 "bgm_path": safe_bgm_str,
                 "bgm_volume": body.bgm_volume,
                 "transition": body.transition,
@@ -467,17 +523,26 @@ def render_storyboard_endpoint(
     # 同步模式（默认）：所见即所得直接合成 MP4 + SRT
     if keys:
         set_thread_keys(keys)
+    owned_video_gen = None
     try:
         video_gen = None
-        if body.use_ai_video:
+        if body.use_ai_video and body.max_ai_video_shots > 0:
             try:
                 from src.config_manager import load_config
-                from src.videogen.video_generator import create_video_generator
+                from src.videogen.video_generator import (
+                    build_videogen_config,
+                    create_video_generator,
+                )
 
                 cfg = load_config()
-                vg_cfg = cfg.get("videogen") or {}
-                if vg_cfg:
-                    video_gen = create_video_generator(vg_cfg)
+                vg_cfg = build_videogen_config(
+                    cfg,
+                    norm_video_backend,
+                    project_id=novel_id,
+                    output_dir=novel_dir / "storyboards" / "i2v_tmp",
+                )
+                video_gen = create_video_generator(vg_cfg)
+                owned_video_gen = video_gen
             except Exception as exc:
                 log.warning("AI 视频后端初始化失败，将自动降级为 Ken Burns: %s", exc)
 
@@ -487,6 +552,10 @@ def render_storyboard_endpoint(
             chapter_num,
             use_multi_role_audio=body.use_multi_role_audio,
             use_ai_video=body.use_ai_video,
+            video_backend=norm_video_backend,
+            max_ai_video_shots=body.max_ai_video_shots,
+            max_ai_video_budget_usd=body.max_ai_video_budget_usd,
+            reuse_cached_i2v=body.reuse_cached_i2v,
             decision_gate=gate,
             video_gen=video_gen,
             bgm_path=safe_bgm_str,
@@ -510,6 +579,11 @@ def render_storyboard_endpoint(
         log.exception("漫剧成片合成异常 novel=%s ch=%d", novel_id, chapter_num)
         raise HTTPException(503, f"漫剧视频合成失败：{exc}") from exc
     finally:
+        if owned_video_gen is not None:
+            try:
+                owned_video_gen.close()
+            except Exception:
+                pass
         if keys:
             clear_thread_keys()
 
@@ -532,6 +606,7 @@ def auto_produce_storyboard_endpoint(
     _validate_chapter_num(chapter_num)
     novel_dir = _novel_dir(novel_id)
     body = req or StoryboardAutoProduceRequest()
+    norm_video_backend = _validate_video_backend(body.video_backend)
     keys = extract_api_keys(request)
 
     if body.async_mode:
@@ -546,6 +621,10 @@ def auto_produce_storyboard_endpoint(
                 "use_decision_gate": body.use_decision_gate,
                 "use_audio_drama": body.use_audio_drama,
                 "use_ai_video": body.use_ai_video,
+                "video_backend": norm_video_backend,
+                "max_ai_video_shots": body.max_ai_video_shots,
+                "max_ai_video_budget_usd": body.max_ai_video_budget_usd,
+                "reuse_cached_i2v": body.reuse_cached_i2v,
                 "sync_to_asset_bible": body.sync_to_asset_bible,
                 "image_provider": body.image_provider,
             },
@@ -570,6 +649,10 @@ def auto_produce_storyboard_endpoint(
             use_decision_gate=body.use_decision_gate,
             use_audio_drama=body.use_audio_drama,
             use_ai_video=body.use_ai_video,
+            video_backend=norm_video_backend,
+            max_ai_video_shots=body.max_ai_video_shots,
+            max_ai_video_budget_usd=body.max_ai_video_budget_usd,
+            reuse_cached_i2v=body.reuse_cached_i2v,
             sync_to_asset_bible=body.sync_to_asset_bible,
             image_provider=body.image_provider,
         )

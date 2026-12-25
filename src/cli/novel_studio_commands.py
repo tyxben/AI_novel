@@ -573,6 +573,31 @@ def novel_audio_drama(
     default=True,
     help="启用或关闭 BGM 自动闪避",
 )
+@click.option(
+    "--use-ai-video/--no-use-ai-video",
+    default=False,
+    help="高潮动作镜头启用 AI 图生视频（I2V）",
+)
+@click.option(
+    "--video-backend",
+    type=click.Choice(
+        ["siliconflow", "kling", "seedance", "minimax", "sora"],
+        case_sensitive=False,
+    ),
+    default=None,
+    help="指定 AI 图生视频后端（默认 siliconflow）",
+)
+@click.option(
+    "--max-ai-video-shots",
+    type=int,
+    default=3,
+    help="单章新增付费 I2V 镜头数上限（默认 3）",
+)
+@click.option(
+    "--reuse-cached-i2v/--no-reuse-cached-i2v",
+    default=True,
+    help="是否复用单镜已缓存的 I2V 动态片段",
+)
 @click.option("--json", "as_json", is_flag=True, help="以 JSON 格式输出")
 def novel_storyboard(
     project_path: str,
@@ -581,19 +606,36 @@ def novel_storyboard(
     transition: str,
     transition_duration: float,
     bgm_ducking: bool,
+    use_ai_video: bool,
+    video_backend: str | None,
+    max_ai_video_shots: int,
+    reuse_cached_i2v: bool,
     as_json: bool,
 ):
     """规划章节漫剧分镜，并可选渲染 MP4 与同步 SRT 字幕。"""
-    from src.video.novel_to_storyboard import generate_chapter_storyboard
+    from src.video.novel_to_storyboard import (
+        generate_chapter_storyboard,
+        load_storyboard,
+    )
     from src.video.storyboard_renderer import render_storyboard_to_video
 
     if chapter_num < 1:
         raise click.ClickException(f"章节号必须 >= 1，当前为 {chapter_num}")
+    if max_ai_video_shots < 0:
+        raise click.ClickException(
+            f"--max-ai-video-shots 必须 >= 0，当前为 {max_ai_video_shots}"
+        )
 
     novel_dir, _, novel_id = _resolve_novel_project(project_path)
 
     try:
-        sb = generate_chapter_storyboard(novel_dir, chapter_num)
+        sb = None
+        if render and reuse_cached_i2v:
+            existing_sb = load_storyboard(novel_dir, chapter_num)
+            if existing_sb is not None and existing_sb.shots:
+                sb = existing_sb
+        if sb is None:
+            sb = generate_chapter_storyboard(novel_dir, chapter_num)
         render_result: dict[str, Any] | None = None
         if render:
             render_result = render_storyboard_to_video(
@@ -602,6 +644,10 @@ def novel_storyboard(
                 transition=transition,
                 transition_duration=transition_duration,
                 bgm_ducking=bgm_ducking,
+                use_ai_video=use_ai_video,
+                video_backend=video_backend.lower() if video_backend else None,
+                max_ai_video_shots=max_ai_video_shots,
+                reuse_cached_i2v=reuse_cached_i2v,
             )
     except click.ClickException:
         raise

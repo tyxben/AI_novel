@@ -291,34 +291,73 @@ def _run_storyboard_render(params: dict, progress_cb) -> dict:
     safe_bgm = resolve_safe_bgm_path(params.get("bgm_path"), allowed_bgm_roots)
 
     use_ai_video = bool(params.get("use_ai_video", False))
+    raw_video_backend = params.get("video_backend")
+    video_backend = (
+        str(raw_video_backend).strip().lower()
+        if raw_video_backend is not None and str(raw_video_backend).strip()
+        else None
+    )
+    if video_backend is not None:
+        from src.videogen.video_generator import SUPPORTED_VIDEO_BACKENDS
+
+        if video_backend not in SUPPORTED_VIDEO_BACKENDS:
+            raise ValueError(
+                f"不支持的 AI 视频后端 {raw_video_backend!r}，可选: {', '.join(SUPPORTED_VIDEO_BACKENDS)}"
+            )
+
+    max_ai_video_shots = int(params.get("max_ai_video_shots", 3))
+    raw_budget = params.get("max_ai_video_budget_usd")
+    max_ai_video_budget_usd = float(raw_budget) if raw_budget is not None else None
+    reuse_cached_i2v = bool(params.get("reuse_cached_i2v", True))
+
     video_gen = None
-    if use_ai_video:
+    owned_video_gen = None
+    if use_ai_video and max(0, max_ai_video_shots) > 0:
         try:
             from src.config_manager import load_config
-            from src.videogen.video_generator import create_video_generator
+            from src.videogen.video_generator import (
+                build_videogen_config,
+                create_video_generator,
+            )
 
             cfg = load_config()
-            vg_cfg = cfg.get("videogen") or {}
-            if vg_cfg:
-                video_gen = create_video_generator(vg_cfg)
+            vg_cfg = build_videogen_config(
+                cfg,
+                video_backend,
+                project_id=novel_id,
+                output_dir=novel_dir / "storyboards" / "i2v_tmp",
+            )
+            video_gen = create_video_generator(vg_cfg)
+            owned_video_gen = video_gen
         except Exception as exc:
             log.warning("初始化 AI 视频后端失败，将自动降级为 Ken Burns: %s", exc)
 
-    gate = load_default_decision_gate()
-    result = render_storyboard_to_video(
-        novel_dir,
-        chapter_num,
-        use_multi_role_audio=bool(params.get("use_multi_role_audio", True)),
-        use_ai_video=use_ai_video,
-        decision_gate=gate,
-        video_gen=video_gen,
-        bgm_path=str(safe_bgm) if safe_bgm is not None else None,
-        bgm_volume=float(params.get("bgm_volume", 0.12)),
-        transition=str(params.get("transition", "fade")),
-        transition_duration=float(params.get("transition_duration", 0.35)),
-        bgm_ducking=bool(params.get("bgm_ducking", True)),
-        progress_callback=progress_cb,
-    )
+    try:
+        gate = load_default_decision_gate()
+        result = render_storyboard_to_video(
+            novel_dir,
+            chapter_num,
+            use_multi_role_audio=bool(params.get("use_multi_role_audio", True)),
+            use_ai_video=use_ai_video,
+            video_backend=video_backend,
+            max_ai_video_shots=max_ai_video_shots,
+            max_ai_video_budget_usd=max_ai_video_budget_usd,
+            reuse_cached_i2v=reuse_cached_i2v,
+            decision_gate=gate,
+            video_gen=video_gen,
+            bgm_path=str(safe_bgm) if safe_bgm is not None else None,
+            bgm_volume=float(params.get("bgm_volume", 0.12)),
+            transition=str(params.get("transition", "fade")),
+            transition_duration=float(params.get("transition_duration", 0.35)),
+            bgm_ducking=bool(params.get("bgm_ducking", True)),
+            progress_callback=progress_cb,
+        )
+    finally:
+        if owned_video_gen is not None:
+            try:
+                owned_video_gen.close()
+            except Exception:
+                pass
     result["video_url"] = f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/video"
     result["subtitle_url"] = f"/api/novels/{novel_id}/chapters/{chapter_num}/storyboard/subtitle"
     return result
@@ -348,6 +387,7 @@ def _run_storyboard_auto_produce(params: dict, progress_cb) -> dict:
     if chapter_num < 1:
         raise ValueError(f"Invalid chapter_number: {chapter_num}")
 
+    raw_budget = params.get("max_ai_video_budget_usd")
     return auto_produce_chapter_storyboard(
         novel_dir,
         chapter_num,
@@ -357,6 +397,10 @@ def _run_storyboard_auto_produce(params: dict, progress_cb) -> dict:
         use_decision_gate=bool(params.get("use_decision_gate", True)),
         use_audio_drama=bool(params.get("use_audio_drama", True)),
         use_ai_video=bool(params.get("use_ai_video", False)),
+        video_backend=params.get("video_backend"),
+        max_ai_video_shots=int(params.get("max_ai_video_shots", 3)),
+        max_ai_video_budget_usd=float(raw_budget) if raw_budget is not None else None,
+        reuse_cached_i2v=bool(params.get("reuse_cached_i2v", True)),
         sync_to_asset_bible=bool(params.get("sync_to_asset_bible", True)),
         image_provider=params.get("image_provider"),
         progress_cb=progress_cb,

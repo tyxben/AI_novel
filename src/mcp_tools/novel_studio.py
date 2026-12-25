@@ -558,6 +558,10 @@ def novel_storyboard_build(
     transition: str = "fade",
     transition_duration: float = 0.45,
     bgm_ducking: bool = True,
+    use_ai_video: bool = False,
+    video_backend: str = "",
+    max_ai_video_shots: int = 3,
+    reuse_cached_i2v: bool = True,
 ) -> dict[str, Any]:
     """Plan storyboard shots for a chapter and optionally render MP4 + SRT.
 
@@ -570,6 +574,13 @@ def novel_storyboard_build(
             ``smoothleft``, ``wipeleft``, ``dissolve``, ``zoomin``).
         transition_duration: Crossfade transition duration in seconds (default 0.45).
         bgm_ducking: Enable BGM sidechain ducking under voiceover (default True).
+        use_ai_video: Enable I2V motion generation for climax ``ai_video`` shots
+            (default False).
+        video_backend: Optional I2V video backend override
+            (``siliconflow`` / ``kling`` / ``seedance`` / ``minimax`` / ``sora``).
+        max_ai_video_shots: Per-chapter cap on newly paid I2V shots (default 3).
+        reuse_cached_i2v: Reuse cached per-shot I2V clips when prompt/image
+            haven't changed (default True).
 
     Returns:
         Dict with storyboard data and optional render outputs.
@@ -588,10 +599,33 @@ def novel_storyboard_build(
                     f"可选: {sorted(_SUPPORTED_TRANSITIONS)}"
                 )
             }
+        norm_backend: str | None = None
+        if video_backend and video_backend.strip():
+            from src.videogen.video_generator import SUPPORTED_VIDEO_BACKENDS
 
-        from src.video.novel_to_storyboard import generate_chapter_storyboard
+            norm_backend = video_backend.strip().lower()
+            if norm_backend not in SUPPORTED_VIDEO_BACKENDS:
+                return {
+                    "error": (
+                        f"不支持的 AI 视频后端: {video_backend!r}，"
+                        f"可选: {list(SUPPORTED_VIDEO_BACKENDS)}"
+                    )
+                }
+        if max_ai_video_shots < 0:
+            return {"error": f"max_ai_video_shots 必须 >= 0，当前为: {max_ai_video_shots}"}
 
-        sb = generate_chapter_storyboard(validated, chapter_number)
+        from src.video.novel_to_storyboard import (
+            generate_chapter_storyboard,
+            load_storyboard,
+        )
+
+        sb = None
+        if render_video and reuse_cached_i2v:
+            existing_sb = load_storyboard(validated, chapter_number)
+            if existing_sb is not None and existing_sb.shots:
+                sb = existing_sb
+        if sb is None:
+            sb = generate_chapter_storyboard(validated, chapter_number)
         result: dict[str, Any] = {
             "status": "ok",
             "novel_id": sb.novel_id or validated.name,
@@ -610,6 +644,10 @@ def novel_storyboard_build(
                 transition=transition,
                 transition_duration=transition_duration,
                 bgm_ducking=bgm_ducking,
+                use_ai_video=use_ai_video,
+                video_backend=norm_backend,
+                max_ai_video_shots=max_ai_video_shots,
+                reuse_cached_i2v=reuse_cached_i2v,
             )
             result["rendered"] = True
             result["render"] = render_res

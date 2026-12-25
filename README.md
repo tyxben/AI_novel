@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v4.6-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v4.7-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -37,7 +37,12 @@
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
 
-### Web 端克隆音色交互 & SSE 实时任务流（v4.6） `NEW`
+### 漫剧高潮镜头真动态 I2V 图生视频引擎 & 成本熔断（v4.7） `NEW`
+- **SiliconFlow Wan2.1 I2V 适配器 & 全 5 引擎 `/analytics` 记账（`src/videogen/siliconflow_backend.py` + `base_backend.py`）** — 新增高性价比 `Wan-AI/Wan2.1-I2V-14B-720P` 图生视频后端（复用 `SILICONFLOW_API_KEY`，无首帧自动切 T2V）；全 5 个视频后端（SiliconFlow / 可灵 / 即梦 / MiniMax / Sora）自动记入 `/analytics`（`category="video"`），视频下载强制 SSRF 校验、200 MB 流式上限与原子落盘
+- **单镜 I2V 缓存（`$0` 复用）+ 镜头数/预算硬熔断（`storyboard_renderer.py` + `storyboard_auto_producer.py`）** — 按 `visual_prompt + 首帧哈希 + 引擎 + 时长` 持久化单镜动态片段（`storyboards/chapter_XXX_shot_YY_i2v.mp4`），重渲染调整字幕/BGM/转场零重复花钱；默认单章最多新生成 3 个高潮镜头（支持自定义 `max_ai_video_shots` 与 `max_ai_video_budget_usd`），超限自动降级免费 Ken Burns 运镜
+- **全端透传与分镜抽屉实时成本预估（API / Worker / MCP / CLI / `storyboard-studio-drawer.tsx`）** — 分镜抽屉启用 AI 动态视频时自动展开引擎选择、单章上限、缓存复用与实时花费预估，单镜显示「已缓存 I2V 片段（$0 复用）」徽章
+
+### Web 端克隆音色交互 & SSE 实时任务流（v4.6）
 - **资产圣经参考音频上传 / 在线试听 / 清除（`asset_bible_routes.py` + `asset-bible-panel.tsx`）** — 角色卡支持直接上传 `.wav/.mp3/.m4a/.ogg/.flac`（≤10 MB，严格隔离于 `assets/voice_refs/`）、内置 `<audio>` 实时试听、编辑参考台词并一键清除，免命令行配置零样本音色克隆
 - **设置页自定义克隆 TTS 引擎可视化配置 & 一键试音（`settings_routes.py` + `settings/page.tsx`）** — 支持网页可视化配置 `openai_compat` / `fish_speech` / `cosyvoice` 及单价，内置 `POST /api/settings/test-custom-tts`（含 SSRF 拦截与真实试音延迟/体积探测），保存设置自动保护掩码密钥不被覆盖
 - **全工作台任务进度 SSE 实时流（`GET /api/tasks/{task_id}/stream` + `frontend/lib/use-task-stream.ts`）** — 小说写作、批量有声剧、漫剧全自动出片与视频渲染全面升级 `EventSource` 毫秒级推送（断线自动平滑回退轮询）

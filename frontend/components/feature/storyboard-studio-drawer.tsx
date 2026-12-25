@@ -45,12 +45,69 @@ export interface StoryboardStudioDrawerProps {
 }
 
 export type MotionMode = "static_ken_burns" | "ai_video";
+export type VideoBackendId =
+  | "siliconflow"
+  | "kling"
+  | "seedance"
+  | "minimax"
+  | "sora";
+export type VideoBackendOption = "auto" | VideoBackendId;
 export type TransitionType =
   | "fade"
   | "smoothleft"
   | "dissolve"
   | "zoomin"
   | "none";
+
+export interface VideoBackendMeta {
+  id: VideoBackendId;
+  label: string;
+  unit_cost_usd: number;
+  configured: boolean;
+}
+
+const VALID_VIDEO_BACKEND_IDS = new Set<VideoBackendId>([
+  "siliconflow",
+  "kling",
+  "seedance",
+  "minimax",
+  "sora",
+]);
+
+const DEFAULT_VIDEO_BACKENDS: VideoBackendMeta[] = [
+  {
+    id: "siliconflow",
+    label: "SiliconFlow (Wan2.1)",
+    unit_cost_usd: 0.14,
+    configured: false,
+  },
+  {
+    id: "seedance",
+    label: "Seedance (即梦)",
+    unit_cost_usd: 0.25,
+    configured: false,
+  },
+  {
+    id: "kling",
+    label: "Kling (可灵)",
+    unit_cost_usd: 0.28,
+    configured: false,
+  },
+  {
+    id: "minimax",
+    label: "MiniMax (海螺)",
+    unit_cost_usd: 0.3,
+    configured: false,
+  },
+  {
+    id: "sora",
+    label: "Sora",
+    unit_cost_usd: 0.5,
+    configured: false,
+  },
+];
+
+const MAX_AI_VIDEO_SHOT_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
 export interface CharacterAnchorItem {
   name: string;
@@ -87,6 +144,8 @@ export interface StoryboardShot {
   used_reference_image?: string | null;
   reference_character?: string | null;
   characters?: string[];
+  i2v_clip_path?: string | null;
+  i2v_cache_key?: string | null;
   [key: string]: unknown;
 }
 
@@ -116,10 +175,19 @@ interface StoryboardApiResponse {
   duration_sec?: number;
   size_bytes?: number;
   asset_bible_linked?: boolean;
+  video_backends?: VideoBackendMeta[];
   [key: string]: unknown;
 }
 
-interface RenderTaskResponse {
+interface AiVideoTelemetry {
+  ai_video_shots?: number;
+  ai_video_cached_hits?: number;
+  ai_video_generated?: number;
+  ai_video_budget_skipped?: number;
+  estimated_ai_video_cost_usd?: number;
+}
+
+interface RenderTaskResponse extends AiVideoTelemetry {
   task_id?: string;
   status?: string;
   message?: string;
@@ -154,7 +222,7 @@ interface TaskPollResponse {
   error?: string | null;
 }
 
-interface AutoProduceResultPayload {
+interface AutoProduceResultPayload extends AiVideoTelemetry {
   shot_count?: number;
   images_generated?: number;
   qc_retries_total?: number;
@@ -167,6 +235,89 @@ interface AutoProduceResultPayload {
   duration_sec?: number;
   size_bytes?: number;
   warnings?: string[];
+}
+
+function normalizeVideoBackends(raw: unknown): VideoBackendMeta[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const fallbackMap = new Map<VideoBackendId, VideoBackendMeta>(
+    DEFAULT_VIDEO_BACKENDS.map((item) => [item.id, item])
+  );
+  const items: VideoBackendMeta[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const id = String(rec.id ?? "").trim().toLowerCase() as VideoBackendId;
+    if (!VALID_VIDEO_BACKEND_IDS.has(id)) continue;
+    const fb = fallbackMap.get(id);
+    const label =
+      typeof rec.label === "string" && rec.label.trim()
+        ? rec.label.trim()
+        : fb?.label ?? id;
+    const unitCost =
+      typeof rec.unit_cost_usd === "number" &&
+      Number.isFinite(rec.unit_cost_usd) &&
+      rec.unit_cost_usd >= 0
+        ? rec.unit_cost_usd
+        : fb?.unit_cost_usd ?? 0.25;
+    items.push({
+      id,
+      label,
+      unit_cost_usd: unitCost,
+      configured: Boolean(rec.configured),
+    });
+  }
+  return items.length > 0 ? items : null;
+}
+
+function formatAiVideoTelemetry(
+  payload?: AiVideoTelemetry | null
+): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const hasShots = typeof payload.ai_video_shots === "number";
+  const hasCached = typeof payload.ai_video_cached_hits === "number";
+  const hasGenerated = typeof payload.ai_video_generated === "number";
+  const hasSkipped = typeof payload.ai_video_budget_skipped === "number";
+  const hasCost =
+    typeof payload.estimated_ai_video_cost_usd === "number" &&
+    Number.isFinite(payload.estimated_ai_video_cost_usd);
+
+  if (!hasShots && !hasCached && !hasGenerated && !hasSkipped && !hasCost) {
+    return null;
+  }
+
+  const cachedHits = hasCached ? Math.max(0, payload.ai_video_cached_hits!) : 0;
+  const generated = hasGenerated ? Math.max(0, payload.ai_video_generated!) : 0;
+  const budgetSkipped = hasSkipped
+    ? Math.max(0, payload.ai_video_budget_skipped!)
+    : 0;
+  const aiShots = hasShots
+    ? Math.max(0, payload.ai_video_shots!)
+    : generated + cachedHits;
+  const estCost = hasCost
+    ? Math.max(0, payload.estimated_ai_video_cost_usd!)
+    : null;
+
+  if (
+    aiShots === 0 &&
+    cachedHits === 0 &&
+    budgetSkipped === 0 &&
+    (estCost === null || estCost <= 0)
+  ) {
+    return null;
+  }
+
+  const details: string[] = [];
+  if (hasCached || cachedHits > 0) {
+    details.push(`缓存复用 ${cachedHits} 镜`);
+  }
+  if (budgetSkipped > 0) {
+    details.push(`超限降级 ${budgetSkipped} 镜`);
+  }
+  if (estCost !== null) {
+    details.push(`预估 $${estCost.toFixed(2)}`);
+  }
+
+  return `AI 动态 ${aiShots} 镜${details.length > 0 ? `（${details.join("，")}）` : ""}`;
 }
 
 const RENDER_TIMEOUT_MS = 180_000;
@@ -433,6 +584,12 @@ export function StoryboardStudioDrawer({
   const [renderProgressMsg, setRenderProgressMsg] = useState<string>("");
   const [useMultiRoleAudio, setUseMultiRoleAudio] = useState<boolean>(true);
   const [useAiVideo, setUseAiVideo] = useState<boolean>(false);
+  const [videoBackend, setVideoBackend] = useState<VideoBackendOption>("auto");
+  const [maxAiVideoShots, setMaxAiVideoShots] = useState<number>(3);
+  const [reuseCachedI2v, setReuseCachedI2v] = useState<boolean>(true);
+  const [videoBackendsMeta, setVideoBackendsMeta] = useState<VideoBackendMeta[]>(
+    DEFAULT_VIDEO_BACKENDS
+  );
   const [transition, setTransition] = useState<TransitionType>("fade");
   const [bgmDucking, setBgmDucking] = useState<boolean>(true);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -562,6 +719,10 @@ export function StoryboardStudioDrawer({
       const sb = extractStoryboardFromResponse(json);
       setStoryboard(sb);
       setAssetBibleLinked(Boolean(json.asset_bible_linked));
+      const normalizedBackends = normalizeVideoBackends(json.video_backends);
+      if (normalizedBackends) {
+        setVideoBackendsMeta(normalizedBackends);
+      }
       setDirty(false);
       setImgErrorMap({});
       if (json.has_video && json.video_url) {
@@ -858,6 +1019,9 @@ export function StoryboardStudioDrawer({
         body: JSON.stringify({
           use_multi_role_audio: useMultiRoleAudio,
           use_ai_video: useAiVideo,
+          video_backend: videoBackend === "auto" ? undefined : videoBackend,
+          max_ai_video_shots: Math.max(1, Math.min(10, maxAiVideoShots)),
+          reuse_cached_i2v: reuseCachedI2v,
           async_mode: useAiVideo,
           transition,
           bgm_ducking: bgmDucking,
@@ -891,12 +1055,13 @@ export function StoryboardStudioDrawer({
         });
         setVideoTs(Date.now());
         setRenderTaskId(null);
+        const aiTelemetry = formatAiVideoTelemetry(json);
         setNotice(
           `竖屏漫剧 MP4 合成完成（共 ${json.shot_count ?? storyboard.shots.length} 镜${
             typeof json.duration_sec === "number"
               ? ` · ${formatDurationSec(json.duration_sec)}`
               : ""
-          }），已在顶部播放器就绪！`
+          }${aiTelemetry ? ` · ${aiTelemetry}` : ""}），已在顶部播放器就绪！`
         );
       } else if (json.task_id) {
         const taskId = String(json.task_id);
@@ -931,6 +1096,10 @@ export function StoryboardStudioDrawer({
             if (isRenderStale()) return;
             renderUnsubRef.current = null;
             if (task.status === "completed") {
+              const renderResult = parseTaskResult<RenderTaskResponse>(
+                task.result
+              );
+              const aiTelemetry = formatAiVideoTelemetry(renderResult);
               setRenderProgress(1);
               setRenderProgressMsg("合成完成，正在刷新成片预览...");
               void (async () => {
@@ -938,7 +1107,11 @@ export function StoryboardStudioDrawer({
                 if (isRenderStale()) return;
                 setRendering(false);
                 setRenderTaskId(null);
-                setNotice("竖屏漫剧 MP4 异步合成完成，已在顶部播放器就绪！");
+                setNotice(
+                  aiTelemetry
+                    ? `竖屏漫剧 MP4 异步合成完成（${aiTelemetry}），已在顶部播放器就绪！`
+                    : "竖屏漫剧 MP4 异步合成完成，已在顶部播放器就绪！"
+                );
               })();
               return;
             }
@@ -1047,6 +1220,9 @@ export function StoryboardStudioDrawer({
           use_decision_gate: true,
           use_audio_drama: useMultiRoleAudio,
           use_ai_video: useAiVideo,
+          video_backend: videoBackend === "auto" ? undefined : videoBackend,
+          max_ai_video_shots: Math.max(1, Math.min(10, maxAiVideoShots)),
+          reuse_cached_i2v: reuseCachedI2v,
           sync_to_asset_bible: autoSyncAssetBible,
           async_mode: true,
         }),
@@ -1120,10 +1296,12 @@ export function StoryboardStudioDrawer({
               if (syncedStills > 0) {
                 extras.push(`回填资产圣经 ${syncedStills} 槽位`);
               }
+              const aiTelemetry = formatAiVideoTelemetry(result);
+              const aiSuffix = aiTelemetry ? ` · ${aiTelemetry}` : "";
               const extraText = extras.length > 0 ? `（${extras.join(" · ")}）` : "";
 
               setNotice(
-                `全自动出片完成：出图 ${renderedCount} 镜 · 质检重绘 ${qcRetries} 次 · 已生成成片 MP4${extraText}`
+                `全自动出片完成：出图 ${renderedCount} 镜 · 质检重绘 ${qcRetries} 次 · 已生成成片 MP4${aiSuffix}${extraText}`
               );
             })();
             return;
@@ -1405,13 +1583,36 @@ export function StoryboardStudioDrawer({
   const characterAnchors = normalizeCharacterAnchors(
     storyboard?.character_anchors
   );
-  const aiVideoCount = shots.filter(
+  const aiVideoShots = shots.filter(
     (s) => getShotMotionMode(s) === "ai_video"
-  ).length;
+  );
+  const aiVideoCount = aiVideoShots.length;
   const staticCount = shots.length - aiVideoCount;
   const renderedImagesCount = shots.filter(
     (s) => Boolean(s.image_path || s.image_url)
   ).length;
+
+  const clampedMaxAiVideoShots = Math.max(1, Math.min(10, maxAiVideoShots));
+  const cachedAiShots = reuseCachedI2v
+    ? aiVideoShots.filter(
+        (s) =>
+          typeof s.i2v_clip_path === "string" &&
+          s.i2v_clip_path.trim().length > 0
+      ).length
+    : 0;
+  const pendingNewAiShots = Math.max(0, aiVideoCount - cachedAiShots);
+  const newPaidShots = Math.min(pendingNewAiShots, clampedMaxAiVideoShots);
+  const overflowKenBurnsShots = Math.max(
+    0,
+    pendingNewAiShots - clampedMaxAiVideoShots
+  );
+  const activeVideoBackendMeta =
+    videoBackend === "auto"
+      ? videoBackendsMeta.find((b) => b.configured) ?? videoBackendsMeta[0]
+      : videoBackendsMeta.find((b) => b.id === videoBackend) ??
+        videoBackendsMeta[0];
+  const activeUnitCost = activeVideoBackendMeta?.unit_cost_usd ?? 0.14;
+  const estAiVideoUsd = newPaidShots * activeUnitCost;
 
   return (
     <div
@@ -1647,6 +1848,132 @@ export function StoryboardStudioDrawer({
               <span className="font-medium">🎚️ 人声 BGM 自动闪避</span>
             </label>
           </div>
+
+          {/* Climax Motion Shot (I2V) Parameters Strip */}
+          {useAiVideo && (
+            <div className="mt-2 space-y-2 rounded-xl border border-amber-200/80 bg-amber-50/40 px-3 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-900">
+                  <Video className="h-3.5 w-3.5 text-highlight" />
+                  高潮镜头 I2V 动态视频参数
+                </span>
+
+                {/* I2V Engine Select */}
+                <label className="inline-flex items-center gap-1.5 text-ink select-none">
+                  <span className="text-[11px] font-medium text-slate-600">
+                    I2V 引擎
+                  </span>
+                  <select
+                    aria-label="I2V 引擎"
+                    value={videoBackend}
+                    onChange={(e) =>
+                      setVideoBackend(e.target.value as VideoBackendOption)
+                    }
+                    disabled={rendering || autoProducing}
+                    className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-xs font-semibold text-ink outline-none focus:border-highlight disabled:opacity-50"
+                  >
+                    <option value="auto">自动（全局配置）</option>
+                    {videoBackendsMeta.map((backend) => (
+                      <option key={backend.id} value={backend.id}>
+                        {backend.configured ? "● " : "○ "}
+                        {backend.label}（{backend.configured ? "已配置" : "未配置"} · ~$
+                        {backend.unit_cost_usd.toFixed(2)}/镜）
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {/* Max AI Video Shots per Chapter */}
+                <label
+                  className="inline-flex items-center gap-1.5 text-ink select-none"
+                  title="限制单章新生成 AI 动态视频的镜头上限，防误烧额度，超出镜头自动降级免费 Ken Burns"
+                >
+                  <span className="text-[11px] font-medium text-slate-600">
+                    单章上限
+                  </span>
+                  <select
+                    aria-label="单章上限"
+                    value={clampedMaxAiVideoShots}
+                    onChange={(e) =>
+                      setMaxAiVideoShots(
+                        Math.max(1, Math.min(10, Number(e.target.value) || 3))
+                      )
+                    }
+                    disabled={rendering || autoProducing}
+                    className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-xs font-semibold text-ink outline-none focus:border-highlight disabled:opacity-50"
+                  >
+                    {MAX_AI_VIDEO_SHOT_OPTIONS.map((n) => (
+                      <option key={n} value={n}>
+                        {n} 镜
+                      </option>
+                    ))}
+                  </select>
+                  <span className="hidden text-[11px] text-slate-500 md:inline">
+                    （超出自动降级 Ken Burns）
+                  </span>
+                </label>
+
+                {/* Reuse Cached I2V Checkbox */}
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink select-none">
+                  <input
+                    type="checkbox"
+                    checked={reuseCachedI2v}
+                    onChange={(e) => setReuseCachedI2v(e.target.checked)}
+                    disabled={rendering || autoProducing}
+                    className="h-3.5 w-3.5 rounded border-slate-300 accent-emerald-600"
+                  />
+                  <span className="font-medium">复用已生成动态片段（$0）</span>
+                </label>
+              </div>
+
+              {/* Live Cost Estimation Pill */}
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex flex-wrap items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                    overflowKenBurnsShots > 0
+                      ? "border-amber-300 bg-amber-100/70 text-amber-900"
+                      : newPaidShots === 0 && cachedAiShots > 0
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-slate-200 bg-white text-ink"
+                  }`}
+                >
+                  <span>
+                    高潮 I2V：拟新生成{" "}
+                    <strong className="font-semibold text-highlight">
+                      {newPaidShots}
+                    </strong>{" "}
+                    镜（约{" "}
+                    <strong className="font-mono font-semibold">
+                      ${estAiVideoUsd.toFixed(2)}
+                    </strong>
+                    ）· 缓存复用{" "}
+                    <strong className="font-semibold text-emerald-700">
+                      {cachedAiShots}
+                    </strong>{" "}
+                    镜
+                  </span>
+                  {overflowKenBurnsShots > 0 && (
+                    <span className="font-semibold text-amber-800">
+                      · 超出上限 {overflowKenBurnsShots} 镜将自动降级 Ken Burns
+                    </span>
+                  )}
+                  {shots.length > 0 && aiVideoCount === 0 && (
+                    <span className="text-slate-500">
+                      · 当前分镜均设为免费静态图
+                    </span>
+                  )}
+                </span>
+                {videoBackend !== "auto" &&
+                  activeVideoBackendMeta &&
+                  !activeVideoBackendMeta.configured && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800 ring-1 ring-amber-200">
+                      <AlertCircle className="h-3 w-3 shrink-0" />
+                      当前所选引擎未配置 API Key
+                    </span>
+                  )}
+              </div>
+            </div>
+          )}
 
           {/* Unattended Auto-Produce Options Strip */}
           <div className="mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-highlight/20 bg-highlight/[0.04] px-3 py-2 text-xs">
@@ -2116,6 +2443,9 @@ export function StoryboardStudioDrawer({
                   typeof shot.used_reference_image === "string"
                     ? shot.used_reference_image.trim()
                     : "";
+                const hasCachedI2v =
+                  typeof shot.i2v_clip_path === "string" &&
+                  shot.i2v_clip_path.trim().length > 0;
 
                 return (
                   <article
@@ -2281,9 +2611,24 @@ export function StoryboardStudioDrawer({
                         {/* Motion Mode One-Click Switch */}
                         <div className="rounded-xl border border-slate-200/80 bg-shell/40 p-2.5">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-[11px] font-semibold text-slate-600">
-                              画面运动模式
-                            </span>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[11px] font-semibold text-slate-600">
+                                画面运动模式
+                              </span>
+                              {hasCachedI2v && (
+                                <span
+                                  title={
+                                    shot.i2v_cache_key
+                                      ? `缓存键：${shot.i2v_cache_key}`
+                                      : String(shot.i2v_clip_path)
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200"
+                                >
+                                  <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-600" />
+                                  已缓存 I2V 片段（$0 复用）
+                                </span>
+                              )}
+                            </div>
                             <div
                               className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5"
                               role="group"

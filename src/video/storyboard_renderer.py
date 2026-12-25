@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -41,9 +42,14 @@ from src.tts.audio_drama import (
 from src.video.novel_to_storyboard import (
     StoryboardShot,
     load_storyboard,
+    resolve_safe_shot_clip_path,
     resolve_safe_shot_image_path,
     save_storyboard,
     storyboard_shot_image_path,
+)
+from src.videogen.video_generator import (
+    ESTIMATED_I2V_COST_PER_SHOT_USD,
+    SUPPORTED_VIDEO_BACKENDS,
 )
 
 log = logging.getLogger("video.storyboard_renderer")
@@ -117,6 +123,55 @@ def storyboard_video_path(novel_dir: Path, chapter_num: int) -> Path:
 def storyboard_subtitle_path(novel_dir: Path, chapter_num: int) -> Path:
     """章节漫剧 SRT 字幕落盘路径。"""
     return Path(novel_dir) / "storyboards" / f"chapter_{chapter_num:03d}_drama.srt"
+
+
+def shot_i2v_clip_path(novel_dir: Path, chapter_num: int, shot_id: int) -> Path:
+    """单镜 I2V 动态片段缓存落盘路径。"""
+    return (
+        Path(novel_dir)
+        / "storyboards"
+        / f"chapter_{chapter_num:03d}_shot_{shot_id:02d}_i2v.mp4"
+    )
+
+
+def compute_shot_i2v_cache_key(
+    visual_prompt: str,
+    image_path: Path | None,
+    backend_name: str,
+    duration_sec: float,
+) -> str:
+    """计算单镜 I2V 缓存指纹（SHA1 前 16 位 hex），提示词/首帧图/后端/时长任一变化即失效。"""
+    norm_prompt = " ".join((visual_prompt or "").strip().split())
+    img_hash = "no-image"
+    if image_path is not None:
+        img_p = Path(image_path)
+        if img_p.is_file():
+            img_hash = hashlib.sha1(img_p.read_bytes()).hexdigest()
+    norm_backend = (backend_name or "default").strip().lower()
+    norm_dur = f"{round(float(duration_sec or 0.0), 1):.1f}"
+    raw = f"{norm_prompt}|{img_hash}|{norm_backend}|{norm_dur}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> Path:
+    """原子拷贝二进制文件至目标路径，防止中途中断污染缓存。"""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=dst.parent,
+            prefix=f".{dst.stem}_",
+            suffix=dst.suffix or ".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+        shutil.copyfile(src, tmp_path)
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    return dst
 
 
 # ---------------------------------------------------------------------------
@@ -1130,6 +1185,10 @@ def render_storyboard_to_video(
     transition: str = "fade",
     transition_duration: float = 0.35,
     bgm_ducking: bool = True,
+    max_ai_video_shots: int = 3,
+    max_ai_video_budget_usd: float | None = None,
+    reuse_cached_i2v: bool = True,
+    video_backend: str | None = None,
 ) -> dict[str, Any]:
     """将已确认的章节漫剧分镜表所见即所得地合成为 9:16 H.264/AAC MP4 + UTF-8 SRT 字幕。"""
     novel_dir = Path(novel_dir)
@@ -1140,6 +1199,21 @@ def render_storyboard_to_video(
             f"不支持的转场效果 {transition!r}，可选: {', '.join(SUPPORTED_TRANSITIONS)}"
         )
     td = max(0.0, min(1.5, float(transition_duration or 0.0)))
+
+    normalized_video_backend: str | None = None
+    if video_backend is not None and str(video_backend).strip():
+        normalized_video_backend = str(video_backend).strip().lower()
+        if normalized_video_backend not in SUPPORTED_VIDEO_BACKENDS:
+            raise ValueError(
+                f"不支持的 AI 视频后端 {video_backend!r}，可选: {', '.join(SUPPORTED_VIDEO_BACKENDS)}"
+            )
+
+    max_shots_cap = max(0, int(max_ai_video_shots))
+    budget_cap: float | None = (
+        max(0.0, float(max_ai_video_budget_usd))
+        if max_ai_video_budget_usd is not None
+        else None
+    )
 
     valid_bgm: Path | None = None
     if bgm_path and str(bgm_path).strip():
@@ -1183,6 +1257,127 @@ def render_storyboard_to_video(
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("未检测到 FFmpeg，请先安装 FFmpeg 后再合成视频")
 
+    # 2b. 先确定配置默认后端（保证无 Key / max_ai_video_shots=0 时也能离线命中缓存）
+    cfg: dict[str, Any] | None = None
+    vg_cfg_raw: dict[str, Any] = {}
+    if use_ai_video and video_gen is None:
+        try:
+            from src.config_manager import load_config
+
+            cfg = load_config()
+            if isinstance(cfg, dict) and isinstance(cfg.get("videogen"), dict):
+                vg_cfg_raw = dict(cfg["videogen"])
+        except Exception as exc:
+            log.warning("读取 videogen 配置失败，默认回退 siliconflow: %s", exc)
+
+    configured_backend = (
+        str(normalized_video_backend or vg_cfg_raw.get("backend") or "siliconflow")
+        .strip()
+        .lower()
+        or "siliconflow"
+    )
+
+    # 仅在需要新生成 I2V 镜头（max_shots_cap > 0）且未注入 video_gen 时实例化后端
+    owned_video_gen: Any | None = None
+    if use_ai_video and video_gen is None and max_shots_cap > 0:
+        try:
+            from src.videogen.video_generator import (
+                build_videogen_config,
+                create_video_generator,
+            )
+
+            vg_cfg = build_videogen_config(
+                cfg,
+                normalized_video_backend,
+                project_id=storyboard.novel_id,
+                output_dir=novel_dir / "storyboards" / "i2v_tmp",
+            )
+            video_gen = create_video_generator(vg_cfg)
+            owned_video_gen = video_gen
+        except Exception as exc:
+            log.warning("AI 视频后端初始化失败，将自动降级为 Ken Burns: %s", exc)
+
+    if normalized_video_backend:
+        effective_backend_name = normalized_video_backend
+    elif video_gen is not None and getattr(video_gen, "_provider_name", None):
+        effective_backend_name = str(video_gen._provider_name).strip().lower()
+    elif video_gen is not None:
+        effective_backend_name = video_gen.__class__.__name__.lower()
+    else:
+        effective_backend_name = configured_backend
+
+    try:
+        return _render_storyboard_body(
+            novel_dir=novel_dir,
+            chapter_num=chapter_num,
+            storyboard=storyboard,
+            characters=characters,
+            use_multi_role_audio=use_multi_role_audio,
+            use_ai_video=use_ai_video,
+            decision_gate=decision_gate,
+            tts_fn=tts_fn,
+            image_gen=image_gen,
+            video_gen=video_gen,
+            valid_bgm=valid_bgm,
+            bgm_volume=bgm_volume,
+            resolution=resolution,
+            fps=fps,
+            requested_transition=requested_transition,
+            td=td,
+            bgm_ducking=bgm_ducking,
+            max_shots_cap=max_shots_cap,
+            budget_cap=budget_cap,
+            reuse_cached_i2v=reuse_cached_i2v,
+            normalized_video_backend=normalized_video_backend,
+            effective_backend_name=effective_backend_name,
+            report_fn=_report,
+        )
+    finally:
+        if owned_video_gen is not None:
+            try:
+                owned_video_gen.close()
+            except Exception:
+                pass
+
+
+def _render_storyboard_body(
+    *,
+    novel_dir: Path,
+    chapter_num: int,
+    storyboard: Any,
+    characters: list[dict[str, Any]],
+    use_multi_role_audio: bool,
+    use_ai_video: bool,
+    decision_gate: Any | None,
+    tts_fn: Callable | None,
+    image_gen: Any | None,
+    video_gen: Any | None,
+    valid_bgm: Path | None,
+    bgm_volume: float,
+    resolution: tuple[int, int],
+    fps: int,
+    requested_transition: str,
+    td: float,
+    bgm_ducking: bool,
+    max_shots_cap: int,
+    budget_cap: float | None,
+    reuse_cached_i2v: bool,
+    normalized_video_backend: str | None,
+    effective_backend_name: str,
+    report_fn: Callable[[float, str], None],
+) -> dict[str, Any]:
+    _report = report_fn
+
+    raw_unit_cost = (
+        getattr(video_gen, "_unit_cost_usd", None) if video_gen is not None else None
+    )
+    if isinstance(raw_unit_cost, (int, float)) and raw_unit_cost >= 0:
+        unit_cost = float(raw_unit_cost)
+    else:
+        unit_cost = float(
+            ESTIMATED_I2V_COST_PER_SHOT_USD.get(effective_backend_name, 0.25)
+        )
+
     _report(0.05, f"开始合成第 {chapter_num} 章有声漫剧（共 {len(storyboard.shots)} 镜）...")
 
     out_video = storyboard_video_path(novel_dir, chapter_num)
@@ -1192,6 +1387,10 @@ def render_storyboard_to_video(
     clip_paths: list[Path] = []
     clip_durations: list[float] = []
     ai_video_shots = 0
+    ai_video_cached_hits = 0
+    ai_video_generated = 0
+    ai_video_budget_skipped = 0
+    estimated_ai_video_cost_usd = 0.0
     static_shots = 0
     total_shots = len(storyboard.shots)
     fps_int = max(1, int(fps))
@@ -1220,6 +1419,7 @@ def render_storyboard_to_video(
 
             # 3a. 画面准备（安全校验 storyboards 边界，并统一经 PIL 转单帧静态 PNG 防止多帧 GIF/坏图崩溃）
             shot_img_path: Path | None = None
+            hash_img_path: Path | None = None
             if shot.image_path:
                 try:
                     safe_cand = resolve_safe_shot_image_path(shot.image_path, novel_dir)
@@ -1234,6 +1434,7 @@ def render_storyboard_to_video(
                                 raw_img.seek(0)
                             raw_img.convert("RGB").save(static_png, format="PNG")
                         shot_img_path = static_png
+                        hash_img_path = safe_cand
                     except Exception as exc:
                         log.warning(
                             "分镜 shot_id=%d 图片损坏或不可解码，将尝试补图/占位卡: %s",
@@ -1253,6 +1454,7 @@ def render_storyboard_to_video(
                         gen_img.convert("RGB").save(saved_img, format="PNG")
                         shot.image_path = str(saved_img)
                         shot_img_path = saved_img
+                        hash_img_path = saved_img
                     elif isinstance(gen_img, (str, Path)) and Path(gen_img).is_file():
                         static_png = tmp_dir / f"shot_{idx:03d}_gen.png"
                         with Image.open(gen_img) as raw_img:
@@ -1261,6 +1463,7 @@ def render_storyboard_to_video(
                             raw_img.convert("RGB").save(static_png, format="PNG")
                         shot.image_path = str(gen_img)
                         shot_img_path = static_png
+                        hash_img_path = Path(gen_img)
                 except Exception as exc:
                     log.warning(
                         "分镜 shot_id=%d 自动补图失败，降级使用内置电影分镜卡: %s",
@@ -1275,6 +1478,7 @@ def render_storyboard_to_video(
                     card_path,
                     resolution=resolution,
                 )
+                hash_img_path = shot_img_path
 
             # 3b. 逐镜配音（音画严格同步）
             extra_tail = transition_handle_sec if idx < total_shots - 1 else 0.0
@@ -1292,34 +1496,130 @@ def render_storyboard_to_video(
                 extra_tail_sec=extra_tail,
             )
 
-            # 3c. 单镜视频片段（动静路由）
+            # 3c. 单镜视频片段（动静路由 + 单镜 I2V 缓存 + 镜头数/预算双熔断）
             clip_mp4 = tmp_dir / f"clip_{idx:03d}.mp4"
             rendered_as_ai = False
-            if shot.asset_mode == "ai_video" and use_ai_video and video_gen is not None:
-                try:
-                    raw_ai_video = _call_video_generator(
-                        video_gen,
-                        shot.visual_prompt,
-                        shot_img_path,
-                        clip_dur,
-                    )
-                    if raw_ai_video is not None and raw_ai_video.is_file():
-                        _render_ai_video_clip(
-                            raw_ai_video,
-                            shot_audio_wav,
-                            clip_mp4,
-                            duration_sec=clip_dur,
-                            resolution=resolution,
-                            fps=fps_int,
+            if shot.asset_mode == "ai_video" and use_ai_video:
+                expected_key = compute_shot_i2v_cache_key(
+                    shot.visual_prompt,
+                    hash_img_path,
+                    effective_backend_name,
+                    float(shot.duration_sec or clip_dur),
+                )
+
+                # 1) 优先尝试命中安全沙箱内的单镜 I2V 缓存（$0 消耗且不占新生成配额）
+                if reuse_cached_i2v and shot.i2v_clip_path:
+                    cached_clip: Path | None = None
+                    try:
+                        cached_clip = resolve_safe_shot_clip_path(
+                            shot.i2v_clip_path, novel_dir
                         )
-                        rendered_as_ai = True
-                        ai_video_shots += 1
-                except Exception as exc:
-                    log.warning(
-                        "分镜 shot_id=%d AI 视频生成失败，自动降级为 Ken Burns 运镜: %s",
-                        shot.shot_id,
-                        exc,
-                    )
+                    except ValueError as exc:
+                        log.warning(
+                            "分镜 shot_id=%d I2V 缓存路径越权，已忽略: %s",
+                            shot.shot_id,
+                            exc,
+                        )
+                    if (
+                        cached_clip is not None
+                        and cached_clip.is_file()
+                        and cached_clip.stat().st_size > 0
+                        and bool(shot.i2v_cache_key)
+                        and shot.i2v_cache_key == expected_key
+                    ):
+                        try:
+                            _render_ai_video_clip(
+                                cached_clip,
+                                shot_audio_wav,
+                                clip_mp4,
+                                duration_sec=clip_dur,
+                                resolution=resolution,
+                                fps=fps_int,
+                            )
+                            rendered_as_ai = True
+                            ai_video_cached_hits += 1
+                            ai_video_shots += 1
+                            log.info(
+                                "分镜 shot_id=%d 命中 I2V 缓存 (%s)，省去付费生成",
+                                shot.shot_id,
+                                cached_clip.name,
+                            )
+                        except Exception as exc:
+                            log.warning(
+                                "分镜 shot_id=%d 缓存 I2V 片段解码失败，将尝试重新生成或降级: %s",
+                                shot.shot_id,
+                                exc,
+                            )
+
+                # 2) 未命中缓存：执行镜头数上限与美元预算双重熔断检查
+                if not rendered_as_ai:
+                    if ai_video_generated >= max_shots_cap:
+                        ai_video_budget_skipped += 1
+                        log.info(
+                            "分镜 shot_id=%d 已达单章新增 I2V 镜头数上限 (%d)，自动降级为 Ken Burns 运镜",
+                            shot.shot_id,
+                            max_shots_cap,
+                        )
+                    elif (
+                        budget_cap is not None
+                        and (estimated_ai_video_cost_usd + unit_cost) > budget_cap + 1e-9
+                    ):
+                        ai_video_budget_skipped += 1
+                        log.info(
+                            "分镜 shot_id=%d 触发单章 I2V 预算熔断 (已用 $%.3f + 单镜 $%.3f > 上限 $%.3f)，自动降级为 Ken Burns 运镜",
+                            shot.shot_id,
+                            estimated_ai_video_cost_usd,
+                            unit_cost,
+                            budget_cap,
+                        )
+                    elif video_gen is not None:
+                        try:
+                            raw_ai_video = _call_video_generator(
+                                video_gen,
+                                shot.visual_prompt,
+                                shot_img_path,
+                                clip_dur,
+                            )
+                            if raw_ai_video is not None and raw_ai_video.is_file():
+                                cached_target = shot_i2v_clip_path(
+                                    novel_dir, chapter_num, shot.shot_id
+                                )
+                                _atomic_copy_file(raw_ai_video, cached_target)
+                                i2v_tmp_root = (
+                                    novel_dir / "storyboards" / "i2v_tmp"
+                                ).resolve()
+                                try:
+                                    raw_resolved = raw_ai_video.resolve()
+                                    if (
+                                        raw_resolved != cached_target.resolve()
+                                        and raw_resolved.is_relative_to(i2v_tmp_root)
+                                    ):
+                                        raw_resolved.unlink(missing_ok=True)
+                                except Exception as cleanup_exc:
+                                    log.debug(
+                                        "清理临时 I2V 文件失败（已忽略）: %s",
+                                        cleanup_exc,
+                                    )
+                                _render_ai_video_clip(
+                                    cached_target,
+                                    shot_audio_wav,
+                                    clip_mp4,
+                                    duration_sec=clip_dur,
+                                    resolution=resolution,
+                                    fps=fps_int,
+                                )
+                                shot.i2v_clip_path = f"storyboards/{cached_target.name}"
+                                shot.i2v_cache_key = expected_key
+                                rendered_as_ai = True
+                                ai_video_generated += 1
+                                ai_video_shots += 1
+                                estimated_ai_video_cost_usd += unit_cost
+                        except Exception as exc:
+                            log.warning(
+                                "分镜 shot_id=%d AI 视频生成失败，自动降级为 Ken Burns 运镜: %s",
+                                shot.shot_id,
+                                exc,
+                            )
 
             if not rendered_as_ai:
                 _render_ken_burns_clip(
@@ -1427,6 +1727,11 @@ def render_storyboard_to_video(
         "size_bytes": size_bytes,
         "used_multi_role_audio": bool(use_multi_role_audio),
         "ai_video_shots": ai_video_shots,
+        "ai_video_cached_hits": ai_video_cached_hits,
+        "ai_video_generated": ai_video_generated,
+        "ai_video_budget_skipped": ai_video_budget_skipped,
+        "estimated_ai_video_cost_usd": round(estimated_ai_video_cost_usd, 4),
+        "video_backend": effective_backend_name if use_ai_video else normalized_video_backend,
         "static_shots": static_shots,
         "transition": effective_transition,
         "bgm_ducking": bool(bgm_ducking),
@@ -1437,7 +1742,9 @@ __all__ = [
     "SUPPORTED_TRANSITIONS",
     "_render_placeholder_card",
     "compute_crossfade_timeline",
+    "compute_shot_i2v_cache_key",
     "render_storyboard_to_video",
+    "shot_i2v_clip_path",
     "storyboard_subtitle_path",
     "storyboard_video_path",
 ]

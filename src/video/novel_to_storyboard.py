@@ -58,6 +58,8 @@ class StoryboardShot(BaseModel):
     motion_reason: str = ""
     duration_sec: float = 4.0
     image_path: str | None = None
+    i2v_clip_path: str | None = None
+    i2v_cache_key: str | None = None
     used_reference_image: str | None = None
     reference_character: str | None = None
     qc_score: float | None = None
@@ -261,6 +263,44 @@ def resolve_safe_shot_image_path(
 
     if not resolved.is_relative_to(sb_root) or resolved == sb_root:
         raise ValueError(f"分镜图片路径越权，必须位于 storyboards 目录内: {image_path!r}")
+    return resolved
+
+
+_ALLOWED_I2V_CLIP_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov", ".webm"})
+
+
+def resolve_safe_shot_clip_path(
+    clip_path: str | None,
+    novel_dir: Path,
+) -> Path | None:
+    """安全解析单镜 I2V 缓存视频路径：支持相对 ``storyboards/...`` 或文件名，强制限制在受控目录内且为合法视频后缀。"""
+    if clip_path is None:
+        return None
+    raw = str(clip_path).strip()
+    if not raw:
+        return None
+
+    novel_root = Path(novel_dir).resolve()
+    sb_root = _storyboards_dir(novel_root).resolve()
+    cand = Path(raw).expanduser()
+    try:
+        if cand.is_absolute():
+            resolved = cand.resolve()
+        elif cand.parts and cand.parts[0] == "storyboards":
+            resolved = (novel_root / cand).resolve()
+        else:
+            resolved = (sb_root / cand).resolve()
+    except Exception as exc:
+        raise ValueError(f"非法的分镜 I2V 视频路径: {clip_path!r}") from exc
+
+    if not resolved.is_relative_to(sb_root) or resolved == sb_root:
+        raise ValueError(
+            f"分镜 I2V 视频路径越权，必须位于 storyboards 目录内: {clip_path!r}"
+        )
+    if resolved.suffix.lower() not in _ALLOWED_I2V_CLIP_EXTENSIONS:
+        raise ValueError(
+            f"不支持的分镜 I2V 视频格式 {resolved.suffix!r}，仅允许 .mp4/.mov/.webm"
+        )
     return resolved
 
 
@@ -1008,6 +1048,7 @@ __all__ = [
     "generate_chapter_storyboard",
     "load_storyboard",
     "regenerate_shot_image",
+    "resolve_safe_shot_clip_path",
     "resolve_safe_shot_image_path",
     "resolve_shot_reference_image",
     "save_storyboard",
