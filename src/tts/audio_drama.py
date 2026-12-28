@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+from contextvars import ContextVar
 import logging
 import os
 import re
@@ -14,6 +15,10 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
 log = logging.getLogger("tts.audio_drama")
+
+_CURRENT_NOVEL_DIR: ContextVar[Path | None] = ContextVar(
+    "audio_drama_current_novel_dir", default=None
+)
 
 # ---------------------------------------------------------------------------
 # Voice Pool & Emotion Prosody
@@ -908,25 +913,83 @@ def _rate_to_speed(rate: str | None) -> float:
     return max(0.25, min(4.0, round(1.0 + pct / 100.0, 4)))
 
 
-def _default_tts_synthesize(line: DramaLine, seg_path: Path) -> None:
+def _infer_novel_dir_from_output(output_mp3: Path) -> Path | None:
+    """当输出文件位于 ``{novel_dir}/audio_drama/...`` 时自动推导小说目录边界。"""
+    parent = Path(output_mp3).parent
+    if parent.name == "audio_drama":
+        return parent.parent
+    return None
+
+
+def _validate_script_reference_audios(
+    script: AudioDramaScript,
+    novel_dir: Path | None,
+) -> None:
+    """渲染前校验台本中所有 ``reference_audio`` 路径边界，严防越权读取宿主机文件。"""
+    from src.tts.custom_voice_provider import (
+        ALLOWED_VOICE_REF_EXTENSIONS,
+        resolve_safe_reference_audio_path,
+    )
+
+    for line in script.lines:
+        raw_ref = line.reference_audio
+        if not raw_ref or not str(raw_ref).strip():
+            continue
+        if novel_dir is not None:
+            resolve_safe_reference_audio_path(raw_ref, novel_dir, must_exist=False)
+        else:
+            raw_str = str(raw_ref).strip()
+            if "\x00" in raw_str:
+                raise ValueError(f"非法的参考音频路径: {raw_ref!r}")
+            cand = Path(raw_str)
+            if ".." in cand.parts:
+                raise ValueError(f"参考音频路径不允许包含 '..' 穿越段: {raw_ref!r}")
+            if cand.expanduser().is_symlink():
+                raise ValueError(f"参考音频路径不允许为符号链接: {raw_ref!r}")
+            if cand.suffix.lower() not in ALLOWED_VOICE_REF_EXTENSIONS:
+                raise ValueError(
+                    f"不支持的参考音频格式 {cand.suffix!r}，仅允许: "
+                    f"{', '.join(sorted(ALLOWED_VOICE_REF_EXTENSIONS))}"
+                )
+
+
+def _default_tts_synthesize(
+    line: DramaLine,
+    seg_path: Path,
+    *,
+    novel_dir: Path | None = None,
+) -> None:
     """优先走自定义外部 TTS / 语音克隆；未启用或失败时回退 edge-tts 与 macOS 离线 say。"""
+    eff_novel_dir = Path(novel_dir) if novel_dir is not None else _CURRENT_NOVEL_DIR.get()
     try:
         from src.tts.custom_voice_provider import (
             ALLOWED_VOICE_REF_EXTENSIONS,
             load_configured_custom_tts,
+            resolve_safe_reference_audio_path,
             synthesize_with_custom_provider,
         )
 
         custom_cfg = load_configured_custom_tts()
         if custom_cfg is not None:
             ref_audio_path: Path | None = None
-            if line.reference_audio:
-                cand_ref = Path(line.reference_audio)
-                if (
-                    cand_ref.is_file()
-                    and cand_ref.suffix.lower() in ALLOWED_VOICE_REF_EXTENSIONS
-                ):
-                    ref_audio_path = cand_ref
+            if line.reference_audio and str(line.reference_audio).strip():
+                if eff_novel_dir is not None:
+                    resolved_ref = resolve_safe_reference_audio_path(
+                        line.reference_audio, eff_novel_dir, must_exist=False
+                    )
+                    if resolved_ref is not None and resolved_ref.is_file():
+                        ref_audio_path = resolved_ref
+                else:
+                    cand_ref = Path(line.reference_audio)
+                    if ".." in cand_ref.parts or cand_ref.expanduser().is_symlink():
+                        raise ValueError(
+                            f"非法的参考音频路径: {line.reference_audio!r}"
+                        )
+                    if (
+                        cand_ref.is_file()
+                        and cand_ref.suffix.lower() in ALLOWED_VOICE_REF_EXTENSIONS
+                    ):
+                        ref_audio_path = cand_ref
             ok = synthesize_with_custom_provider(
                 line.text,
                 seg_path,
@@ -935,6 +998,7 @@ def _default_tts_synthesize(line: DramaLine, seg_path: Path) -> None:
                 speed=_rate_to_speed(line.rate),
                 reference_audio=ref_audio_path,
                 reference_text=line.reference_audio_text or "",
+                novel_dir=eff_novel_dir,
             )
             if ok and seg_path.is_file() and seg_path.stat().st_size > 0:
                 return
@@ -942,6 +1006,8 @@ def _default_tts_synthesize(line: DramaLine, seg_path: Path) -> None:
                 "自定义 TTS (%s) 合成未成功，自动回退 edge-tts / 系统离线语音",
                 custom_cfg.provider,
             )
+    except ValueError:
+        raise
     except Exception as exc:
         log.warning("自定义 TTS 调用异常（%s），自动回退默认语音引擎", exc)
 
@@ -1082,6 +1148,7 @@ def render_audio_drama(
     bgm_volume: float = 0.12,
     allowed_bgm_roots: Sequence[Path] | None = None,
     bgm_ducking: bool = True,
+    novel_dir: Path | None = None,
 ) -> dict[str, Any]:
     """逐句合成并经 FFmpeg 拼接多角色广播剧 MP3（换人 320ms / 同人 160ms 静音，支持循环 BGM 混音；无 FFmpeg 时自动纯 Python 兜底）。"""
     import shutil
@@ -1089,17 +1156,22 @@ def render_audio_drama(
     output_mp3 = Path(output_mp3)
     output_mp3.parent.mkdir(parents=True, exist_ok=True)
 
+    eff_novel_dir = (
+        Path(novel_dir) if novel_dir is not None else _infer_novel_dir_from_output(output_mp3)
+    )
+    _validate_script_reference_audios(script, eff_novel_dir)
+
     valid_bgm: Path | None = None
     if bgm_path and str(bgm_path).strip():
         if allowed_bgm_roots is not None:
             roots = list(allowed_bgm_roots)
         else:
-            novel_dir = output_mp3.parent.parent
+            inferred_novel_dir = eff_novel_dir or output_mp3.parent.parent
             roots = [
                 output_mp3.parent,
-                novel_dir / "bgm",
-                novel_dir / "audio_drama",
-                novel_dir.parent.parent / "assets" / "bgm",
+                inferred_novel_dir / "bgm",
+                inferred_novel_dir / "audio_drama",
+                inferred_novel_dir.parent.parent / "assets" / "bgm",
             ]
         valid_bgm = resolve_safe_bgm_path(bgm_path, roots)
 
@@ -1110,27 +1182,33 @@ def render_audio_drama(
         tmp_dir = Path(tmp)
         rendered_segments: list[tuple[DramaLine, Path]] = []
 
-        for idx, line in enumerate(script.lines):
-            if not (line.text or "").strip():
-                continue
-            raw_seg = tmp_dir / f"raw_{idx:04d}.mp3"
-            norm_wav = tmp_dir / f"norm_{idx:04d}.wav"
-            try:
-                synth_fn(line, raw_seg)
-                if not raw_seg.exists() or raw_seg.stat().st_size == 0:
-                    raise RuntimeError("合成产物为空")
-                if has_ffmpeg:
-                    _normalize_to_wav(raw_seg, norm_wav)
-                    rendered_segments.append((line, norm_wav))
-                else:
-                    rendered_segments.append((line, raw_seg))
-            except Exception as exc:
-                log.warning(
-                    "广播剧第 %d 句（%s）合成失败，已跳过: %s",
-                    line.index,
-                    line.speaker,
-                    exc,
-                )
+        novel_dir_token = _CURRENT_NOVEL_DIR.set(eff_novel_dir)
+        try:
+            for idx, line in enumerate(script.lines):
+                if not (line.text or "").strip():
+                    continue
+                raw_seg = tmp_dir / f"raw_{idx:04d}.mp3"
+                norm_wav = tmp_dir / f"norm_{idx:04d}.wav"
+                try:
+                    synth_fn(line, raw_seg)
+                    if not raw_seg.exists() or raw_seg.stat().st_size == 0:
+                        raise RuntimeError("合成产物为空")
+                    if has_ffmpeg:
+                        _normalize_to_wav(raw_seg, norm_wav)
+                        rendered_segments.append((line, norm_wav))
+                    else:
+                        rendered_segments.append((line, raw_seg))
+                except ValueError:
+                    raise
+                except Exception as exc:
+                    log.warning(
+                        "广播剧第 %d 句（%s）合成失败，已跳过: %s",
+                        line.index,
+                        line.speaker,
+                        exc,
+                    )
+        finally:
+            _CURRENT_NOVEL_DIR.reset(novel_dir_token)
 
         if not rendered_segments:
             raise RuntimeError("所有台词均合成失败或台本为空，无法导出广播剧音频")

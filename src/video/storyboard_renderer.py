@@ -53,6 +53,13 @@ from src.videogen.video_generator import (
     SUPPORTED_VIDEO_BACKENDS,
 )
 
+try:
+    from src.task_queue.workers import TaskCancelled
+except ImportError:  # pragma: no cover
+
+    class TaskCancelled(Exception):  # type: ignore[no-redef]
+        """Fallback cancellation sentinel when task_queue is unavailable."""
+
 log = logging.getLogger("video.storyboard_renderer")
 
 SUPPORTED_TRANSITIONS: tuple[str, ...] = (
@@ -979,23 +986,28 @@ def _call_video_generator(
     image_path: Path,
     duration_sec: float,
 ) -> Path | None:
-    """兼容标准 VideoGenerator.generate(prompt, image_path=..., duration=...) 与简化桩对象。"""
+    """兼容标准 VideoGenerator.generate(prompt, image_path=..., duration=...) 与简化桩对象。
+
+    仅对 ``inspect.signature`` 捕获 ``(ValueError, TypeError)``；真正调用
+    ``fn(...)`` 在 try/except 之外执行，杜绝下载超限 / SSRF 拦截等运行时
+    ``ValueError`` 触发二次付费提交。
+    """
     fn = video_gen.generate
+    kwargs: dict[str, Any] = {}
     try:
         sig = inspect.signature(fn)
         params = sig.parameters
-        kwargs: dict[str, Any] = {}
-        if "image_path" in params or any(
+        has_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
+        )
+        if "image_path" in params or has_var_kw:
             kwargs["image_path"] = image_path
-        if "duration" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
+        if "duration" in params or has_var_kw:
             kwargs["duration"] = duration_sec
-        res = fn(prompt, **kwargs)
     except (ValueError, TypeError):
-        res = fn(prompt)
+        kwargs = {}
+
+    res = fn(prompt, **kwargs) if kwargs else fn(prompt)
 
     if res is None:
         return None
@@ -1355,7 +1367,11 @@ def render_storyboard_to_video(
         if progress_callback is not None:
             try:
                 progress_callback(max(0.0, min(1.0, float(pct))), msg)
-            except Exception:
+            except TaskCancelled:
+                raise
+            except Exception as exc:
+                if exc.__class__.__name__ == "TaskCancelled":
+                    raise
                 pass
 
     # 1. 加载分镜表与角色表
@@ -1696,6 +1712,14 @@ def _render_storyboard_body(
                             budget_cap,
                         )
                     elif video_gen is not None:
+                        # 每次发起付费 I2V 提交前立即检测协作取消，避免取消后继续烧钱
+                        _report(
+                            0.08 + 0.72 * ((idx + 0.5) / max(1, total_shots)),
+                            f"正在为第 {idx + 1}/{total_shots} 镜提交 AI 动态视频（shot_id={shot.shot_id}）...",
+                        )
+                        # 提交前预先扣减镜头配额与美元预算，确保失败/超时请求也计入上限
+                        ai_video_generated += 1
+                        estimated_ai_video_cost_usd += unit_cost
                         try:
                             raw_ai_video = _call_video_generator(
                                 video_gen,
@@ -1723,6 +1747,23 @@ def _render_storyboard_body(
                                         "清理临时 I2V 文件失败（已忽略）: %s",
                                         cleanup_exc,
                                     )
+                                if (
+                                    cached_target.is_file()
+                                    and cached_target.stat().st_size > 0
+                                ):
+                                    shot.i2v_clip_path = (
+                                        f"storyboards/{cached_target.name}"
+                                    )
+                                    shot.i2v_cache_key = expected_key
+                                    # 立即落盘分镜缓存元数据，后续镜头或 FFmpeg 失败重跑可 $0 命中
+                                    try:
+                                        save_storyboard(novel_dir, storyboard)
+                                    except Exception as save_exc:
+                                        log.warning(
+                                            "分镜 shot_id=%d I2V 缓存元数据即时落盘失败（非阻塞）: %s",
+                                            shot.shot_id,
+                                            save_exc,
+                                        )
                                 _render_ai_video_clip(
                                     cached_target,
                                     shot_audio_wav,
@@ -1731,13 +1772,13 @@ def _render_storyboard_body(
                                     resolution=resolution,
                                     fps=fps_int,
                                 )
-                                shot.i2v_clip_path = f"storyboards/{cached_target.name}"
-                                shot.i2v_cache_key = expected_key
                                 rendered_as_ai = True
-                                ai_video_generated += 1
                                 ai_video_shots += 1
-                                estimated_ai_video_cost_usd += unit_cost
+                        except TaskCancelled:
+                            raise
                         except Exception as exc:
+                            if exc.__class__.__name__ == "TaskCancelled":
+                                raise
                             log.warning(
                                 "分镜 shot_id=%d AI 视频生成失败，自动降级为 Ken Burns 运镜: %s",
                                 shot.shot_id,

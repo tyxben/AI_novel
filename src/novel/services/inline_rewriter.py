@@ -70,6 +70,9 @@ OFFLINE_FALLBACK_NOTICE = (
     "当前未配置大模型 API Key，已启用本地规则引擎完成基础去 AI 味润色；"
     "在设置页配置 API Key 后可解锁深度 AI 改写。"
 )
+TRUNCATED_OUTPUT_NOTICE = (
+    "改写输出触发最大长度上限（finish_reason=length），末尾可能已被截断，请检查或分段改写。"
+)
 
 _MIN_SELECTED_CHARS = 5
 _MAX_SELECTED_CHARS = 4000
@@ -358,13 +361,26 @@ def _load_llm_config() -> dict[str, Any]:
     return {}
 
 
-def _resolve_llm_client(llm_client: Any | None = None) -> Any | None:
+def _format_llm_error_reason(exc: Exception) -> str:
+    """Format a concise single-line LLM failure reason for user-facing notices."""
+    msg = re.sub(r"\s+", " ", str(exc or "").strip())
+    if not msg:
+        msg = exc.__class__.__name__
+    return msg[:160]
+
+
+def _resolve_llm_client_with_error(
+    llm_client: Any | None = None,
+) -> tuple[Any | None, str | None]:
     """Resolve an LLM client honoring config + thread-local X-Api-Keys.
 
-    Never raises when no key is configured or provider initialization fails.
+    Returns ``(client, init_error_reason)``:
+    - ``(None, None)`` when no API key / local provider is configured (true offline mode).
+    - ``(None, reason)`` when a key/provider WAS configured but client creation failed.
+    - ``(client, None)`` on success.
     """
     if llm_client is not None:
-        return llm_client
+        return llm_client, None
 
     llm_cfg = _load_llm_config()
     has_any_key = bool(llm_cfg.get("api_key")) or any(
@@ -378,16 +394,27 @@ def _resolve_llm_client(llm_client: Any | None = None) -> Any | None:
         and not has_any_key
         and provider != "ollama"
     ):
-        return None
+        return None, None
 
     call_cfg = dict(llm_cfg)
     call_cfg["allow_fallback"] = bool(has_any_key)
 
     try:
-        return create_llm_client(call_cfg)
+        return create_llm_client(call_cfg), None
     except Exception as exc:
         log.debug("inline_rewriter: LLM client unavailable (%s), using offline fallback", exc)
-        return None
+        if has_any_key or provider == "ollama":
+            return None, _format_llm_error_reason(exc)
+        return None, None
+
+
+def _resolve_llm_client(llm_client: Any | None = None) -> Any | None:
+    """Resolve an LLM client honoring config + thread-local X-Api-Keys.
+
+    Never raises when no key is configured or provider initialization fails.
+    """
+    client, _err = _resolve_llm_client_with_error(llm_client)
+    return client
 
 
 def _slice_text(text: str, chunk_size: int = _STREAM_SLICE_CHARS) -> Iterator[str]:
@@ -405,7 +432,9 @@ def _build_done_payload(
     rewritten_text: str,
     generation_mode: str,
     notice: str,
+    finish_reason: str | None = None,
 ) -> dict[str, Any]:
+    truncated = bool(finish_reason == "length")
     return {
         "status": "ok",
         "mode": mode,
@@ -413,6 +442,8 @@ def _build_done_payload(
         "original_text": original_text,
         "rewritten_text": rewritten_text,
         "generation_mode": generation_mode,
+        "finish_reason": finish_reason,
+        "truncated": truncated,
         "diff_stats": {
             "original_chars": len(original_text),
             "rewritten_chars": len(rewritten_text),
@@ -451,10 +482,12 @@ def inline_rewrite_passage(
         selected_text, chapter_text, before_context, after_context
     )
 
-    client = _resolve_llm_client(llm_client)
+    client, init_error = _resolve_llm_client_with_error(llm_client)
     rewritten = ""
     generation_mode = "offline_rule"
     notice = OFFLINE_FALLBACK_NOTICE
+    finish_reason: str | None = None
+    llm_error: str | None = init_error
 
     if client is not None:
         messages = _build_messages(
@@ -473,13 +506,19 @@ def inline_rewrite_passage(
                 temperature=0.65 if valid_mode != "deai" else 0.5,
                 max_tokens=max_tokens,
             )
+            finish_reason = getattr(resp, "finish_reason", None)
             content = resp.content if hasattr(resp, "content") else str(resp)
             cleaned = _clean_llm_output(content)
             if cleaned:
                 rewritten = cleaned
                 generation_mode = "llm"
-                notice = ""
+                notice = (
+                    TRUNCATED_OUTPUT_NOTICE if finish_reason == "length" else ""
+                )
+            else:
+                llm_error = "模型返回空内容"
         except Exception as exc:
+            llm_error = _format_llm_error_reason(exc)
             log.warning(
                 "inline_rewrite_passage: LLM call failed, falling back to offline rule: %s",
                 exc,
@@ -487,8 +526,13 @@ def inline_rewrite_passage(
 
     if not rewritten:
         rewritten = _offline_polish_passage(selected_text, valid_mode)
-        generation_mode = "offline_rule"
-        notice = OFFLINE_FALLBACK_NOTICE
+        finish_reason = None
+        if llm_error:
+            generation_mode = "offline_fallback"
+            notice = f"大模型调用失败（{llm_error}），已降级本地规则润色"
+        else:
+            generation_mode = "offline_rule"
+            notice = OFFLINE_FALLBACK_NOTICE
 
     return _build_done_payload(
         mode=valid_mode,
@@ -496,6 +540,7 @@ def inline_rewrite_passage(
         rewritten_text=rewritten,
         generation_mode=generation_mode,
         notice=notice,
+        finish_reason=finish_reason,
     )
 
 
@@ -522,7 +567,7 @@ def stream_inline_rewrite_passage(
         selected_text, chapter_text, before_context, after_context
     )
 
-    client = _resolve_llm_client(llm_client)
+    client, init_error = _resolve_llm_client_with_error(llm_client)
 
     yield {
         "event": "meta",
@@ -530,13 +575,19 @@ def stream_inline_rewrite_passage(
             "mode": valid_mode,
             "mode_label": INLINE_REWRITE_MODES[valid_mode],
             "original_chars": len(selected_text),
-            "generation_mode": "llm" if client is not None else "offline_rule",
+            "generation_mode": (
+                "llm"
+                if client is not None
+                else ("offline_fallback" if init_error else "offline_rule")
+            ),
         },
     }
 
     rewritten = ""
     generation_mode = "offline_rule"
     notice = OFFLINE_FALLBACK_NOTICE
+    finish_reason: str | None = None
+    llm_error: str | None = init_error
     emitted_any = False
 
     if client is not None:
@@ -562,16 +613,35 @@ def stream_inline_rewrite_passage(
                 ):
                     if not piece:
                         continue
-                    piece_str = str(piece)
+                    piece_finish = getattr(piece, "finish_reason", None)
+                    if piece_finish:
+                        finish_reason = piece_finish
+                    if isinstance(piece, str):
+                        piece_str = piece
+                    elif hasattr(piece, "content"):
+                        piece_str = str(piece.content or "")
+                    elif hasattr(piece, "delta"):
+                        piece_str = str(piece.delta or "")
+                    else:
+                        piece_str = str(piece)
+                    if not piece_str:
+                        continue
                     parts.append(piece_str)
                     emitted_any = True
                     yield {"event": "chunk", "data": {"delta": piece_str}}
+                if finish_reason is None:
+                    finish_reason = getattr(client, "last_finish_reason", None)
                 cleaned = _clean_llm_output("".join(parts))
                 if cleaned:
                     rewritten = cleaned
                     generation_mode = "llm"
-                    notice = ""
+                    notice = (
+                        TRUNCATED_OUTPUT_NOTICE if finish_reason == "length" else ""
+                    )
+                else:
+                    llm_error = "模型返回空内容"
             except Exception as exc:
+                llm_error = _format_llm_error_reason(exc)
                 log.warning(
                     "stream_inline_rewrite_passage: chat_stream failed, falling back: %s",
                     exc,
@@ -583,16 +653,22 @@ def stream_inline_rewrite_passage(
                     temperature=temperature,
                     max_tokens=max_tokens,
                 )
+                finish_reason = getattr(resp, "finish_reason", None)
                 content = resp.content if hasattr(resp, "content") else str(resp)
                 cleaned = _clean_llm_output(content)
                 if cleaned:
                     rewritten = cleaned
                     generation_mode = "llm"
-                    notice = ""
+                    notice = (
+                        TRUNCATED_OUTPUT_NOTICE if finish_reason == "length" else ""
+                    )
                     for sl in _slice_text(rewritten):
                         emitted_any = True
                         yield {"event": "chunk", "data": {"delta": sl}}
+                else:
+                    llm_error = "模型返回空内容"
             except Exception as exc:
+                llm_error = _format_llm_error_reason(exc)
                 log.warning(
                     "stream_inline_rewrite_passage: chat failed, falling back: %s",
                     exc,
@@ -600,8 +676,13 @@ def stream_inline_rewrite_passage(
 
     if not rewritten:
         rewritten = _offline_polish_passage(selected_text, valid_mode)
-        generation_mode = "offline_rule"
-        notice = OFFLINE_FALLBACK_NOTICE
+        finish_reason = None
+        if llm_error:
+            generation_mode = "offline_fallback"
+            notice = f"大模型调用失败（{llm_error}），已降级本地规则润色"
+        else:
+            generation_mode = "offline_rule"
+            notice = OFFLINE_FALLBACK_NOTICE
         if not emitted_any:
             for sl in _slice_text(rewritten):
                 yield {"event": "chunk", "data": {"delta": sl}}
@@ -614,5 +695,6 @@ def stream_inline_rewrite_passage(
             rewritten_text=rewritten,
             generation_mode=generation_mode,
             notice=notice,
+            finish_reason=finish_reason,
         ),
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ from src.api.helpers import (
     validate_id,
 )
 from src.novel.services.asset_bible import (
+    get_character_reference_audio_map,
     get_global_voice_map,
     sync_voices_to_asset_bible,
 )
@@ -34,6 +36,7 @@ from src.tts.audio_drama import (
     render_audio_drama,
     resolve_safe_bgm_path,
 )
+from src.tts.custom_voice_provider import resolve_safe_reference_audio_path
 from src.utils.api_keys import clear_thread_keys, set_thread_keys
 
 log = logging.getLogger("api.audio_drama")
@@ -269,6 +272,64 @@ def _apply_custom_cast(
     return script
 
 
+def _validate_and_normalize_script_reference_audio(
+    script: AudioDramaScript,
+    novel_dir: Path,
+) -> AudioDramaScript:
+    """校验台本内每条台词的 ``reference_audio`` 位于 ``{novel_dir}/assets/``，并规范化为相对 POSIX 路径。"""
+    novel_root = Path(novel_dir).resolve()
+    for line in script.lines:
+        if line.reference_audio and str(line.reference_audio).strip():
+            resolved = resolve_safe_reference_audio_path(
+                line.reference_audio, novel_root, must_exist=False
+            )
+            if resolved is not None:
+                line.reference_audio = resolved.relative_to(novel_root).as_posix()
+            else:
+                line.reference_audio = None
+    return script
+
+
+def _bind_character_reference_audio(
+    script: AudioDramaScript,
+    novel_dir: Path,
+) -> AudioDramaScript:
+    """将资产圣经中登记的角色参考音频与参考台词自动绑定到尚未显式设置参考音的台词行。"""
+    ref_map = get_character_reference_audio_map(novel_dir)
+    if not ref_map:
+        return script
+    novel_root = Path(novel_dir).resolve()
+    for line in script.lines:
+        if not line.reference_audio and line.speaker in ref_map:
+            abs_p, ref_text = ref_map[line.speaker]
+            line.reference_audio = abs_p.relative_to(novel_root).as_posix()
+            if not line.reference_audio_text and ref_text:
+                line.reference_audio_text = ref_text
+    return script
+
+
+def _call_render_audio_drama(
+    script: AudioDramaScript,
+    output_mp3: Path,
+    *,
+    novel_dir: Path,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """调用 ``render_audio_drama``，当目标签名支持 ``novel_dir`` 时显式传入以强制路径沙箱。"""
+    target = getattr(render_audio_drama, "side_effect", None)
+    inspect_obj = target if callable(target) else render_audio_drama
+    try:
+        sig = inspect.signature(inspect_obj)
+        accepts_novel_dir = "novel_dir" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_novel_dir = True
+    if accepts_novel_dir:
+        kwargs["novel_dir"] = novel_dir
+    return render_audio_drama(script, output_mp3, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -327,6 +388,7 @@ def generate_audio_drama_script(
         decision_gate=gate,
         custom_cast=merged_cast or None,
     )
+    _bind_character_reference_audio(script, novel_dir)
     _save_script(novel_id, chapter_num, script)
 
     return {
@@ -334,6 +396,38 @@ def generate_audio_drama_script(
         "script": script.to_dict(),
         "available_voices": AVAILABLE_ZH_VOICES,
         "inherited_from_asset_bible": bool(global_voices),
+    }
+
+
+@router.put("/{novel_id}/chapters/{chapter_num}/audio-drama/script")
+def update_audio_drama_script(
+    novel_id: str,
+    chapter_num: int,
+    payload: dict[str, Any] = Body(...),
+):
+    """保存前端编辑后的广播剧台本（严格校验每条台词的 reference_audio 资产沙箱边界）。"""
+    _validate_chapter_num(chapter_num)
+    _load_novel_json(novel_id)
+    novel_dir = _novel_dir(novel_id)
+
+    raw_script = (
+        dict(payload["script"])
+        if isinstance(payload.get("script"), dict)
+        else dict(payload)
+    )
+    raw_script.setdefault("novel_id", novel_id)
+    raw_script.setdefault("chapter_number", chapter_num)
+    script = AudioDramaScript.from_dict(raw_script)
+
+    try:
+        _validate_and_normalize_script_reference_audio(script, novel_dir)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    _save_script(novel_id, chapter_num, script)
+    return {
+        "status": "ok",
+        "script": script.to_dict(),
     }
 
 
@@ -346,6 +440,7 @@ def render_chapter_audio_drama(
     """根据已有或前端编辑后的台本合成多角色广播剧 MP3。"""
     _validate_chapter_num(chapter_num)
     novel_data = _load_novel_json(novel_id)
+    novel_dir = _novel_dir(novel_id)
 
     if req.script is not None:
         script_payload = dict(req.script)
@@ -353,19 +448,29 @@ def render_chapter_audio_drama(
         script_payload.setdefault("chapter_number", chapter_num)
         script = AudioDramaScript.from_dict(script_payload)
         script = _apply_custom_cast(script, req.custom_cast)
+        try:
+            _validate_and_normalize_script_reference_audio(script, novel_dir)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        _bind_character_reference_audio(script, novel_dir)
         _save_script(novel_id, chapter_num, script)
     else:
         saved = _load_saved_script(novel_id, chapter_num)
         if saved is not None:
             script = AudioDramaScript.from_dict(saved)
+            try:
+                _validate_and_normalize_script_reference_audio(script, novel_dir)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
             if req.custom_cast:
                 script = _apply_custom_cast(script, req.custom_cast)
-                _save_script(novel_id, chapter_num, script)
+            _bind_character_reference_audio(script, novel_dir)
+            _save_script(novel_id, chapter_num, script)
         else:
             chapter_text, chapter_title = _load_chapter_content(novel_id, chapter_num)
             characters = novel_data.get("characters") or []
             gate = _try_load_decision_gate()
-            global_voices = get_global_voice_map(_novel_dir(novel_id))
+            global_voices = get_global_voice_map(novel_dir)
             merged_cast = {**global_voices, **(req.custom_cast or {})}
             script = parse_chapter_to_script(
                 chapter_text=chapter_text,
@@ -376,6 +481,7 @@ def render_chapter_audio_drama(
                 decision_gate=gate,
                 custom_cast=merged_cast or None,
             )
+            _bind_character_reference_audio(script, novel_dir)
             _save_script(novel_id, chapter_num, script)
 
     if not script.lines:
@@ -388,9 +494,10 @@ def render_chapter_audio_drama(
 
     out_mp3 = _audio_path(novel_id, chapter_num)
     try:
-        render_info = render_audio_drama(
+        render_info = _call_render_audio_drama(
             script,
             out_mp3,
+            novel_dir=novel_dir,
             bgm_path=str(safe_bgm) if safe_bgm is not None else None,
             bgm_volume=req.bgm_volume,
         )
@@ -621,14 +728,19 @@ def batch_render_audio_drama(
                     decision_gate=gate,
                     custom_cast=global_voices or None,
                 )
+                _bind_character_reference_audio(script, novel_path)
                 _save_script_to_dir(novel_path, ch_num, script)
+            else:
+                _validate_and_normalize_script_reference_audio(script, novel_path)
+                _bind_character_reference_audio(script, novel_path)
 
             if not script.lines:
                 raise ValueError(f"第 {ch_num} 章台本中没有任何有效台词")
 
-            info = render_audio_drama(
+            info = _call_render_audio_drama(
                 script,
                 out_mp3,
+                novel_dir=novel_path,
                 bgm_path=safe_bgm_str,
                 bgm_volume=bgm_volume,
                 tts_fn=tts_fn,

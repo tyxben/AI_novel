@@ -118,6 +118,8 @@ export interface InlineRewriteResult {
   generation_mode: "llm" | "offline_rule" | string;
   diff_stats: InlineRewriteDiffStats;
   notice?: string;
+  truncated?: boolean;
+  finish_reason?: string | null;
 }
 
 export interface StreamInlineRewriteCallbacks {
@@ -192,6 +194,33 @@ export function getStoredApiKeysHeader(): Record<string, string> {
   return apiKeys ? { "X-Api-Keys": apiKeys } : {};
 }
 
+function formatErrorDetail(errBody: any, fallback: string): string {
+  if (typeof errBody?.detail === "string" && errBody.detail.trim()) {
+    return errBody.detail;
+  }
+  if (Array.isArray(errBody?.detail) && errBody.detail.length > 0) {
+    return errBody.detail
+      .map((item: any) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          return item.msg || JSON.stringify(item);
+        }
+        return String(item);
+      })
+      .join("；");
+  }
+  if (errBody?.detail != null) {
+    return JSON.stringify(errBody.detail);
+  }
+  if (typeof errBody?.message === "string" && errBody.message.trim()) {
+    return errBody.message;
+  }
+  if (typeof errBody?.error === "string" && errBody.error.trim()) {
+    return errBody.error;
+  }
+  return fallback;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const apiKeys = getStoredApiKeys();
   const extraHeaders: Record<string, string> = {};
@@ -217,10 +246,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!response.ok) {
-    let detail = response.statusText;
+    let detail = response.statusText || `HTTP ${response.status}`;
     try {
-      const body = await response.json();
-      if (body?.detail) detail = body.detail;
+      const errBody = await response.json();
+      detail = formatErrorDetail(errBody, detail);
     } catch {
       // ignore parse errors
     }
@@ -261,12 +290,10 @@ async function requestFormData<T>(
   }
 
   if (!response.ok) {
-    let detail = response.statusText;
+    let detail = response.statusText || `HTTP ${response.status}`;
     try {
-      const body = await response.json();
-      if (typeof body?.detail === "string") detail = body.detail;
-      else if (body?.detail) detail = JSON.stringify(body.detail);
-      else if (typeof body?.message === "string") detail = body.message;
+      const errBody = await response.json();
+      detail = formatErrorDetail(errBody, detail);
     } catch {
       // ignore parse errors
     }
@@ -439,13 +466,10 @@ export async function streamInlineRewrite(
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
-  let accumulated = "";
   const streamState: {
-    lastMeta: InlineRewriteMetaEvent | null;
     doneReceived: boolean;
     errorReceived: boolean;
   } = {
-    lastMeta: null,
     doneReceived: false,
     errorReceived: false,
   };
@@ -476,7 +500,6 @@ export async function streamInlineRewrite(
       parsed = JSON.parse(rawData);
     } catch {
       if (eventType === "chunk") {
-        accumulated += rawData;
         onChunk(rawData);
       } else if (eventType === "error") {
         streamState.errorReceived = true;
@@ -491,17 +514,20 @@ export async function streamInlineRewrite(
         mode_label: parsed?.mode_label ?? "",
         generation_mode: parsed?.generation_mode ?? "llm",
       };
-      streamState.lastMeta = meta;
       onMeta?.(meta);
     } else if (eventType === "chunk") {
       const delta = typeof parsed?.delta === "string" ? parsed.delta : "";
       if (delta) {
-        accumulated += delta;
         onChunk(delta);
       }
     } else if (eventType === "done") {
-      streamState.doneReceived = true;
-      onDone(parsed as InlineRewriteResult);
+      if (typeof parsed?.rewritten_text === "string") {
+        streamState.doneReceived = true;
+        onDone(parsed as InlineRewriteResult);
+      } else {
+        streamState.errorReceived = true;
+        onError("流式输出意外中断（未收到完成信号），请点击重试");
+      }
     } else if (eventType === "error") {
       streamState.errorReceived = true;
       const errMsg = parsed?.error ?? parsed?.message ?? parsed?.detail;
@@ -513,7 +539,6 @@ export async function streamInlineRewrite(
             : "局部精修失败，请重试。"
       );
     } else if (typeof parsed?.delta === "string") {
-      accumulated += parsed.delta;
       onChunk(parsed.delta);
     } else if (typeof parsed?.rewritten_text === "string") {
       streamState.doneReceived = true;
@@ -571,26 +596,8 @@ export async function streamInlineRewrite(
 
   if (signal?.aborted || streamState.doneReceived || streamState.errorReceived) return;
 
-  if (accumulated.trim().length > 0) {
-    const originalChars = body.selected_text.length;
-    const rewrittenChars = accumulated.length;
-    const meta = streamState.lastMeta;
-    onDone({
-      status: "ok",
-      mode: meta?.mode ?? body.mode,
-      mode_label: meta?.mode_label ?? "",
-      original_text: body.selected_text,
-      rewritten_text: accumulated,
-      generation_mode: meta?.generation_mode ?? "llm",
-      diff_stats: {
-        original_chars: originalChars,
-        rewritten_chars: rewrittenChars,
-        delta_chars: rewrittenChars - originalChars,
-      },
-    });
-  } else {
-    await runSyncFallback();
-  }
+  // Never synthesize a fake "ok" result when the SSE stream ends without a valid `event: done` frame
+  onError("流式输出意外中断（未收到完成信号），请点击重试");
 }
 
 export const api = {
@@ -701,10 +708,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify(params),
     }),
-  rewriteAffected: (id: string, impact: any) =>
-    request<any>(`/api/novels/${id}/settings/rewrite-affected`, {
+  rewriteAffected: (id: string, payload: any) =>
+    request<{ task_id: string }>(`/api/novels/${id}/settings/rewrite-affected`, {
       method: "POST",
-      body: JSON.stringify(impact),
+      body: JSON.stringify(
+        payload && typeof payload === "object" && "impact" in payload
+          ? payload
+          : { impact: payload }
+      ),
     }),
   getPolishDiff: (id: string, chNum: number) =>
     request<any>(`/api/novels/${id}/chapters/${chNum}/polish-diff`),
@@ -756,8 +767,22 @@ export const api = {
   },
   addNarrativeDebt: (id: string, data: { description: string; source_chapter: number; debt_type: string }) =>
     request<any>(`/api/novels/${id}/narrative/debts`, { method: "POST", body: JSON.stringify(data) }),
-  fulfillDebt: (id: string, debtId: string) =>
-    request<any>(`/api/novels/${id}/narrative/debts/${debtId}/fulfill`, { method: "POST" }),
+  fulfillDebt: (
+    novelId: string,
+    debtId: string,
+    chapterNumber: number = 1,
+    note?: string
+  ) =>
+    request<any>(
+      `/api/novels/${encodeURIComponent(novelId)}/narrative/debts/${encodeURIComponent(debtId)}/fulfill`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          chapter_number: Math.max(1, Number(chapterNumber) || 1),
+          ...(note ? { note } : {}),
+        }),
+      }
+    ),
   reconcileNovelDebts: (novelId: string, useDecisionGate = false) =>
     request<ReconcileDebtsResponse>(
       `/api/novels/${encodeURIComponent(novelId)}/narrative/reconcile-debts`,

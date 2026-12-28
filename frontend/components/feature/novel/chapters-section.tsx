@@ -390,6 +390,7 @@ export function ChaptersSection({
   const [searchQuery, setSearchQuery] = useState("");
   const [filterStatus, setFilterStatus] = useState<FilterStatus>("all");
   const [fontSize, setFontSize] = useState<ReaderFontSize>("md");
+  const [isDirtyEdit, setIsDirtyEdit] = useState(false);
 
   // Collapsible batch publish controls
   const [showBatchPublish, setShowBatchPublish] = useState(false);
@@ -432,6 +433,22 @@ export function ChaptersSection({
     selectedIndex >= 0 && selectedIndex < chapters.length - 1
       ? chapters[selectedIndex + 1]
       : null;
+
+  const handleRequestSelectChapter = useCallback(
+    (nextChapterNum: number) => {
+      if (nextChapterNum === selectedChapter?.chapter_number) return;
+      if (
+        isDirtyEdit &&
+        !window.confirm(
+          "当前章节有未保存修改，切换章节将丢失未保存内容，确定切换？"
+        )
+      ) {
+        return;
+      }
+      setSelectedChapterNum(nextChapterNum);
+    },
+    [isDirtyEdit, selectedChapter?.chapter_number]
+  );
 
   const handleTogglePublish = (ch: any) => {
     publishMut.mutate({
@@ -617,7 +634,7 @@ export function ChaptersSection({
                 <button
                   key={ch.chapter_number}
                   type="button"
-                  onClick={() => setSelectedChapterNum(ch.chapter_number)}
+                  onClick={() => handleRequestSelectChapter(ch.chapter_number)}
                   className={`group flex w-full items-start gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition ${
                     isSelected
                       ? "bg-accent/10 border-accent/30 text-accent"
@@ -682,7 +699,8 @@ export function ChaptersSection({
           onOpenStoryboard={onOpenStoryboard}
           prevChapter={prevChapter}
           nextChapter={nextChapter}
-          onSelectChapter={(num) => setSelectedChapterNum(num)}
+          onSelectChapter={handleRequestSelectChapter}
+          onDirtyChange={setIsDirtyEdit}
         />
       )}
     </div>
@@ -704,6 +722,7 @@ export function ChapterEditor({
   prevChapter,
   nextChapter,
   onSelectChapter,
+  onDirtyChange,
 }: {
   novelId: string;
   chapterNum: number;
@@ -718,6 +737,7 @@ export function ChapterEditor({
   prevChapter?: any | null;
   nextChapter?: any | null;
   onSelectChapter?: (chapterNum: number) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { data, isLoading, isError, error } = useChapter(novelId, chapterNum);
   const saveMut = useSaveChapter(novelId);
@@ -820,6 +840,30 @@ export function ChapterEditor({
       setEditText(data.text);
     }
   }, [data?.text, editing]);
+
+  const isDirtyEdit = Boolean(editing && data && editText !== data.text);
+
+  useEffect(() => {
+    onDirtyChange?.(isDirtyEdit);
+  }, [isDirtyEdit, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  useEffect(() => {
+    if (!isDirtyEdit) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
+  }, [isDirtyEdit]);
 
   const handleStartEdit = () => {
     setEditText(data?.text ?? "");
@@ -1083,7 +1127,14 @@ export function ChapterEditor({
   );
 
   const handleApplyInlineRewrite = useCallback(() => {
-    if (!rewriteResult || !rewriteTarget || saveMut.isPending) return;
+    if (
+      !rewriteResult ||
+      !rewriteTarget ||
+      saveMut.isPending ||
+      rewriteResult.truncated
+    ) {
+      return;
+    }
     const baseText = editing ? editText : data?.text ?? "";
     if (!baseText) return;
 
@@ -1155,7 +1206,7 @@ export function ChapterEditor({
   ]);
 
   const handleUndoInlineRewrite = useCallback(() => {
-    if (undoHistory.length === 0 || saveMut.isPending) return;
+    if (undoHistory.length === 0 || saveMut.isPending || isDirtyEdit) return;
     const previousText = undoHistory[undoHistory.length - 1];
     const targetChapterNum = chapterNum;
     saveMut.mutate(
@@ -1176,7 +1227,7 @@ export function ChapterEditor({
         },
       }
     );
-  }, [undoHistory, saveMut, chapterNum]);
+  }, [undoHistory, saveMut, chapterNum, isDirtyEdit]);
 
   const diffPreview = useMemo(() => {
     if (rewriteStatus !== "done" || !rewriteResult) return null;
@@ -1304,10 +1355,14 @@ export function ChapterEditor({
           {undoHistory.length > 0 && (
             <button
               type="button"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
               onClick={handleUndoInlineRewrite}
-              disabled={saveMut.isPending}
-              title={`撤销上次精修（可撤销 ${undoHistory.length} 步）`}
+              disabled={saveMut.isPending || isDirtyEdit}
+              title={
+                isDirtyEdit
+                  ? "请先保存或取消当前未保存正文修改后再撤销精修"
+                  : `撤销上次精修（可撤销 ${undoHistory.length} 步）`
+              }
             >
               {saveMut.isPending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1770,6 +1825,15 @@ export function ChapterEditor({
                 {/* Completed Red / Green Diff Comparison */}
                 {rewriteStatus === "done" && rewriteResult && diffPreview && (
                   <>
+                    {rewriteResult.truncated && (
+                      <div className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs font-medium text-amber-900">
+                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                        <span>
+                          本次生成触发最大长度截断，已禁止一键替换以防丢失正文，请缩小划选范围或重试
+                        </span>
+                      </div>
+                    )}
+
                     {rewriteResult.notice && (
                       <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-800">
                         {rewriteResult.notice}
@@ -1843,8 +1907,13 @@ export function ChapterEditor({
                       <button
                         type="button"
                         onClick={handleApplyInlineRewrite}
-                        disabled={saveMut.isPending}
-                        className={btnPrimary + " py-2 px-4 text-xs"}
+                        disabled={saveMut.isPending || Boolean(rewriteResult.truncated)}
+                        title={
+                          rewriteResult.truncated
+                            ? "本次生成触发最大长度截断，已禁止一键替换"
+                            : undefined
+                        }
+                        className={btnPrimary + " py-2 px-4 text-xs disabled:cursor-not-allowed"}
                       >
                         {saveMut.isPending ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />

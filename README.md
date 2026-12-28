@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v4.9-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v4.10-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -37,7 +37,12 @@
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
 
-### 划词 AI 局部流式精修 & 叙事债自动核销闭环（v4.9） `NEW`
+### 双引擎深度审计与安全/稳定性全面加固（v4.10） `NEW`
+- **数据安全与防丢防线（`novel_routes.py` + `file_manager.py` + `unit_of_work.py` + `settings/page.tsx`）** — 修复 Web 设定页保存误删 `outline.template/acts/volumes` 与 `world_setting.factions`（改为完整回传 + 顶层合并 + `FileManager.update_novel_atomic` 并发锁原子落盘）；修复 React 19 StrictMode 下 `/settings` 初次挂载清空 `localStorage` API Key 的 P0 缺陷；新增章节编辑态切章与关闭页面未保存保护
+- **凭据与路径安全沙箱（`settings_routes.py` + `custom_voice_provider.py` + `audio_drama_routes.py` + `audio_drama.py`）** — 自定义克隆 TTS 绑定 `api_key_origin`，更换 `base_url` 自动清空旧密钥并拒绝跨源携带鉴权头，强制 50 MB 体积上限与音频魔数校验；广播剧 `reference_audio` 严格限制于当前小说项目目录内，杜绝越权读取本机文件；Gemini 验 key 改走 `x-goog-api-key` 请求头
+- **任务取消、I2V 预算熔断与叙事债高精度核销（`task_queue/` + `storyboard_renderer.py` + `debt_reconciler.py` + `inline_rewriter.py` + `generation_runner.py`）** — 排队任务 `claim_pending_task` 原子抢占 + 取消 Future + 终态不可覆盖，渲染回调透传 `TaskCancelled`；I2V 去除运行异常隐式二次重提，提交前预占配额/预算并逐镜即时落盘缓存键；词法核销收紧同分句共现、过滤未来态计划词与角色名误触发，自动核销绝不误删 `long_tail_payoff`；划词精修流式中断或超长截断自动拦截采纳，全站补齐「兑现债务 / 影响分析 / 重写受影响章节 / 生成规划」前后端 422 契约对齐
+
+### 划词 AI 局部流式精修 & 叙事债自动核销闭环（v4.9）
 - **双栏编辑器「划词 AI 伴写」（`inline_rewriter.py` + `POST .../inline-rewrite/stream` + `chapters-section.tsx`）** — 阅读与编辑双模式选中任意段落（或一键选中首段）即可唤出 5 模式精修条（去 AI 味 / 扩写画面 / 加强冲突 / 改为对话 / 自定义指令），SSE 实时逐字吐字预览 + LCS 行内红绿 Diff 对比 + 一键「采纳并保存」与按章撤销栈（无 API Key 时自动走本地去 AI 味规则润色）
 - **叙事债自动核销引擎（`debt_reconciler.py` + `state_writeback.py` + `POST .../narrative/reconcile-debts`）** — 写完每章自动执行三步核销（重复债归一化去重 + 可选 `d1-2B` 零 Token 并发核验 + 中文完结信号词法核销与短期 `must_pay_next` 跨 5 章自然归档，绝不误删 `long_tail_payoff` 长线伏笔），并在「主编体检」「叙事控制」提供一键智能核销入口
 

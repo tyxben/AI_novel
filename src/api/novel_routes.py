@@ -9,9 +9,16 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from src.api.helpers import validate_id, get_workspace, submit_to_queue, extract_api_keys, get_task_db
+from src.api.helpers import (
+    extract_api_keys,
+    get_task_db,
+    get_workspace,
+    request_api_keys,
+    submit_to_queue,
+    validate_id,
+)
 
 log = logging.getLogger("api.novel")
 
@@ -38,8 +45,13 @@ class NovelGenerateRequest(BaseModel):
     start_chapter: Optional[int] = None
     end_chapter: Optional[int] = None
     batch_size: Optional[int] = None
+    num_chapters: Optional[int] = None
     target_total: Optional[int] = None
+    target_total_chapters: Optional[int] = None
     silent: bool = False
+
+
+GenerateChaptersRequest = NovelGenerateRequest
 
 
 class NovelPolishRequest(BaseModel):
@@ -61,7 +73,13 @@ class FeedbackApplyRequest(BaseModel):
 class NovelPlanRequest(BaseModel):
     start_chapter: Optional[int] = None
     end_chapter: Optional[int] = None
-    num_chapters: int = 4  # Default: plan 4 chapters ahead
+    num_chapters: Optional[int] = None
+    batch_size: Optional[int] = None
+    target_total: Optional[int] = None
+    target_total_chapters: Optional[int] = None
+
+
+PlanChaptersRequest = NovelPlanRequest
 
 
 class NovelEditRequest(BaseModel):
@@ -120,12 +138,28 @@ class SettingsSaveRequest(BaseModel):
 
 
 class SettingImpactRequest(BaseModel):
-    modified_field: str = Field(..., description="world_setting | characters | outline")
+    modified_field: Optional[str] = Field(
+        default=None, description="world_setting | characters | outline"
+    )
+    setting_type: Optional[str] = Field(
+        default=None, description="Alias for modified_field"
+    )
     new_value: Any = Field(..., description="New value for the modified field")
 
 
+AnalyzeImpactRequest = SettingImpactRequest
+
+
 class RewriteAffectedRequest(BaseModel):
-    impact: dict = Field(..., description="Impact analysis result from analyze-impact")
+    model_config = ConfigDict(extra="allow")
+
+    impact: Optional[dict[str, Any]] = Field(
+        default=None, description="Impact analysis result from analyze-impact"
+    )
+    affected_chapters: Optional[list[int]] = None
+    conflicts: Optional[list[dict[str, Any]]] = None
+    severity: Optional[str] = None
+    summary: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -151,10 +185,21 @@ def _project_path(novel_id: str) -> str:
     return str(_novels_dir() / novel_id)
 
 
+def _ensure_novel_exists(novel_id: str) -> Path:
+    """Validate novel_id and ensure ``novel.json`` exists, raising HTTP 404 otherwise."""
+    validate_id(novel_id)
+    novel_dir = _novels_dir() / novel_id
+    if not (novel_dir / "novel.json").is_file():
+        raise HTTPException(404, f"Novel not found: {novel_id}")
+    return novel_dir
+
+
 def _get_structured_db(novel_id: str):
-    """Return a StructuredDB instance for the given novel."""
+    """Return a StructuredDB instance for an existing novel (404 if missing)."""
     import os
     from src.novel.storage.structured_db import StructuredDB
+
+    _ensure_novel_exists(novel_id)
     project_path = _project_path(novel_id)
     db_path = os.path.join(project_path, "memory.db")
     return StructuredDB(db_path)
@@ -297,14 +342,22 @@ def generate_chapters(novel_id: str, req: NovelGenerateRequest, request: Request
         "project_path": _project_path(novel_id),
         "silent": req.silent,
     }
+    effective_batch = (
+        req.batch_size if req.batch_size is not None else req.num_chapters
+    )
+    effective_target_total = (
+        req.target_total
+        if req.target_total is not None
+        else req.target_total_chapters
+    )
     if req.start_chapter is not None:
         params["start_chapter"] = req.start_chapter
     if req.end_chapter is not None:
         params["end_chapter"] = req.end_chapter
-    if req.batch_size is not None:
-        params["batch_size"] = req.batch_size
-    if req.target_total is not None:
-        params["target_total"] = req.target_total
+    if effective_batch is not None:
+        params["batch_size"] = effective_batch
+    if effective_target_total is not None:
+        params["target_total"] = effective_target_total
 
     task_id = submit_to_queue("novel_generate", params, keys=keys)
     return {"task_id": task_id}
@@ -321,12 +374,24 @@ def plan_chapters(novel_id: str, req: NovelPlanRequest, request: Request):
         "workspace": get_workspace(),
         "project_path": _project_path(novel_id),
     }
+    effective_num_chapters = (
+        req.num_chapters
+        if req.num_chapters is not None
+        else (req.batch_size if req.batch_size is not None else 4)
+    )
+    effective_target_total = (
+        req.target_total
+        if req.target_total is not None
+        else req.target_total_chapters
+    )
     if req.start_chapter is not None:
         params["start_chapter"] = req.start_chapter
     if req.end_chapter is not None:
         params["end_chapter"] = req.end_chapter
-    if req.num_chapters:
-        params["num_chapters"] = req.num_chapters
+    if effective_num_chapters:
+        params["num_chapters"] = effective_num_chapters
+    if effective_target_total is not None:
+        params["target_total"] = effective_target_total
 
     task_id = submit_to_queue("novel_plan", params, keys=keys)
     return {"task_id": task_id}
@@ -401,7 +466,7 @@ def apply_feedback(novel_id: str, req: FeedbackApplyRequest, request: Request):
 
 
 @router.post("/{novel_id}/edit")
-def edit_novel(novel_id: str, req: NovelEditRequest):
+def edit_novel(novel_id: str, req: NovelEditRequest, request: Request):
     """AI edit settings. Runs synchronously, returns result."""
     validate_id(novel_id)
     _load_novel_json(novel_id)
@@ -411,12 +476,13 @@ def edit_novel(novel_id: str, req: NovelEditRequest):
 
     from src.novel.services.edit_service import NovelEditService
 
-    svc = NovelEditService(workspace=get_workspace())
-    result = svc.edit(
-        project_path=_project_path(novel_id),
-        instruction=req.instruction.strip(),
-        effective_from_chapter=req.effective_from_chapter,
-    )
+    with request_api_keys(request):
+        svc = NovelEditService(workspace=get_workspace())
+        result = svc.edit(
+            project_path=_project_path(novel_id),
+            instruction=req.instruction.strip(),
+            effective_from_chapter=req.effective_from_chapter,
+        )
 
     if result.status == "failed":
         raise HTTPException(500, result.error or "Edit failed")
@@ -471,29 +537,24 @@ def resize_novel(novel_id: str, req: NovelResizeRequest, request: Request):
 @router.post("/{novel_id}/chapters/publish")
 def publish_chapters(novel_id: str, req: ChapterPublishRequest):
     """Mark chapters as published or unpublished."""
-    validate_id(novel_id)
-    novel_dir = _novels_dir() / novel_id
-    if not (novel_dir / "novel.json").exists():
-        raise HTTPException(404, f"Novel not found: {novel_id}")
+    _ensure_novel_exists(novel_id)
 
-    # Load novel.json and update published list
-    data = _load_novel_json(novel_id)
-    published_set = set(data.get("published_chapters", []))
+    from src.novel.storage.file_manager import FileManager
 
-    for ch in req.chapters:
-        if req.published:
-            published_set.add(ch)
-        else:
-            published_set.discard(ch)
+    fm = FileManager(get_workspace())
 
-    data["published_chapters"] = sorted(published_set)
+    def _mutate(data: dict[str, Any]) -> dict[str, Any]:
+        published_set = set(data.get("published_chapters", []))
+        for ch in req.chapters:
+            if req.published:
+                published_set.add(ch)
+            else:
+                published_set.discard(ch)
+        data["published_chapters"] = sorted(published_set)
+        return data
 
-    # Save
-    path = _novels_dir() / novel_id / "novel.json"
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-    return {"published_chapters": data["published_chapters"]}
+    updated = fm.update_novel_atomic(novel_id, _mutate)
+    return {"published_chapters": updated["published_chapters"]}
 
 
 # ---------------------------------------------------------------------------
@@ -503,7 +564,7 @@ def publish_chapters(novel_id: str, req: ChapterPublishRequest):
 @router.get("/{novel_id}/conversations")
 def list_conversations(novel_id: str):
     """List all chat conversations for a novel."""
-    validate_id(novel_id)
+    _ensure_novel_exists(novel_id)
     with _get_structured_db(novel_id) as db:
         return db.list_conversations(novel_id)
 
@@ -511,7 +572,7 @@ def list_conversations(novel_id: str):
 @router.post("/{novel_id}/conversations", status_code=201)
 def create_conversation(novel_id: str, req: CreateConversationRequest):
     """Create a new chat conversation."""
-    validate_id(novel_id)
+    _ensure_novel_exists(novel_id)
     with _get_structured_db(novel_id) as db:
         return db.create_conversation(novel_id, title=req.title)
 
@@ -519,7 +580,7 @@ def create_conversation(novel_id: str, req: CreateConversationRequest):
 @router.get("/{novel_id}/conversations/{session_id}/messages")
 def get_conversation_messages(novel_id: str, session_id: str):
     """Get all messages in a conversation."""
-    validate_id(novel_id)
+    _ensure_novel_exists(novel_id)
     with _get_structured_db(novel_id) as db:
         return db.get_conversation_messages(session_id)
 
@@ -527,7 +588,7 @@ def get_conversation_messages(novel_id: str, session_id: str):
 @router.delete("/{novel_id}/conversations/{session_id}")
 def delete_conversation(novel_id: str, session_id: str):
     """Delete a conversation and its messages."""
-    validate_id(novel_id)
+    _ensure_novel_exists(novel_id)
     with _get_structured_db(novel_id) as db:
         db.delete_conversation(session_id)
     return {"ok": True}
@@ -739,28 +800,36 @@ def update_chapter_metadata(novel_id: str, chapter_num: int, req: ChapterMetadat
     if not json_path.exists():
         raise HTTPException(404, f"Chapter {chapter_num} not found")
 
-    data = json.loads(json_path.read_text(encoding="utf-8"))
+    from src.novel.storage.file_manager import (
+        FileManager,
+        _atomic_write_json,
+        _get_novel_lock,
+    )
 
-    if req.title is not None:
-        data["title"] = req.title
+    with _get_novel_lock(novel_id):
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        if req.title is not None:
+            data["title"] = req.title
+        _atomic_write_json(json_path, data)
 
-    json_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Also atomically update outline in novel.json
+    if (novel_dir / "novel.json").is_file():
+        try:
+            fm = FileManager(get_workspace())
 
-    # Also update outline in novel.json
-    try:
-        novel_data = _load_novel_json(novel_id)
-        outline = novel_data.get("outline", {})
-        for ch in outline.get("chapters", []):
-            if ch.get("chapter_number") == chapter_num:
-                if req.title is not None:
-                    ch["title"] = req.title
-                break
-        novel_json_path = novel_dir / "novel.json"
-        novel_json_path.write_text(
-            json.dumps(novel_data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception:
-        pass
+            def _update_outline_title(novel_data: dict[str, Any]) -> dict[str, Any]:
+                outline = novel_data.get("outline")
+                if isinstance(outline, dict):
+                    for ch in outline.get("chapters") or []:
+                        if isinstance(ch, dict) and ch.get("chapter_number") == chapter_num:
+                            if req.title is not None:
+                                ch["title"] = req.title
+                            break
+                return novel_data
+
+            fm.update_novel_atomic(novel_id, _update_outline_title)
+        except Exception:
+            pass
 
     return {"success": True, "chapter_number": chapter_num, "title": req.title}
 
@@ -834,18 +903,19 @@ def save_chapter(novel_id: str, chapter_num: int, req: ChapterSaveRequest):
 # ---------------------------------------------------------------------------
 
 @router.post("/{novel_id}/chapters/{chapter_num}/proofread")
-def proofread_chapter(novel_id: str, chapter_num: int):
+def proofread_chapter(novel_id: str, chapter_num: int, request: Request):
     """AI proofread a chapter. Returns list of issues."""
     validate_id(novel_id)
     _load_novel_json(novel_id)
 
     from src.novel.pipeline import NovelPipeline
 
-    pipe = NovelPipeline(workspace=get_workspace())
-    try:
-        issues = pipe.proofread_chapter(_project_path(novel_id), chapter_num)
-    except Exception as exc:
-        raise HTTPException(500, f"Proofread failed: {exc}")
+    with request_api_keys(request):
+        pipe = NovelPipeline(workspace=get_workspace())
+        try:
+            issues = pipe.proofread_chapter(_project_path(novel_id), chapter_num)
+        except Exception as exc:
+            raise HTTPException(500, f"Proofread failed: {exc}")
 
     return {"issues": issues, "count": len(issues)}
 
@@ -963,7 +1033,6 @@ def inline_rewrite_chapter_passage(
         inline_rewrite_passage,
         validate_inline_rewrite_input,
     )
-    from src.utils.api_keys import clear_thread_keys, set_thread_keys
 
     novel_data, chapter_text = _load_chapter_for_inline_rewrite(novel_id, chapter_num)
 
@@ -972,10 +1041,7 @@ def inline_rewrite_chapter_passage(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    keys = extract_api_keys(request)
-    if keys:
-        set_thread_keys(keys)
-    try:
+    with request_api_keys(request):
         return inline_rewrite_passage(
             req.selected_text,
             mode=req.mode,
@@ -986,8 +1052,6 @@ def inline_rewrite_chapter_passage(
             genre=str(novel_data.get("genre") or ""),
             style_name=str(novel_data.get("style_name") or ""),
         )
-    finally:
-        clear_thread_keys()
 
 
 @router.post("/{novel_id}/chapters/{chapter_num}/inline-rewrite/stream")
@@ -1103,23 +1167,22 @@ async def stream_inline_rewrite_chapter_passage(
 
 @router.get("/{novel_id}/settings")
 def get_novel_settings(novel_id: str):
-    """Load all editable settings (world, characters, outline, main storyline)."""
+    """Load all editable settings (full world_setting, characters, and full outline)."""
     validate_id(novel_id)
     data = _load_novel_json(novel_id)
 
-    world_setting = data.get("world_setting", {})
-    characters = data.get("characters", [])
-    outline = data.get("outline", {})
-    main_storyline = outline.get("main_storyline", {})
-    outline_chapters = outline.get("chapters", [])
+    raw_ws = data.get("world_setting")
+    world_setting = dict(raw_ws) if isinstance(raw_ws, dict) else {}
+    characters = data.get("characters") or []
+    raw_outline = data.get("outline")
+    outline = dict(raw_outline) if isinstance(raw_outline, dict) else {}
+    outline.setdefault("main_storyline", {})
+    outline.setdefault("chapters", [])
 
     return {
         "world_setting": world_setting,
         "characters": characters,
-        "outline": {
-            "main_storyline": main_storyline,
-            "chapters": outline_chapters,
-        },
+        "outline": outline,
     }
 
 
@@ -1127,43 +1190,42 @@ def get_novel_settings(novel_id: str):
 def save_novel_settings(novel_id: str, req: SettingsSaveRequest):
     """Save settings changes (world_setting, characters, outline).
 
-    Only provided fields are updated; missing fields are left unchanged.
-    Creates a backup of novel.json before saving.
+    Top-level keys of ``world_setting`` and ``outline`` are merged with existing
+    data so fields not edited by the Web form (e.g. ``outline.template``,
+    ``outline.acts``, ``outline.volumes``, ``world_setting.factions``) are never lost.
+    Creates a locked backup and writes atomically via FileManager.
     """
-    validate_id(novel_id)
-    novel_dir = _novels_dir() / novel_id
-    novel_json_path = novel_dir / "novel.json"
-    if not novel_json_path.exists():
-        raise HTTPException(404, f"Novel not found: {novel_id}")
+    _ensure_novel_exists(novel_id)
 
     from datetime import datetime
+    from src.novel.storage.file_manager import FileManager
 
-    data = json.loads(novel_json_path.read_text(encoding="utf-8"))
+    fm = FileManager(get_workspace())
+    fm.save_backup(novel_id)
 
-    # Backup
-    backup_dir = novel_dir / "revisions"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    shutil.copy2(novel_json_path, backup_dir / f"novel_backup_{timestamp}.json")
+    updated_fields: list[str] = []
 
-    updated_fields = []
+    def _merge_settings(data: dict[str, Any]) -> dict[str, Any]:
+        if req.world_setting is not None:
+            existing_ws = data.get("world_setting")
+            base_ws = existing_ws if isinstance(existing_ws, dict) else {}
+            data["world_setting"] = {**base_ws, **req.world_setting}
+            updated_fields.append("world_setting")
 
-    if req.world_setting is not None:
-        data["world_setting"] = req.world_setting
-        updated_fields.append("world_setting")
+        if req.characters is not None:
+            data["characters"] = req.characters
+            updated_fields.append("characters")
 
-    if req.characters is not None:
-        data["characters"] = req.characters
-        updated_fields.append("characters")
+        if req.outline is not None:
+            existing_outline = data.get("outline")
+            base_outline = existing_outline if isinstance(existing_outline, dict) else {}
+            data["outline"] = {**base_outline, **req.outline}
+            updated_fields.append("outline")
 
-    if req.outline is not None:
-        data["outline"] = req.outline
-        updated_fields.append("outline")
+        data["updated_at"] = datetime.now().isoformat()
+        return data
 
-    data["updated_at"] = datetime.now().isoformat()
-    novel_json_path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    fm.update_novel_atomic(novel_id, _merge_settings)
 
     return {
         "saved": True,
@@ -1176,13 +1238,16 @@ def save_novel_settings(novel_id: str, req: SettingsSaveRequest):
 # ---------------------------------------------------------------------------
 
 @router.post("/{novel_id}/settings/analyze-impact")
-def analyze_setting_impact(novel_id: str, req: SettingImpactRequest):
+def analyze_setting_impact(
+    novel_id: str, req: SettingImpactRequest, request: Request
+):
     """Analyze impact of setting changes on existing chapters."""
     validate_id(novel_id)
     _load_novel_json(novel_id)
 
+    modified_field = (req.modified_field or req.setting_type or "").strip()
     valid_fields = ("world_setting", "characters", "outline")
-    if req.modified_field not in valid_fields:
+    if modified_field not in valid_fields:
         raise HTTPException(
             400, f"modified_field must be one of {valid_fields}"
         )
@@ -1191,13 +1256,14 @@ def analyze_setting_impact(novel_id: str, req: SettingImpactRequest):
 
     from src.novel.pipeline import NovelPipeline
 
-    pipe = NovelPipeline(workspace=get_workspace())
-    try:
-        impact = pipe.analyze_setting_impact(
-            _project_path(novel_id), req.modified_field, new_value_json
-        )
-    except Exception as exc:
-        raise HTTPException(500, f"Impact analysis failed: {exc}")
+    with request_api_keys(request):
+        pipe = NovelPipeline(workspace=get_workspace())
+        try:
+            impact = pipe.analyze_setting_impact(
+                _project_path(novel_id), modified_field, new_value_json
+            )
+        except Exception as exc:
+            raise HTTPException(500, f"Impact analysis failed: {exc}")
 
     if "error" in impact:
         raise HTTPException(500, impact["error"])
@@ -1213,14 +1279,25 @@ def rewrite_affected_chapters(
     validate_id(novel_id)
     _load_novel_json(novel_id)
 
-    affected = req.impact.get("affected_chapters", [])
+    if req.impact is not None:
+        impact_payload = dict(req.impact)
+    else:
+        raw_flat = req.model_dump(exclude_none=True)
+        raw_flat.pop("impact", None)
+        impact_payload = raw_flat
+
+    affected = impact_payload.get("affected_chapters") or []
     if not affected:
         raise HTTPException(400, "No affected chapters to rewrite")
 
-    keys = extract_api_keys(request)
-    task_id = submit_to_queue("novel_rewrite_affected", {
-        "workspace": get_workspace(),
-        "project_path": _project_path(novel_id),
-        "impact": req.impact,
-    }, keys=keys)
+    with request_api_keys(request) as keys:
+        task_id = submit_to_queue(
+            "novel_rewrite_affected",
+            {
+                "workspace": get_workspace(),
+                "project_path": _project_path(novel_id),
+                "impact": impact_payload,
+            },
+            keys=keys,
+        )
     return {"task_id": task_id}

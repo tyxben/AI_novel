@@ -41,11 +41,18 @@ def serve(api_port: int, frontend_port: int, no_frontend: bool):
     for port in [api_port] if no_frontend else [api_port, frontend_port]:
         try:
             result = subprocess.run(
-                ["lsof", "-ti", f":{port}"], capture_output=True, text=True
+                ["lsof", "-ti", f":{port}", "-sTCP:LISTEN"],
+                capture_output=True,
+                text=True,
             )
             if result.stdout.strip():
-                for pid in result.stdout.strip().split("\n"):
-                    os.kill(int(pid), signal.SIGTERM)
+                my_pid = os.getpid()
+                for raw_pid in result.stdout.strip().split("\n"):
+                    pid_str = raw_pid.strip()
+                    if pid_str.isdigit():
+                        pid_val = int(pid_str)
+                        if pid_val != my_pid:
+                            os.kill(pid_val, signal.SIGTERM)
                 time.sleep(0.5)
         except Exception:
             pass

@@ -19,6 +19,7 @@ from src.tts.custom_voice_provider import (
     SUPPORTED_CUSTOM_TTS_PROVIDERS,
     CustomVoiceProviderConfig,
     synthesize_with_custom_provider,
+    tts_origin_key,
     validate_tts_endpoint_url,
 )
 
@@ -92,10 +93,13 @@ _KEY_ENV_NAMES = {
 
 
 _SENSITIVE_KEYWORDS = ("KEY", "SECRET", "TOKEN", "PASSWORD")
+_NON_SENSITIVE_KEY_FIELDS = frozenset({"api_key_origin", "api_key_env"})
 
 
 def _is_sensitive_key(key: str) -> bool:
     """Return True if a config field name looks sensitive (api_key 等)。"""
+    if key.lower() in _NON_SENSITIVE_KEY_FIELDS:
+        return False
     return any(kw in key.upper() for kw in _SENSITIVE_KEYWORDS)
 
 
@@ -188,7 +192,7 @@ def _strip_masked_sensitive_values(values: dict) -> dict:
     return cleaned
 
 
-_LOCAL_ONLY_SECTIONS = frozenset({"decision_gate"})
+_LOCAL_ONLY_SECTIONS = frozenset({"decision_gate", "api_key_origin"})
 
 
 def _split_updates(values: dict) -> tuple[dict, dict]:
@@ -197,7 +201,7 @@ def _split_updates(values: dict) -> tuple[dict, dict]:
     local: dict = {}
     for k, v in values.items():
         if k in _LOCAL_ONLY_SECTIONS:
-            # 本机硬件/本地模型开关写入 gitignored 的 config.local.yaml，不污染 git 跟踪的 config.yaml
+            # 本机硬件/本地模型开关与凭据源元数据写入 gitignored 的 config.local.yaml，不污染 git 跟踪的 config.yaml
             local[k] = v
         elif isinstance(v, dict):
             sub_base, sub_local = _split_updates(v)
@@ -231,6 +235,11 @@ def _origin_key(url: str) -> tuple[str, str, int] | None:
         return (scheme, hostname, port)
     except ValueError:
         return None
+
+
+def _origin_key_str(url: str) -> str:
+    """Normalize an http(s) URL into ``scheme://host:port`` for persisted origin checks."""
+    return tts_origin_key(url)
 
 
 def _load_config() -> dict:
@@ -279,16 +288,48 @@ def update_settings(req: SettingsUpdateRequest):
     敏感字段（api_key 等）写入 gitignored 的 config.local.yaml，
     其余字段仍写入 config.yaml，避免密钥随 git 入库。
     """
-    updates = _strip_masked_sensitive_values(req.model_dump(exclude_none=True))
+    raw_dump = req.model_dump(exclude_none=True)
+    raw_tts = raw_dump.get("tts")
+    raw_cp = (
+        raw_tts.get("custom_provider")
+        if isinstance(raw_tts, dict) and isinstance(raw_tts.get("custom_provider"), dict)
+        else None
+    )
+    raw_api_key_val = (
+        raw_cp.get("api_key") if isinstance(raw_cp, dict) and "api_key" in raw_cp else None
+    )
+    has_fresh_cp_api_key = (
+        isinstance(raw_api_key_val, str)
+        and bool(raw_api_key_val.strip())
+        and "****" not in raw_api_key_val
+    )
+    explicitly_cleared_cp_key = (
+        isinstance(raw_api_key_val, str) and not raw_api_key_val.strip()
+    )
+
+    updates = _strip_masked_sensitive_values(raw_dump)
+
+    force_clear_cp_local_env = False
+    force_clear_cp_base_env = False
 
     tts_update = updates.get("tts")
     if isinstance(tts_update, dict) and isinstance(tts_update.get("custom_provider"), dict):
         incoming_cp = tts_update["custom_provider"]
+        existing_base_cfg = _read_yaml(_CONFIG_PATH)
+        existing_local_cfg = _read_yaml(_local_config_path())
         existing_cfg = _load_config()
         existing_cp = (existing_cfg.get("tts") or {}).get("custom_provider")
-        merged_cp: dict[str, Any] = (
-            copy.deepcopy(existing_cp) if isinstance(existing_cp, dict) else {}
+        existing_cp_dict = existing_cp if isinstance(existing_cp, dict) else {}
+        existing_base_cp = (existing_base_cfg.get("tts") or {}).get("custom_provider")
+        existing_base_cp_dict = (
+            existing_base_cp if isinstance(existing_base_cp, dict) else {}
         )
+        existing_local_cp = (existing_local_cfg.get("tts") or {}).get("custom_provider")
+        existing_local_cp_dict = (
+            existing_local_cp if isinstance(existing_local_cp, dict) else {}
+        )
+
+        merged_cp: dict[str, Any] = copy.deepcopy(existing_cp_dict)
         _deep_merge(merged_cp, incoming_cp)
 
         eff_provider = str(merged_cp.get("provider") or "").strip().lower()
@@ -318,7 +359,52 @@ def update_settings(req: SettingsUpdateRequest):
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
 
+        old_base_url = str(existing_cp_dict.get("base_url") or "").strip()
+        old_origin = _origin_key(old_base_url)
+        old_key_origin = _origin_key(
+            str(existing_cp_dict.get("api_key_origin") or "").strip()
+        )
+        base_url_provided = "base_url" in incoming_cp
+        eff_new_base_url = (
+            incoming_base_url if base_url_provided else old_base_url
+        )
+        new_origin = _origin_key(eff_new_base_url)
+        origin_changed = base_url_provided and (
+            new_origin != old_origin
+            or (old_key_origin is not None and new_origin != old_key_origin)
+        )
+        had_stored_creds = bool(
+            existing_cp_dict.get("api_key")
+            or existing_cp_dict.get("api_key_env")
+            or existing_cp_dict.get("api_key_origin")
+        )
+
+        if origin_changed and not has_fresh_cp_api_key:
+            # base_url 切换至不同 origin 且未显式提供新密钥：清空旧凭据防止跨源泄露
+            if old_origin is not None or old_key_origin is not None or had_stored_creds:
+                incoming_cp["api_key"] = ""
+                incoming_cp["api_key_origin"] = ""
+                force_clear_cp_local_env = True
+                if existing_base_cp_dict.get("api_key_env") or existing_base_cp_dict.get("api_key"):
+                    force_clear_cp_base_env = True
+        elif has_fresh_cp_api_key:
+            incoming_cp["api_key_origin"] = _origin_key_str(eff_new_base_url)
+            if origin_changed and "api_key_env" not in incoming_cp:
+                if existing_local_cp_dict.get("api_key_env"):
+                    force_clear_cp_local_env = True
+                if existing_base_cp_dict.get("api_key_env"):
+                    force_clear_cp_base_env = True
+        elif explicitly_cleared_cp_key:
+            incoming_cp["api_key_origin"] = ""
+
     base_updates, local_updates = _split_updates(updates)
+
+    if force_clear_cp_local_env:
+        local_cp = local_updates.setdefault("tts", {}).setdefault("custom_provider", {})
+        local_cp["api_key_env"] = ""
+    if force_clear_cp_base_env:
+        base_cp = base_updates.setdefault("tts", {}).setdefault("custom_provider", {})
+        base_cp["api_key_env"] = ""
 
     if base_updates:
         config = _read_yaml(_CONFIG_PATH)
@@ -361,7 +447,8 @@ def test_key(req: TestKeyRequest):
         elif provider == "gemini":
             import httpx
             r = httpx.get(
-                f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                headers={"x-goog-api-key": api_key},
                 timeout=10.0,
             )
             if r.status_code == 200:
@@ -472,12 +559,21 @@ def test_custom_tts(req: CustomTtsTestRequest):
             if isinstance(stored_cp, dict)
             else None
         )
+        stored_key_origin = (
+            _origin_key(str(stored_cp.get("api_key_origin") or ""))
+            if isinstance(stored_cp, dict)
+            else None
+        )
         target_origin = _origin_key(safe_url)
+        key_origin_matches = (
+            stored_key_origin is None or stored_key_origin == target_origin
+        )
         if (
             isinstance(stored_cp, dict)
             and target_origin is not None
             and stored_origin is not None
             and target_origin == stored_origin
+            and key_origin_matches
         ):
             api_key = str(stored_cp.get("api_key") or "").strip()
         else:

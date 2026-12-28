@@ -56,6 +56,13 @@ def generate_chapters(
     uow = ctx.get("uow")
     runtime = ctx.get("runtime")
     consecutive_failures = 0
+    failed_chapters: list[int] = []
+    initial_novel_data = fm.load_novel(novel_id) or {}
+    last_valid_chapter = int(
+        initial_novel_data.get("current_chapter")
+        or state.get("current_chapter")
+        or 0
+    )
 
     try:
         for ch_num in range(start_chapter, end_chapter + 1):
@@ -65,6 +72,7 @@ def generate_chapters(
                 ctx, ch_num, progress_callback
             )
             if ch_outline is None:
+                failed_chapters.append(ch_num)
                 continue
 
             # Run chapter conditional graph (通过 configurable 注入 ChapterRuntime)
@@ -87,6 +95,8 @@ def generate_chapters(
                     state[key] = value
             except Exception as exc:
                 log.error("第%d章生成失败: %s", ch_num, exc)
+                failed_chapters.append(ch_num)
+                state["current_chapter"] = last_valid_chapter
                 state.setdefault("errors", []).append(
                     {"agent": "pipeline", "message": f"第{ch_num}章生成失败: {exc}"}
                 )
@@ -109,7 +119,12 @@ def generate_chapters(
                 except Exception as exc:
                     log.warning("第%d章审稿分级处置失败 (非关键): %s", ch_num, exc)
 
+            prev_generated_count = len(chapters_generated)
             pipeline._postprocess_generated_chapter(ctx, ch_num, ch_outline)
+            if len(chapters_generated) > prev_generated_count:
+                last_valid_chapter = max(last_valid_chapter, ch_num)
+            else:
+                failed_chapters.append(ch_num)
 
             # Review pause
             if (
@@ -122,8 +137,23 @@ def generate_chapters(
                 # In CLI mode, the caller decides whether to pause
                 # For now, just log and continue
 
-        # Mark complete if all chapters done
-        if end_chapter >= total_chapters:
+        # Mark complete ONLY when actual non-empty written chapters cover total_chapters
+        # AND zero chapters failed or produced empty output in this run.
+        written_chapter_nums: set[int] = set()
+        try:
+            for disk_ch in fm.list_chapters(novel_id):
+                txt = fm.load_chapter_text(novel_id, disk_ch)
+                if txt and txt.strip():
+                    written_chapter_nums.add(disk_ch)
+        except Exception as exc:
+            log.debug("核验已落盘非空章节集合失败: %s", exc)
+
+        if (
+            total_chapters > 0
+            and end_chapter >= total_chapters
+            and not failed_chapters
+            and len(written_chapter_nums) >= total_chapters
+        ):
             novel_data = fm.load_novel(novel_id) or {}
             novel_data["status"] = "completed"
             fm.save_novel(novel_id, novel_data)
@@ -377,7 +407,7 @@ def postprocess_generated_chapter(
     ):
         log.error("第%d章文本包含原始工具调用JSON，跳过保存", ch_num)
         chapter_text = ""
-    if chapter_text:
+    if chapter_text and chapter_text.strip():
         # Get title: prefer revised outline title, fallback to extraction
         revised_outline = state.get("current_chapter_outline", ch_outline)
         _outline_for_title = (
@@ -763,7 +793,9 @@ def postprocess_generated_chapter(
             )
         else:
             novel_persist = fm.load_novel(novel_id) or {}
-            novel_persist["current_chapter"] = ch_num
+            novel_persist["current_chapter"] = max(
+                int(novel_persist.get("current_chapter") or 0), ch_num
+            )
             novel_persist["status"] = "generating"
             if state.get("characters"):
                 novel_persist["characters"] = state["characters"]
@@ -781,11 +813,17 @@ def postprocess_generated_chapter(
 
         chapters_generated.append(ch_num)
     else:
-        # 无正文产出时仅更新元数据状态
+        # 无正文产出时绝不推进 current_chapter，记录错误并维持 generating 状态
+        log.warning("第%d章未产出有效正文，跳过保存且不推进 current_chapter", ch_num)
+        state.setdefault("errors", []).append(
+            {"agent": "pipeline", "message": f"第{ch_num}章未产出有效正文，跳过保存"}
+        )
         novel_data = fm.load_novel(novel_id) or {}
-        novel_data["current_chapter"] = ch_num
-        novel_data["status"] = "generating"
-        fm.save_novel(novel_id, novel_data)
+        prev_cur = int(novel_data.get("current_chapter") or 0)
+        state["current_chapter"] = prev_cur
+        if novel_data.get("status") != "generating":
+            novel_data["status"] = "generating"
+            fm.save_novel(novel_id, novel_data)
 
     # Save checkpoint
     pipeline._save_checkpoint(novel_id, state)

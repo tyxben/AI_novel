@@ -14,12 +14,13 @@ log = logging.getLogger(__name__)
 
 # 允许通过 X-Api-Keys 头注入的 key 白名单（注入方式见 run_task：
 # 线程本地覆盖层 src.utils.api_keys，不写 os.environ）
-_ALLOWED_ENV_KEYS = frozenset({
+_FALLBACK_ALLOWED_API_KEY_ENVS: tuple[str, ...] = (
     "GEMINI_API_KEY",
     "DEEPSEEK_API_KEY",
     "OPENAI_API_KEY",
     "SILICONFLOW_API_KEY",
     "MOONSHOT_API_KEY",
+    "KIMI_CODING_API_KEY",
     "ZHIPU_API_KEY",
     "DASHSCOPE_API_KEY",
     "KLING_API_KEY",
@@ -27,7 +28,19 @@ _ALLOWED_ENV_KEYS = frozenset({
     "SEEDANCE_API_KEY",
     "MINIMAX_API_KEY",
     "TOGETHER_API_KEY",
-})
+)
+
+try:
+    from src.api.helpers import ALLOWED_API_KEY_ENVS as _HELPERS_ALLOWED_API_KEY_ENVS
+
+    _ALLOWED_API_KEY_ENVS: frozenset[str] = frozenset(_HELPERS_ALLOWED_API_KEY_ENVS) | {
+        "KIMI_CODING_API_KEY",
+    }
+except ImportError:
+    _ALLOWED_API_KEY_ENVS = frozenset(_FALLBACK_ALLOWED_API_KEY_ENVS)
+
+# 向后兼容别名（供历史测试与调用方引用）
+_ALLOWED_ENV_KEYS = _ALLOWED_API_KEY_ENVS
 
 
 class TaskCancelled(Exception):
@@ -38,19 +51,28 @@ def run_task(task_id: str, task_type: TaskType, params: dict, db: TaskDB):
     """Execute a task. Called in a thread by the server."""
     from src.utils.api_keys import set_thread_keys, clear_thread_keys
 
+    # 原子抢占 pending 状态：已被取消或已启动的任务绝不再执行 _dispatch
+    if hasattr(db, "claim_pending_task") and callable(db.claim_pending_task):
+        if not db.claim_pending_task(task_id):
+            log.info(
+                "Skipping task %s: unable to claim pending state (cancelled or already running)",
+                task_id,
+            )
+            return
+    else:
+        db.update_status(task_id, TaskStatus.running)
+
     keys = params.pop("_keys", {})
     # 不再写进程级 os.environ（并发任务的不同 key 会互相覆盖/串号）；
     # 改为线程本地覆盖层，各后端经 src.utils.api_keys.get_api_key 读取。
     task_keys: dict[str, str] = {}
     for k, v in keys.items():
-        if k not in _ALLOWED_ENV_KEYS:
+        if k not in _ALLOWED_API_KEY_ENVS:
             log.warning("忽略非白名单环境变量: %s", k)
             continue
         if v:
             task_keys[k] = v
     set_thread_keys(task_keys)
-
-    db.update_status(task_id, TaskStatus.running)
 
     def progress_cb(pct, msg=""):
         # Cooperative cancellation: check DB status

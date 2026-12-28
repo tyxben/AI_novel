@@ -387,14 +387,17 @@ class TestReconcileChapterDebts:
         assert res_distant["fulfilled"] == 0
         assert tracker._mem_store["d_long_tail_distant"]["status"] == "pending"
 
-        # Later occurrence in the chapter has un-negated "查清" within 120 chars
+        # Later occurrence in the chapter has un-negated "查清" in the same sentence
         chapter_nearby = (
             "开篇林砚回忆起十年前雾城沉船案，那时毫无头绪。"
             + filler
             + "密室对质结束，林砚终于查清了雾城沉船案的幕后真凶。"
         )
         res_nearby = reconcile_chapter_debts(
-            tracker, chapter_number=3, chapter_text=chapter_nearby
+            tracker,
+            chapter_number=3,
+            chapter_text=chapter_nearby,
+            allow_long_tail_heuristic=True,
         )
         assert res_nearby["fulfilled"] == 1
         assert tracker._mem_store["d_long_tail_distant"]["status"] == "fulfilled"
@@ -699,8 +702,10 @@ class TestInlineRewriterService:
         assert [e["data"]["delta"] for e in chunk_events] == ["断掉的前半句"]
         assert events[-1]["event"] == "done"
         done = events[-1]["data"]
-        assert done["generation_mode"] == "offline_rule"
-        assert done["notice"] == OFFLINE_FALLBACK_NOTICE
+        assert done["generation_mode"] == "offline_fallback"
+        assert "大模型调用失败" in done["notice"]
+        assert "network reset mid-stream" in done["notice"]
+        assert done["notice"] != OFFLINE_FALLBACK_NOTICE
         assert "断掉的前半句" not in done["rewritten_text"]
         assert "不是恐惧，而是" not in done["rewritten_text"]
 

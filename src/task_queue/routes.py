@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 from typing import Any, Callable
 
@@ -58,6 +59,8 @@ def register_task_routes(
     get_runner: Callable[[], Any] | None = None,
 ) -> None:
     """Register unified task queue CRUD + health endpoints on *app*."""
+    active_futures: dict[str, Any] = {}
+    futures_lock = threading.Lock()
 
     @app.post("/api/tasks", status_code=201, tags=["tasks"])
     def submit_task(req: SubmitRequest):
@@ -67,7 +70,20 @@ def register_task_routes(
         # Strip _keys from persisted params — only pass to worker in memory
         persist_params = {k: v for k, v in req.params.items() if k != "_keys"}
         task = db.create_task(req.task_type, persist_params)
-        executor.submit(runner, task.task_id, task.task_type, dict(req.params), db)
+        future = executor.submit(
+            runner, task.task_id, task.task_type, dict(req.params), db
+        )
+        if future is not None:
+            with futures_lock:
+                active_futures[task.task_id] = future
+            add_done = getattr(future, "add_done_callback", None)
+            if callable(add_done):
+                def _cleanup_future(done_fut: Any, tid: str = task.task_id) -> None:
+                    with futures_lock:
+                        if active_futures.get(tid) is done_fut:
+                            active_futures.pop(tid, None)
+
+                add_done(_cleanup_future)
         return {"task_id": task.task_id}
 
     @app.get("/api/tasks", tags=["tasks"])
@@ -175,6 +191,13 @@ def register_task_routes(
         if task.status in (TaskStatus.completed, TaskStatus.failed, TaskStatus.cancelled):
             return {"msg": "Task already finished"}
         db.update_status(task_id, TaskStatus.cancelled)
+        with futures_lock:
+            fut = active_futures.pop(task_id, None)
+        if fut is not None and callable(getattr(fut, "cancel", None)):
+            try:
+                fut.cancel()
+            except Exception as exc:
+                log.debug("Failed to cancel future for task %s: %s", task_id, exc)
         return {"msg": "Cancelled"}
 
     @app.delete("/api/tasks/{task_id}", status_code=204, tags=["tasks"])

@@ -1374,12 +1374,25 @@ def state_writeback_node(state: NovelState, config: Optional[RunnableConfig] = N
                 or changes.get("outline_summary")
                 or ""
             )
+            reconcile_char_names: set[str] = set()
+            for char_obj in characters:
+                cname = (
+                    char_obj.get("name", "")
+                    if isinstance(char_obj, dict)
+                    else getattr(char_obj, "name", "")
+                )
+                cname = str(cname or "").strip()
+                if len(cname) >= 2:
+                    reconcile_char_names.add(cname)
+
             reconcile_res = reconcile_chapter_debts(
                 obligation_tracker,
                 current_chapter,
                 chapter_text,
                 chapter_summary=reconcile_summary_text,
                 decision_gate=None,
+                character_names=reconcile_char_names,
+                allow_long_tail_heuristic=False,
             )
             reconciled_fulfilled = int(reconcile_res.get("fulfilled", 0))
             if reconciled_fulfilled:

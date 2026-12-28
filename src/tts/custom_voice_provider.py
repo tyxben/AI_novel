@@ -45,6 +45,9 @@ ALLOWED_VOICE_REF_EXTENSIONS: set[str] = {
     ".flac",
 }
 
+MAX_TTS_AUDIO_BYTES: int = 50 * 1024 * 1024
+MAX_REF_AUDIO_BYTES: int = 10 * 1024 * 1024
+
 _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {
         "169.254.169.254",
@@ -212,6 +215,114 @@ def normalize_tts_endpoint_url(url: str, provider: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
 
 
+def tts_origin_key(url: str) -> str:
+    """将 http(s) URL 规范化为 ``scheme://host:port`` 源标识字符串（用于凭据源隔离校验）。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            return ""
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not hostname:
+            return ""
+        port = parsed.port
+        if port is None:
+            port = 443 if scheme == "https" else 80
+        host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+        return f"{scheme}://{host_fmt}:{port}"
+    except ValueError:
+        return ""
+
+
+def _validate_standalone_reference_audio(raw_path: str | Path) -> Path:
+    """无 ``novel_dir`` 时的独立参考音频校验：拦截 ``..``、符号链接、非法扩展名与超大文件。"""
+    raw_str = str(raw_path).strip()
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError(f"非法的参考音频路径: {raw_path!r}")
+    raw_p = Path(raw_str)
+    if ".." in raw_p.parts:
+        raise ValueError(f"参考音频路径不允许包含 '..' 穿越段: {raw_path!r}")
+    cand = raw_p.expanduser()
+    if cand.is_symlink():
+        raise ValueError(f"参考音频路径不允许为符号链接: {raw_path!r}")
+    resolved = cand.resolve()
+    if resolved.suffix.lower() not in ALLOWED_VOICE_REF_EXTENSIONS:
+        raise ValueError(
+            f"不支持的参考音频格式 {resolved.suffix!r}，仅允许: "
+            f"{', '.join(sorted(ALLOWED_VOICE_REF_EXTENSIONS))}"
+        )
+    if not resolved.is_file():
+        raise FileNotFoundError(f"参考音频文件不存在: {raw_path!r}")
+    size = resolved.stat().st_size
+    if size <= 0:
+        raise ValueError(f"参考音频文件为空: {raw_path!r}")
+    if size > MAX_REF_AUDIO_BYTES:
+        raise ValueError(
+            f"参考音频文件过大（{size} 字节，上限 {MAX_REF_AUDIO_BYTES} 字节）: {raw_path!r}"
+        )
+    return resolved
+
+
+_NON_AUDIO_CONTENT_TYPES: tuple[str, ...] = (
+    "text/html",
+    "application/json",
+    "text/plain",
+    "application/xml",
+    "text/xml",
+)
+
+_NON_AUDIO_BODY_PREFIXES: tuple[bytes, ...] = (
+    b"<html",
+    b"<!doc",
+    b"<?xml",
+    b"<body",
+    b"<head",
+    b"{",
+    b"[",
+)
+
+
+def _is_valid_tts_audio_payload(
+    data: bytes,
+    content_type: str = "",
+) -> tuple[bool, str]:
+    """校验 TTS HTTP 响应体：限制最大体积、拦截 HTML/JSON 错误页并验证常见音频魔数。"""
+    if not data:
+        return False, "返回空音频数据"
+    if len(data) > MAX_TTS_AUDIO_BYTES:
+        return (
+            False,
+            f"音频响应体过大（{len(data)} 字节，超过上限 {MAX_TTS_AUDIO_BYTES} 字节）",
+        )
+
+    ct_clean = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct_clean and any(ct_clean.startswith(bad) for bad in _NON_AUDIO_CONTENT_TYPES):
+        return False, f"响应 Content-Type 为非音频类型 ({ct_clean})"
+
+    trimmed_head = data.lstrip()[:64].lower()
+    if any(trimmed_head.startswith(prefix) for prefix in _NON_AUDIO_BODY_PREFIXES):
+        return False, "响应内容疑似 HTML/JSON/XML 文本错误页，非有效音频数据"
+
+    # 校验常见音频容器/编码魔数（WAV / MP3 / AAC / OGG / FLAC / M4A / AIFF / WebM）
+    has_audio_magic = (
+        data.startswith(b"RIFF")
+        or data.startswith(b"ID3")
+        or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)
+        or data.startswith(b"OggS")
+        or data.startswith(b"fLaC")
+        or (len(data) >= 8 and data[4:8] == b"ftyp")
+        or data.startswith(b"FORM")
+        or data.startswith(b"\x1a\x45\xdf\xa3")
+    )
+    if has_audio_magic or ct_clean.startswith("audio/"):
+        return True, ""
+
+    return False, "响应数据未通过音频魔数校验，可能不是有效音频文件"
+
+
 def resolve_safe_reference_audio_path(
     raw_path: str | Path | None,
     novel_dir: Path,
@@ -280,6 +391,7 @@ class CustomVoiceProviderConfig:
     provider: str = "openai_compat"
     base_url: str = ""
     api_key: str = ""
+    api_key_origin: str = ""
     model: str = "tts-1"
     default_voice: str = ""
     timeout: float = 45.0
@@ -290,6 +402,7 @@ def load_configured_custom_tts() -> CustomVoiceProviderConfig | None:
     """从 ``config.yaml`` / ``config.local.yaml`` 读取 ``tts.custom_provider`` 配置。
 
     未配置、``enabled`` 为 False、协议不支持或缺少 ``base_url`` 时返回 ``None``。
+    若记录了 ``api_key_origin`` 且与当前 ``base_url`` 的源不一致，自动剥离密钥防止跨源泄露。
     """
     try:
         cfg = load_config()
@@ -320,9 +433,24 @@ def load_configured_custom_tts() -> CustomVoiceProviderConfig | None:
         log.warning("tts.custom_provider 已启用但缺少 base_url，自动回退默认 TTS")
         return None
 
-    api_key = str(cp.get("api_key") or "").strip()
-    if not api_key and cp.get("api_key_env"):
-        api_key = str(os.environ.get(str(cp["api_key_env"]).strip(), "") or "").strip()
+    api_key_origin = str(cp.get("api_key_origin") or "").strip()
+    cur_origin = tts_origin_key(base_url)
+    recorded_origin = tts_origin_key(api_key_origin) if api_key_origin else ""
+    origin_mismatch = bool(api_key_origin) and (
+        not cur_origin or recorded_origin != cur_origin
+    )
+
+    if origin_mismatch:
+        log.warning(
+            "tts.custom_provider api_key_origin (%r) 与当前 base_url 源 (%r) 不匹配，拒绝附加旧凭据",
+            api_key_origin,
+            cur_origin,
+        )
+        api_key = ""
+    else:
+        api_key = str(cp.get("api_key") or "").strip()
+        if not api_key and cp.get("api_key_env"):
+            api_key = str(os.environ.get(str(cp["api_key_env"]).strip(), "") or "").strip()
 
     try:
         timeout = max(1.0, float(cp.get("timeout", 45.0)))
@@ -339,6 +467,7 @@ def load_configured_custom_tts() -> CustomVoiceProviderConfig | None:
         provider=provider,
         base_url=base_url,
         api_key=api_key,
+        api_key_origin=api_key_origin,
         model=str(cp.get("model") or "tts-1").strip(),
         default_voice=str(cp.get("default_voice") or "").strip(),
         timeout=timeout,
@@ -378,13 +507,14 @@ def synthesize_with_custom_provider(
     config: CustomVoiceProviderConfig,
     voice: str = "",
     speed: float = 1.0,
-    reference_audio: Path | None = None,
+    reference_audio: Path | str | None = None,
     reference_text: str = "",
+    novel_dir: Path | None = None,
 ) -> bool:
     """调用外部 TTS / 零样本语音克隆服务合成音频，原子写入 ``output_path``。
 
     - 成功时记录 ``record_media_usage(category="tts", ...)`` 并返回 ``True``；
-    - 任何 URL 校验失败、网络异常、HTTP 错误或空响应均记录清晰 warning 并返回 ``False``。
+    - 任何 URL 校验失败、参考音频越权、凭据源不匹配、网络异常、HTTP 错误、超大响应或非音频内容均记录清晰 warning 并返回 ``False``。
     """
     clean_text = (text or "").strip()
     if not clean_text:
@@ -406,14 +536,44 @@ def synthesize_with_custom_provider(
     eff_voice = (voice or config.default_voice or "").strip()
     speed_float = max(0.25, min(4.0, float(speed or 1.0)))
     ref_path: Path | None = None
-    if reference_audio is not None:
-        cand_ref = Path(reference_audio)
-        if cand_ref.is_file() and cand_ref.suffix.lower() in ALLOWED_VOICE_REF_EXTENSIONS:
-            ref_path = cand_ref
+    if reference_audio is not None and str(reference_audio).strip():
+        try:
+            if novel_dir is not None:
+                resolved_ref = resolve_safe_reference_audio_path(
+                    reference_audio, novel_dir, must_exist=True
+                )
+                if resolved_ref is not None:
+                    ref_size = resolved_ref.stat().st_size
+                    if ref_size <= 0:
+                        raise ValueError(f"参考音频文件为空: {reference_audio!r}")
+                    if ref_size > MAX_REF_AUDIO_BYTES:
+                        raise ValueError(
+                            f"参考音频文件过大（{ref_size} 字节，上限 {MAX_REF_AUDIO_BYTES} 字节）"
+                        )
+                    ref_path = resolved_ref
+            else:
+                ref_path = _validate_standalone_reference_audio(reference_audio)
+        except (ValueError, FileNotFoundError) as exc:
+            log.warning(
+                "自定义 TTS 参考音频安全校验失败 (%r): %s；已拒绝读取该文件",
+                reference_audio,
+                exc,
+            )
+            return False
 
     headers: dict[str, str] = {}
-    if config.api_key:
-        headers["Authorization"] = f"Bearer {config.api_key}"
+    eff_api_key = str(config.api_key or "").strip()
+    key_origin_raw = str(getattr(config, "api_key_origin", "") or "").strip()
+    if eff_api_key and key_origin_raw:
+        if tts_origin_key(key_origin_raw) != tts_origin_key(safe_url):
+            log.warning(
+                "自定义 TTS api_key_origin (%r) 与请求目标源 (%r) 不一致，已拒绝附加 Authorization 头",
+                key_origin_raw,
+                tts_origin_key(safe_url),
+            )
+            eff_api_key = ""
+    if eff_api_key:
+        headers["Authorization"] = f"Bearer {eff_api_key}"
 
     t0 = time.perf_counter()
     try:
@@ -475,6 +635,19 @@ def synthesize_with_custom_provider(
                     resp = client.post(safe_url, data=form_data, headers=headers)
 
             resp.raise_for_status()
+            content_length_hdr = resp.headers.get("content-length")
+            if content_length_hdr is not None:
+                try:
+                    if int(content_length_hdr) > MAX_TTS_AUDIO_BYTES:
+                        log.warning(
+                            "自定义 TTS 响应 Content-Length 超过上限 (%s > %d)",
+                            content_length_hdr,
+                            MAX_TTS_AUDIO_BYTES,
+                        )
+                        return False
+                except ValueError:
+                    pass
+            content_type = resp.headers.get("content-type", "")
             audio_bytes = resp.content
     except Exception as exc:
         log.warning(
@@ -485,11 +658,13 @@ def synthesize_with_custom_provider(
         )
         return False
 
-    if not audio_bytes:
+    valid_payload, reason = _is_valid_tts_audio_payload(audio_bytes, content_type)
+    if not valid_payload:
         log.warning(
-            "自定义 TTS 返回空音频流 (provider=%s, url=%s)；将自动回退默认语音引擎",
+            "自定义 TTS 返回无效音频响应 (provider=%s, url=%s): %s；将自动回退默认语音引擎",
             provider,
             safe_url,
+            reason,
         )
         return False
 
@@ -520,11 +695,14 @@ def synthesize_with_custom_provider(
 
 __all__ = [
     "ALLOWED_VOICE_REF_EXTENSIONS",
+    "MAX_REF_AUDIO_BYTES",
+    "MAX_TTS_AUDIO_BYTES",
     "SUPPORTED_CUSTOM_TTS_PROVIDERS",
     "CustomVoiceProviderConfig",
     "load_configured_custom_tts",
     "normalize_tts_endpoint_url",
     "resolve_safe_reference_audio_path",
     "synthesize_with_custom_provider",
+    "tts_origin_key",
     "validate_tts_endpoint_url",
 ]

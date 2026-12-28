@@ -180,6 +180,20 @@ function saveSettings(settings: Record<string, string>) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
 }
 
+function getOrigin(url: string): string | null {
+  const raw = url.trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 async function extractHttpError(res: Response): Promise<string> {
   try {
     const body = await res.json();
@@ -330,6 +344,7 @@ export default function SettingsPage() {
   const [ttsEnabled, setTtsEnabled] = useState(false);
   const [ttsProvider, setTtsProvider] = useState<CustomTtsProvider>("openai_compat");
   const [ttsBaseUrl, setTtsBaseUrl] = useState("");
+  const [ttsSavedBaseUrl, setTtsSavedBaseUrl] = useState("");
   const [ttsApiKey, setTtsApiKey] = useState("");
   const [ttsHasSavedKey, setTtsHasSavedKey] = useState(false);
   const [ttsClearingKey, setTtsClearingKey] = useState(false);
@@ -347,6 +362,8 @@ export default function SettingsPage() {
     result?: CustomTtsTestResponse;
     error?: string;
   }>({ status: "idle" });
+
+  const [settingsHydrated, setSettingsHydrated] = useState(false);
 
   const mountedRef = useRef(true);
   const probeAbortRef = useRef<AbortController | null>(null);
@@ -371,23 +388,27 @@ export default function SettingsPage() {
 
   // Load settings from localStorage
   useEffect(() => {
-    const saved = loadSettings();
-    const keyValues: Record<string, string> = {};
-    API_KEYS.forEach((k) => {
-      keyValues[k.name] = saved[k.envKey] ?? "";
-    });
-    setKeys(keyValues);
+    try {
+      const saved = loadSettings();
+      const keyValues: Record<string, string> = {};
+      API_KEYS.forEach((k) => {
+        keyValues[k.name] = saved[k.envKey] ?? "";
+      });
+      setKeys(keyValues);
 
-    if (saved._llmProvider) setLlmProvider(saved._llmProvider);
-    if (saved._mainModel) setMainModel(saved._mainModel);
-    if (saved._fastModel) setFastModel(saved._fastModel);
-    if (saved._reasoningEffort) setReasoningEffort(saved._reasoningEffort);
-    if (saved._imageBackend) setImageBackend(saved._imageBackend);
-    if (saved._videoBackend) setVideoBackend(saved._videoBackend);
-    if (saved._workers) setWorkers(parseInt(saved._workers, 10) || 1);
+      if (saved._llmProvider) setLlmProvider(saved._llmProvider);
+      if (saved._mainModel) setMainModel(saved._mainModel);
+      if (saved._fastModel) setFastModel(saved._fastModel);
+      if (saved._reasoningEffort) setReasoningEffort(saved._reasoningEffort);
+      if (saved._imageBackend) setImageBackend(saved._imageBackend);
+      if (saved._videoBackend) setVideoBackend(saved._videoBackend);
+      if (saved._workers) setWorkers(parseInt(saved._workers, 10) || 1);
+    } finally {
+      setSettingsHydrated(true);
+    }
   }, []);
 
-  // Save keys whenever they change (debounced via effect)
+  // Save keys whenever they change (guarded until localStorage hydration completes)
   const persistSettings = useCallback(() => {
     const toSave: Record<string, string> = {
       _llmProvider: llmProvider,
@@ -405,8 +426,9 @@ export default function SettingsPage() {
   }, [keys, llmProvider, mainModel, fastModel, reasoningEffort, imageBackend, videoBackend, workers]);
 
   useEffect(() => {
+    if (!settingsHydrated) return;
     persistSettings();
-  }, [persistSettings]);
+  }, [settingsHydrated, persistSettings]);
 
   const handleKeyChange = (name: string, value: string) => {
     setKeys((prev) => ({ ...prev, [name]: value }));
@@ -736,7 +758,10 @@ export default function SettingsPage() {
         ) {
           setTtsProvider(custom.provider);
         }
-        if (typeof custom.base_url === "string") setTtsBaseUrl(custom.base_url);
+        if (typeof custom.base_url === "string") {
+          setTtsBaseUrl(custom.base_url);
+          setTtsSavedBaseUrl(custom.base_url);
+        }
         if (typeof custom.api_key === "string") {
           setTtsApiKey(custom.api_key);
           setTtsHasSavedKey(Boolean(custom.api_key.trim()));
@@ -761,6 +786,25 @@ export default function SettingsPage() {
       // ignore when backend is offline
     }
   }, []);
+
+  const savedTtsOrigin = getOrigin(ttsSavedBaseUrl);
+  const currentTtsOrigin = getOrigin(ttsBaseUrl);
+  const ttsOriginChanged =
+    ttsHasSavedKey &&
+    savedTtsOrigin !== null &&
+    currentTtsOrigin !== null &&
+    savedTtsOrigin !== currentTtsOrigin;
+
+  const handleTtsBaseUrlChange = (nextUrl: string) => {
+    setTtsBaseUrl(nextUrl);
+    if (ttsHasSavedKey) {
+      const prevOrigin = getOrigin(ttsSavedBaseUrl);
+      const nextOrigin = getOrigin(nextUrl);
+      if (prevOrigin !== null && nextOrigin !== null && prevOrigin !== nextOrigin) {
+        setTtsApiKey((prevKey) => (prevKey.includes("****") ? "" : prevKey));
+      }
+    }
+  };
 
   const handleSaveCustomTts = async () => {
     if (ttsEnabled && !ttsBaseUrl.trim()) {
@@ -792,6 +836,8 @@ export default function SettingsPage() {
       };
       if (trimmedKey && !trimmedKey.includes("****")) {
         customProviderPayload.api_key = trimmedKey;
+      } else if (ttsOriginChanged) {
+        customProviderPayload.api_key = "";
       }
 
       const res = await api.updateSettings({
@@ -803,11 +849,19 @@ export default function SettingsPage() {
 
       const savedCustom =
         res?.config?.tts?.custom_provider ?? res?.tts?.custom_provider;
+      if (savedCustom && typeof savedCustom.base_url === "string") {
+        setTtsSavedBaseUrl(savedCustom.base_url);
+      } else {
+        setTtsSavedBaseUrl(ttsBaseUrl.trim());
+      }
       if (savedCustom && typeof savedCustom.api_key === "string") {
         setTtsApiKey(savedCustom.api_key);
         setTtsHasSavedKey(Boolean(savedCustom.api_key.trim()));
       } else if (trimmedKey && !trimmedKey.includes("****")) {
         setTtsHasSavedKey(true);
+      } else if (ttsOriginChanged) {
+        setTtsApiKey("");
+        setTtsHasSavedKey(false);
       }
 
       setTtsSaveStatus({
@@ -1270,7 +1324,7 @@ export default function SettingsPage() {
                 <input
                   type="text"
                   value={ttsBaseUrl}
-                  onChange={(e) => setTtsBaseUrl(e.target.value)}
+                  onChange={(e) => handleTtsBaseUrlChange(e.target.value)}
                   placeholder={
                     ttsProvider === "cosyvoice"
                       ? "http://127.0.0.1:50000"
@@ -1280,6 +1334,11 @@ export default function SettingsPage() {
                   }
                   className="w-full rounded-[12px] border border-slate-200 bg-white px-3 py-2 text-sm text-ink placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
                 />
+                {ttsOriginChanged && (
+                  <p className="mt-1.5 rounded-[10px] border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
+                    检测到服务地址已更换为新域名/端口，保存时将自动清除旧密钥，如需鉴权请重新填写新密钥
+                  </p>
+                )}
               </div>
 
               <div>

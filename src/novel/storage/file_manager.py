@@ -7,10 +7,12 @@ import json
 import logging
 import os
 import shutil
+import tempfile
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 log = logging.getLogger("novel.file_manager")
 
@@ -24,6 +26,54 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 class ConcurrentModificationError(RuntimeError):
     """当另一个进程已持有同一小说的写锁时抛出。"""
+
+
+# ---------------------------------------------------------------------------
+# Process-wide per-novel reentrant locks & atomic file write helpers
+# ---------------------------------------------------------------------------
+
+_NOVEL_LOCKS_GUARD = threading.Lock()
+_NOVEL_LOCKS: dict[str, threading.RLock] = {}
+_THREAD_FLOCK_STATE = threading.local()
+
+
+def _get_novel_lock(novel_id: str) -> threading.RLock:
+    """返回指定 novel_id 的进程级可重入线程锁（防止同进程并发写踩踏）。"""
+    key = str(novel_id)
+    with _NOVEL_LOCKS_GUARD:
+        lock = _NOVEL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _NOVEL_LOCKS[key] = lock
+        return lock
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """使用同目录唯一临时文件 + os.replace 原子落盘，避免崩溃或并发读到半截文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(text)
+            tf.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    """原子序列化并替换目标 JSON 文件。"""
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 # ---------------------------------------------------------------------------
@@ -107,8 +157,9 @@ class FileManager:
     def _novel_lock(self, novel_id: str):
         """独占写锁上下文管理器（Unix：fcntl.flock；其他平台：no-op）。
 
-        锁文件位于 ``{novel_dir}/.lock``。如果锁已被其他进程持有，立即
-        抛出 :class:`ConcurrentModificationError`（非阻塞）。
+        锁文件位于 ``{novel_dir}/.lock``。同线程可安全重入；若锁已被其他进程或
+        未通过 ``_get_novel_lock`` 串行化的并发持有者占用，立即抛出
+        :class:`ConcurrentModificationError`（非阻塞）。
 
         用法::
 
@@ -121,6 +172,21 @@ class FileManager:
             return
 
         lock_path = self._novel_dir(novel_id) / ".lock"
+        lock_key = str(lock_path.resolve())
+        depths: dict[str, int] = getattr(_THREAD_FLOCK_STATE, "depths", None)
+        if depths is None:
+            depths = {}
+            _THREAD_FLOCK_STATE.depths = depths
+
+        # 同线程重入直接复用外层已持有的 flock，避免 update_novel_atomic -> save_novel 自锁
+        if depths.get(lock_key, 0) > 0:
+            depths[lock_key] += 1
+            try:
+                yield
+            finally:
+                depths[lock_key] -= 1
+            return
+
         fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o644)
         try:
             try:
@@ -131,9 +197,11 @@ class FileManager:
                         f"小说 '{novel_id}' 正被其他进程编辑，请稍后重试"
                     ) from exc
                 raise
+            depths[lock_key] = 1
             try:
                 yield
             finally:
+                depths.pop(lock_key, None)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 except OSError as exc:  # pragma: no cover - defensive
@@ -144,7 +212,7 @@ class FileManager:
     # ========== Novel 操作 ==========
 
     def save_novel(self, novel_id: str, novel_data: dict[str, Any]) -> Path:
-        """保存 Novel 对象为 JSON
+        """原子保存 Novel 对象为 JSON（进程内 RLock + 跨进程 flock + NamedTemporaryFile/os.replace）。
 
         Args:
             novel_id: 小说 ID
@@ -154,10 +222,32 @@ class FileManager:
             保存的文件路径
         """
         path = self._novel_dir(novel_id) / "novel.json"
-        with self._novel_lock(novel_id):
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(novel_data, f, ensure_ascii=False, indent=2)
+        with _get_novel_lock(novel_id):
+            with self._novel_lock(novel_id):
+                _atomic_write_json(path, novel_data)
         return path
+
+    def update_novel_atomic(
+        self,
+        novel_id: str,
+        mutator: Callable[[dict[str, Any]], dict[str, Any] | None],
+    ) -> dict[str, Any]:
+        """在每小说锁保护下原子执行 ``novel.json`` 的 read-modify-write。
+
+        ``mutator`` 接收最新磁盘数据 dict，可就地修改返回 ``None`` 或返回新的 dict。
+        """
+        path = self._novel_dir(novel_id) / "novel.json"
+        with _get_novel_lock(novel_id):
+            with self._novel_lock(novel_id):
+                if path.exists():
+                    with open(path, encoding="utf-8") as f:
+                        data = json.load(f)
+                else:
+                    data = {}
+                result = mutator(data)
+                updated = result if isinstance(result, dict) else data
+                _atomic_write_json(path, updated)
+                return updated
 
     def load_novel(self, novel_id: str) -> dict[str, Any] | None:
         """加载 Novel JSON
@@ -186,7 +276,7 @@ class FileManager:
     def save_chapter(
         self, novel_id: str, chapter_number: int, chapter_data: dict[str, Any]
     ) -> Path:
-        """保存单章 metadata JSON + 纯文本 .txt
+        """原子保存单章 metadata JSON + 纯文本 .txt
 
         JSON 只存元数据（chapter_number, title, word_count, status 等），
         不存 full_text。章节正文保存到同名 .txt 文件。
@@ -204,15 +294,16 @@ class FileManager:
         # Build metadata-only dict (exclude full_text)
         data_to_save = {k: v for k, v in chapter_data.items() if k != "full_text"}
 
-        if full_text is not None:
-            # Update word_count from actual text
-            data_to_save["word_count"] = len(full_text)
-            # Save text to .txt file
-            self.save_chapter_text(novel_id, chapter_number, full_text)
+        chapters_dir = self._chapters_dir(novel_id)
+        path = chapters_dir / f"chapter_{chapter_number:03d}.json"
+        txt_path = chapters_dir / f"chapter_{chapter_number:03d}.txt"
 
-        path = self._chapters_dir(novel_id) / f"chapter_{chapter_number:03d}.json"
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data_to_save, f, ensure_ascii=False, indent=2)
+        with _get_novel_lock(novel_id):
+            if full_text is not None:
+                # Update word_count from actual text
+                data_to_save["word_count"] = len(full_text)
+                _atomic_write_text(txt_path, full_text)
+            _atomic_write_json(path, data_to_save)
         return path
 
     def load_chapter(
@@ -238,26 +329,24 @@ class FileManager:
     def save_chapter_text(
         self, novel_id: str, chapter_number: int, text: str
     ) -> Path:
-        """保存章节纯文本，并同步 JSON 的 word_count（不写入 full_text）"""
+        """原子保存章节纯文本，并同步 JSON 的 word_count（不写入 full_text）"""
         path = self._chapters_dir(novel_id) / f"chapter_{chapter_number:03d}.txt"
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
-        # Sync word_count in JSON (but NOT full_text)
         json_path = path.with_suffix(".json")
-        if json_path.exists():
-            try:
-                with open(json_path, encoding="utf-8") as jf:
-                    data = json.load(jf)
-                data["word_count"] = len(text)
-                # Remove full_text if it exists in old json files
-                data.pop("full_text", None)
-                with open(json_path, "w", encoding="utf-8") as jf:
-                    json.dump(data, jf, ensure_ascii=False, indent=2)
-            except Exception as e:
-                import logging
-                logging.getLogger("novel").warning(
-                    "Failed to sync JSON for chapter %d: %s", chapter_number, e
-                )
+        with _get_novel_lock(novel_id):
+            _atomic_write_text(path, text)
+            # Sync word_count in JSON (but NOT full_text)
+            if json_path.exists():
+                try:
+                    with open(json_path, encoding="utf-8") as jf:
+                        data = json.load(jf)
+                    data["word_count"] = len(text)
+                    # Remove full_text if it exists in old json files
+                    data.pop("full_text", None)
+                    _atomic_write_json(json_path, data)
+                except Exception as e:
+                    logging.getLogger("novel").warning(
+                        "Failed to sync JSON for chapter %d: %s", chapter_number, e
+                    )
         return path
 
     def load_chapter_text(
@@ -423,9 +512,10 @@ class FileManager:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_path = rev_dir / f"novel_backup_{timestamp}.json"
 
-        with self._novel_lock(novel_id):
-            shutil.copy2(novel_path, backup_path)
-            self._cleanup_old_backups(novel_id, keep=20)
+        with _get_novel_lock(novel_id):
+            with self._novel_lock(novel_id):
+                shutil.copy2(novel_path, backup_path)
+                self._cleanup_old_backups(novel_id, keep=20)
 
         return backup_path
 
@@ -468,9 +558,9 @@ class FileManager:
             raise ValueError(f"非法 change_id: {change_id}")
         log_dir = self._changelogs_dir(novel_id)
         path = log_dir / f"{change_id}.json"
-        with self._novel_lock(novel_id):
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(entry, f, ensure_ascii=False, indent=2)
+        with _get_novel_lock(novel_id):
+            with self._novel_lock(novel_id):
+                _atomic_write_json(path, entry)
         return path
 
     def list_change_logs(
@@ -588,9 +678,9 @@ class FileManager:
             保存的文件路径
         """
         path = self._style_profile_path(novel_id)
-        with self._novel_lock(novel_id):
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(profile_data, f, ensure_ascii=False, indent=2)
+        with _get_novel_lock(novel_id):
+            with self._novel_lock(novel_id):
+                _atomic_write_json(path, profile_data)
         return path
 
     def load_style_profile(self, novel_id: str) -> dict[str, Any] | None:

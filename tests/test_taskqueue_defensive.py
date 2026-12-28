@@ -57,6 +57,7 @@ def _make_task_record(task_id="t1", status=TaskStatus.pending):
 def _make_mock_db():
     """Return a mock TaskDB with basic operations."""
     db = MagicMock()
+    db.claim_pending_task = MagicMock(return_value=True)
     db.update_status = MagicMock()
     db.update_progress = MagicMock()
     db.get_task = MagicMock(return_value=_make_task_record(status=TaskStatus.running))
@@ -245,8 +246,8 @@ class TestApiKeyAllowlist:
         """helpers.extract_api_keys and workers._ALLOWED_ENV_KEYS must be identical."""
         all_known = {
             "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY",
-            "SILICONFLOW_API_KEY", "MOONSHOT_API_KEY", "ZHIPU_API_KEY",
-            "DASHSCOPE_API_KEY",
+            "SILICONFLOW_API_KEY", "MOONSHOT_API_KEY", "KIMI_CODING_API_KEY",
+            "ZHIPU_API_KEY", "DASHSCOPE_API_KEY",
             "KLING_API_KEY", "JIMENG_API_KEY", "SEEDANCE_API_KEY",
             "MINIMAX_API_KEY", "TOGETHER_API_KEY",
         }
@@ -450,11 +451,9 @@ class TestCancellationRace:
             params = {"_keys": {}}
             run_task("t_cancel", TaskType.novel_create, params, db)
 
-        # The task should end up in cancelled state (from the TaskCancelled handler)
-        # Find the final update_status calls
+        # The task should atomically claim pending->running, then end cancelled
+        db.claim_pending_task.assert_called_once_with("t_cancel")
         status_calls = db.update_status.call_args_list
-        # First call: running
-        assert status_calls[0] == call("t_cancel", TaskStatus.running)
         # Last call: cancelled (from the TaskCancelled exception handler)
         assert status_calls[-1] == call("t_cancel", TaskStatus.cancelled)
 
@@ -560,9 +559,9 @@ class TestErrorPaths:
             params = {"_keys": {}}
             run_task("t_explode", TaskType.novel_create, params, db)
 
-        # Should be marked running first, then failed
+        # Should be atomically claimed running first, then marked failed
+        db.claim_pending_task.assert_called_once_with("t_explode")
         status_calls = db.update_status.call_args_list
-        assert status_calls[0] == call("t_explode", TaskStatus.running)
 
         failed_calls = [
             c for c in status_calls

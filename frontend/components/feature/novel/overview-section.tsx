@@ -292,7 +292,7 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
       silent: silentMode,
       react_mode: false,
     };
-    if (targetTotal) params.target_total_chapters = Number(targetTotal);
+    if (targetTotal) params.target_total = Number(targetTotal);
     if (genStartCh) params.start_chapter = Number(genStartCh);
     if (genEndCh) params.end_chapter = Number(genEndCh);
     return params;
@@ -305,7 +305,7 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
   const handlePlan = () => {
     setPlanError(null);
     const params: any = {};
-    if (batchSize) params.batch_size = batchSize;
+    if (batchSize) params.num_chapters = batchSize;
     if (genStartCh) params.start_chapter = Number(genStartCh);
     if (genEndCh) params.end_chapter = Number(genEndCh);
     planMut.mutate(params, {

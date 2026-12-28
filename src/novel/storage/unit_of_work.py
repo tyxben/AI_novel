@@ -20,7 +20,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from src.novel.storage.file_manager import FileManager
+from src.novel.storage.file_manager import FileManager, _get_novel_lock
 from src.novel.storage.novel_memory import NovelMemory
 
 log = logging.getLogger("novel.storage.uow")
@@ -187,58 +187,60 @@ class ProjectUnitOfWork:
 
         彻底取代原先单章内 6~7 次零散 load_novel/save_novel 与双 NovelMemory 覆盖写。
         """
-        # 1. 保存章节文件（JSON + TXT，FileManager 内部原子替换）
+        # 1. 保存章节文件（JSON + TXT，FileManager 内部原子替换并加锁）
         self.fm.save_chapter(self.novel_id, chapter_number, chapter_record)
 
-        # 2. 一次性合并修改 novel.json 并原子写盘
-        novel_data = self.load_novel(refresh=True)
-        novel_data["current_chapter"] = max(
-            int(novel_data.get("current_chapter") or 0),
-            chapter_number,
-        )
-        novel_data["status"] = status
+        # 2. 在进程级 per-novel 锁 + 文件锁内一次性 read-modify-write 原子落盘 novel.json
+        with _get_novel_lock(self.novel_id):
+            with self.fm._novel_lock(self.novel_id):
+                novel_data = self.load_novel(refresh=True)
+                novel_data["current_chapter"] = max(
+                    int(novel_data.get("current_chapter") or 0),
+                    chapter_number,
+                )
+                novel_data["status"] = status
 
-        if characters is not None:
-            novel_data["characters"] = characters
-        if world_setting is not None:
-            novel_data["world_setting"] = world_setting
-        if beat_registry_data is not None:
-            novel_data["beat_registry"] = beat_registry_data
-        if character_arc_states is not None:
-            novel_data["character_arc_states"] = character_arc_states
+                if characters is not None:
+                    novel_data["characters"] = characters
+                if world_setting is not None:
+                    novel_data["world_setting"] = world_setting
+                if beat_registry_data is not None:
+                    novel_data["beat_registry"] = beat_registry_data
+                if character_arc_states is not None:
+                    novel_data["character_arc_states"] = character_arc_states
 
-        if handoff is not None:
-            handoffs = novel_data.setdefault("chapter_handoffs", {})
-            if not isinstance(handoffs, dict):
-                handoffs = {}
-                novel_data["chapter_handoffs"] = handoffs
-            handoffs[str(chapter_number)] = handoff
+                if handoff is not None:
+                    handoffs = novel_data.setdefault("chapter_handoffs", {})
+                    if not isinstance(handoffs, dict):
+                        handoffs = {}
+                        novel_data["chapter_handoffs"] = handoffs
+                    handoffs[str(chapter_number)] = handoff
 
-        # 回填 outline.chapters 的 actual_summary 与 outline.volumes
-        outline = novel_data.setdefault("outline", {})
-        if isinstance(outline, dict):
-            if actual_summary:
-                for ch in outline.get("chapters") or []:
-                    if isinstance(ch, dict) and ch.get("chapter_number") == chapter_number:
-                        ch["actual_summary"] = actual_summary
-                        break
-            if outline_volumes is not None:
-                outline["volumes"] = outline_volumes
+                # 回填 outline.chapters 的 actual_summary 与 outline.volumes
+                outline = novel_data.setdefault("outline", {})
+                if isinstance(outline, dict):
+                    if actual_summary:
+                        for ch in outline.get("chapters") or []:
+                            if isinstance(ch, dict) and ch.get("chapter_number") == chapter_number:
+                                ch["actual_summary"] = actual_summary
+                                break
+                    if outline_volumes is not None:
+                        outline["volumes"] = outline_volumes
 
-        if outline_issues is not None:
-            existing_issues = novel_data.get("outline_level_issues")
-            if not isinstance(existing_issues, list):
-                existing_issues = []
-            # 幂等替换：先剔除同 chapter_number 的旧记录，避免同章重写重复追加
-            filtered = [
-                it for it in existing_issues
-                if not (isinstance(it, dict) and it.get("chapter_number") == chapter_number)
-            ]
-            filtered.extend(outline_issues)
-            novel_data["outline_level_issues"] = filtered
+                if outline_issues is not None:
+                    existing_issues = novel_data.get("outline_level_issues")
+                    if not isinstance(existing_issues, list):
+                        existing_issues = []
+                    # 幂等替换：先剔除同 chapter_number 的旧记录，避免同章重写重复追加
+                    filtered = [
+                        it for it in existing_issues
+                        if not (isinstance(it, dict) and it.get("chapter_number") == chapter_number)
+                    ]
+                    filtered.extend(outline_issues)
+                    novel_data["outline_level_issues"] = filtered
 
-        self.fm.save_novel(self.novel_id, novel_data)
-        self._novel_cache = novel_data
+                self.fm.save_novel(self.novel_id, novel_data)
+                self._novel_cache = novel_data
 
         # 3. 同步持久化唯一知识图谱到标准路径 graph.json（杜绝路径分裂与覆盖丢失）
         if self._memory is not None:

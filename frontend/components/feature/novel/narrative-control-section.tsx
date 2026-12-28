@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useMemo, useRef } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, type ReconcileDebtsResponse } from "@/lib/api-client";
 import {
   useNarrativeOverview,
@@ -9,7 +9,6 @@ import {
   useStoryArcs,
   useKnowledgeGraph,
   useChapterBrief,
-  useFulfillDebt,
   useVolumesSummary,
 } from "@/lib/hooks";
 import { Panel } from "@/components/ui/panel";
@@ -264,6 +263,7 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
   const [reconcilingDebts, setReconcilingDebts] = useState(false);
   const [reconcileResult, setReconcileResult] = useState<ReconcileDebtsResponse | null>(null);
   const [reconcileError, setReconcileError] = useState<string | null>(null);
+  const [fulfillError, setFulfillError] = useState<string | null>(null);
   const activeNovelIdRef = useRef(novelId);
 
   useEffect(() => {
@@ -271,6 +271,7 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
     setReconcilingDebts(false);
     setReconcileResult(null);
     setReconcileError(null);
+    setFulfillError(null);
   }, [novelId]);
 
   const { data: overview, isLoading: overviewLoading } = useNarrativeOverview(novelId);
@@ -279,7 +280,30 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
   const { data: graph, isLoading: graphLoading } = useKnowledgeGraph(novelId);
   const { data: volumes, isLoading: volumesLoading } = useVolumesSummary(novelId);
   const { data: brief } = useChapterBrief(novelId, selectedBriefChapter);
-  const fulfillDebt = useFulfillDebt(novelId);
+  const fulfillDebt = useMutation({
+    mutationFn: ({
+      debtId,
+      chapterNumber,
+      note,
+    }: {
+      debtId: string;
+      chapterNumber: number;
+      note?: string;
+    }) => api.fulfillDebt(novelId, debtId, chapterNumber, note),
+    onMutate: () => {
+      setFulfillError(null);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["narrative-debts", novelId] });
+      queryClient.invalidateQueries({ queryKey: ["narrative-overview", novelId] });
+      queryClient.invalidateQueries({ queryKey: ["volumes-summary", novelId] });
+    },
+    onError: (err) => {
+      setFulfillError(
+        err instanceof Error ? err.message : "兑现债务失败，请稍后重试。"
+      );
+    },
+  });
   // NOTE: rebuild-narrative feature removed (architecture-rework-2026 Phase 0).
 
   const handleReconcileDebts = async () => {
@@ -467,6 +491,23 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
           </div>
         )}
 
+        {fulfillError && (
+          <div className="mb-4 flex items-start justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{fulfillError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFulfillError(null)}
+              className="text-rose-500 hover:text-rose-700"
+              aria-label="关闭兑现错误提示"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         {debtsLoading ? (
           <div className="flex items-center justify-center py-8 text-slate-400">
             <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -476,6 +517,10 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
           <p className="py-6 text-center text-sm text-slate-400">暂无叙事债务</p>
         ) : (() => {
           const debtList = debts?.debts ?? debts ?? [];
+          const maxDebtChapter = debtList.reduce(
+            (max: number, item: any) => Math.max(max, Number(item?.source_chapter) || 0),
+            0
+          );
           return (
             <div className="rounded-xl border border-slate-200">
               {/* Fixed header */}
@@ -496,8 +541,9 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
                   <tbody className="divide-y divide-slate-100">
                     {debtList.map((debt: any, idx: number) => {
                       const typeStyle = DEBT_TYPE_STYLES[debt.debt_type] ?? DEBT_TYPE_STYLES.long_tail;
+                      const targetDebtId = debt.debt_id || debt.id;
                       return (
-                        <tr key={debt.id ?? idx} className="hover:bg-slate-50 transition-colors">
+                        <tr key={targetDebtId ?? idx} className="hover:bg-slate-50 transition-colors">
                           <td className="px-3 py-1.5 w-8">
                             <span
                               className={`inline-block h-2 w-2 rounded-full ${
@@ -543,9 +589,23 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
                           </td>
                           <td className="px-3 py-1.5 w-14">
                             {debt.status !== "fulfilled" &&
-                              debt.status !== "abandoned" && (
+                              debt.status !== "abandoned" &&
+                              targetDebtId && (
                               <button
-                                onClick={() => fulfillDebt.mutate(debt.id)}
+                                type="button"
+                                onClick={() => {
+                                  if (!targetDebtId) return;
+                                  const chapterNumber = Math.max(
+                                    1,
+                                    Number(overview?.current_chapter) || 0,
+                                    Number(debt.source_chapter) || 0,
+                                    maxDebtChapter
+                                  );
+                                  fulfillDebt.mutate({
+                                    debtId: String(targetDebtId),
+                                    chapterNumber,
+                                  });
+                                }}
                                 disabled={fulfillDebt.isPending}
                                 className="rounded px-2 py-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 transition disabled:opacity-50"
                               >

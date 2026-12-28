@@ -1,12 +1,14 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   useNovelSettings,
   useSaveNovelSettings,
   useAnalyzeSettingImpact,
   useRewriteAffected,
 } from "@/lib/hooks";
+import { subscribeTaskProgress } from "@/lib/use-task-stream";
 import { Panel } from "@/components/ui/panel";
 import {
   Loader2,
@@ -71,6 +73,7 @@ export function renderChangeDetails(oldVal: any, newVal: any): React.ReactNode {
 
 // ─── Settings Editor Section ──────────────────────────────────────────
 export function SettingsEditorSection({ novelId }: { novelId: string }) {
+  const qc = useQueryClient();
   const { data: settings, isLoading, isError, error } = useNovelSettings(novelId);
   const saveMut = useSaveNovelSettings(novelId);
   const impactMut = useAnalyzeSettingImpact(novelId);
@@ -78,6 +81,38 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
 
   const [settingsTab, setSettingsTab] = useState<"world" | "characters" | "outline">("world");
   const [impactResult, setImpactResult] = useState<any>(null);
+  const [rewriteTaskId, setRewriteTaskId] = useState<string | null>(null);
+  const [rewriteProgress, setRewriteProgress] = useState<number>(0);
+  const [rewriteProgressMsg, setRewriteProgressMsg] = useState<string>("");
+  const [rewriteSummary, setRewriteSummary] = useState<{
+    rewritten: Array<{ chapter_number: number; old_chars: number; new_chars: number }>;
+    errors: string[];
+  } | null>(null);
+  const [rewriteError, setRewriteError] = useState<string | null>(null);
+  const rewriteUnsubRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
+  const activeNovelIdRef = useRef(novelId);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      rewriteUnsubRef.current?.();
+      rewriteUnsubRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeNovelIdRef.current = novelId;
+    rewriteUnsubRef.current?.();
+    rewriteUnsubRef.current = null;
+    setImpactResult(null);
+    setRewriteTaskId(null);
+    setRewriteProgress(0);
+    setRewriteProgressMsg("");
+    setRewriteSummary(null);
+    setRewriteError(null);
+  }, [novelId]);
 
   // World setting state
   const [era, setEra] = useState("");
@@ -170,9 +205,11 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
   };
 
   const handleAnalyzeImpact = () => {
+    setRewriteSummary(null);
+    setRewriteError(null);
     impactMut.mutate(
       {
-        setting_type: "world_setting",
+        modified_field: "world_setting",
         new_value: {
           era,
           location,
@@ -206,9 +243,93 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
   };
 
   const handleRewriteAffected = () => {
-    if (impactResult) {
-      rewriteMut.mutate(impactResult);
-    }
+    if (!impactResult || rewriteMut.isPending || rewriteTaskId) return;
+    const targetNovelId = novelId;
+    setRewriteSummary(null);
+    setRewriteError(null);
+    setRewriteProgress(0);
+    setRewriteProgressMsg("正在提交受影响章节重写任务...");
+
+    rewriteMut.mutate(
+      { impact: impactResult },
+      {
+        onSuccess: (data: any) => {
+          if (!mountedRef.current || activeNovelIdRef.current !== targetNovelId) return;
+          const taskId = data?.task_id ? String(data.task_id) : null;
+          if (!taskId) {
+            if (Array.isArray(data?.rewritten)) {
+              setRewriteSummary({
+                rewritten: data.rewritten,
+                errors: Array.isArray(data.errors) ? data.errors : [],
+              });
+              qc.invalidateQueries({ queryKey: ["novel", targetNovelId] });
+              qc.invalidateQueries({ queryKey: ["chapter", targetNovelId] });
+            } else {
+              setRewriteError("重写任务提交后未返回任务 ID");
+            }
+            return;
+          }
+
+          setRewriteTaskId(taskId);
+          setRewriteProgress(0.05);
+          setRewriteProgressMsg("受影响章节重写任务已入队，正在执行...");
+          qc.invalidateQueries({ queryKey: ["tasks"] });
+
+          rewriteUnsubRef.current?.();
+          rewriteUnsubRef.current = subscribeTaskProgress(taskId, {
+            onUpdate: (task) => {
+              if (!mountedRef.current || activeNovelIdRef.current !== targetNovelId) return;
+              if (typeof task.progress === "number" && Number.isFinite(task.progress)) {
+                setRewriteProgress(Math.max(0, Math.min(1, task.progress)));
+              }
+              if (typeof task.progress_msg === "string" && task.progress_msg.trim()) {
+                setRewriteProgressMsg(task.progress_msg);
+              }
+            },
+            onDone: (task) => {
+              if (!mountedRef.current || activeNovelIdRef.current !== targetNovelId) return;
+              rewriteUnsubRef.current = null;
+              setRewriteTaskId(null);
+              qc.invalidateQueries({ queryKey: ["tasks"] });
+              qc.invalidateQueries({ queryKey: ["novel", targetNovelId] });
+              qc.invalidateQueries({ queryKey: ["chapter", targetNovelId] });
+
+              if (task.status === "completed") {
+                let parsed: any = null;
+                try {
+                  parsed =
+                    typeof task.result === "string"
+                      ? JSON.parse(task.result)
+                      : task.result;
+                } catch {
+                  parsed = null;
+                }
+                setRewriteProgress(1);
+                setRewriteProgressMsg("重写完成");
+                setRewriteSummary({
+                  rewritten: Array.isArray(parsed?.rewritten) ? parsed.rewritten : [],
+                  errors: Array.isArray(parsed?.errors) ? parsed.errors : [],
+                });
+              } else if (task.status === "cancelled") {
+                setRewriteError("重写任务已取消");
+              } else {
+                setRewriteError(task.error || "重写受影响章节失败");
+              }
+            },
+            onError: (err) => {
+              if (!mountedRef.current || activeNovelIdRef.current !== targetNovelId) return;
+              rewriteUnsubRef.current = null;
+              setRewriteTaskId(null);
+              setRewriteError(err.message || "监听重写任务进度失败");
+            },
+          });
+        },
+        onError: (err: any) => {
+          if (!mountedRef.current || activeNovelIdRef.current !== targetNovelId) return;
+          setRewriteError(err instanceof Error ? err.message : "提交重写任务失败");
+        },
+      }
+    );
   };
 
   const currentChar = characters[selectedCharIdx] ?? {};
@@ -438,9 +559,19 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                 评估影响
               </button>
               {impactResult?.affected_chapters?.length > 0 && (
-                <button className={btnSecondary} onClick={handleRewriteAffected} disabled={rewriteMut.isPending}>
-                  {rewriteMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-                  重写受影响章节 ({impactResult.affected_chapters.length})
+                <button
+                  className={btnSecondary}
+                  onClick={handleRewriteAffected}
+                  disabled={rewriteMut.isPending || !!rewriteTaskId}
+                >
+                  {rewriteMut.isPending || rewriteTaskId ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-4 w-4" />
+                  )}
+                  {rewriteTaskId
+                    ? "正在重写受影响章节..."
+                    : `重写受影响章节 (${impactResult.affected_chapters.length})`}
                 </button>
               )}
             </div>
@@ -451,24 +582,56 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
             {saveMut.isError && (
               <p className="text-xs text-rose-600">保存失败：{(saveMut.error as Error)?.message}</p>
             )}
+            {impactMut.isError && (
+              <p className="text-xs text-rose-600">
+                影响评估失败：{(impactMut.error as Error)?.message}
+              </p>
+            )}
 
             {/* Impact analysis result */}
             {impactResult && (
               <ImpactReport impact={impactResult} />
             )}
 
-            {rewriteMut.isSuccess && (
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
-                已重写 {(rewriteMut.data as any)?.rewritten?.length ?? 0} 章
-                {(rewriteMut.data as any)?.rewritten?.map((r: any) => (
-                  <span key={r.chapter_number} className="ml-2">
-                    第{r.chapter_number}章: {r.old_chars}→{r.new_chars}字
+            {rewriteTaskId && (
+              <div className="space-y-2 rounded-xl border border-sky-200 bg-sky-50 p-3 text-xs text-sky-800">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    {rewriteProgressMsg || "正在重写受影响章节..."}
                   </span>
-                ))}
+                  <span className="font-mono font-semibold">
+                    {Math.round(rewriteProgress * 100)}%
+                  </span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-sky-100">
+                  <div
+                    className="h-full rounded-full bg-sky-500 transition-all duration-300"
+                    style={{ width: `${Math.max(5, Math.round(rewriteProgress * 100))}%` }}
+                  />
+                </div>
               </div>
             )}
-            {rewriteMut.isError && (
-              <p className="text-xs text-rose-600">重写失败：{(rewriteMut.error as Error)?.message}</p>
+
+            {rewriteSummary && (
+              <div className="space-y-1 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
+                <div>
+                  已重写 {rewriteSummary.rewritten.length} 章
+                  {rewriteSummary.rewritten.map((r) => (
+                    <span key={r.chapter_number} className="ml-2">
+                      第{r.chapter_number}章: {r.old_chars}→{r.new_chars}字
+                    </span>
+                  ))}
+                </div>
+                {rewriteSummary.errors.length > 0 && (
+                  <p className="text-amber-700">
+                    部分章节未重写：{rewriteSummary.errors.join("；")}
+                  </p>
+                )}
+              </div>
+            )}
+            {rewriteError && (
+              <p className="text-xs text-rose-600">重写失败：{rewriteError}</p>
             )}
           </div>
         </Panel>

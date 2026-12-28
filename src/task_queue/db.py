@@ -158,6 +158,30 @@ class TaskDB:
         finally:
             conn.close()
 
+    def claim_pending_task(self, task_id: str) -> bool:
+        """Atomically transition a ``pending`` task to ``running``.
+
+        Returns ``True`` iff the task was still ``pending`` and claimed by this
+        worker, guaranteeing that a task cancelled while queued can never start.
+        """
+        now = self._dt_to_str(datetime.now())
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, started_at = ? "
+                "WHERE task_id = ? AND status = ?",
+                (
+                    TaskStatus.running.value,
+                    now,
+                    task_id,
+                    TaskStatus.pending.value,
+                ),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+        finally:
+            conn.close()
+
     def update_status(
         self,
         task_id: str,
@@ -166,7 +190,12 @@ class TaskDB:
         result: Optional[str] = None,
         error: Optional[str] = None,
     ) -> None:
-        """Transition task status and set timestamps / result / error."""
+        """Transition task status and set timestamps / result / error.
+
+        Guards against overwriting any terminal state (``completed``,
+        ``failed``, ``cancelled``) so a cancelled or finished task can never
+        be reverted back to ``running`` or ``completed``.
+        """
         now = datetime.now()
         sets = ["status = ?"]
         vals: list = [status.value]
@@ -196,7 +225,9 @@ class TaskDB:
         conn = self._connect()
         try:
             conn.execute(
-                f"UPDATE tasks SET {', '.join(sets)} WHERE task_id = ?", vals
+                f"UPDATE tasks SET {', '.join(sets)} "
+                "WHERE task_id = ? AND status NOT IN ('completed', 'failed', 'cancelled')",
+                vals,
             )
             conn.commit()
         finally:

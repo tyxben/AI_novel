@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import re
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 # ---------------------------------------------------------------------------
 # Workspace
@@ -65,6 +66,23 @@ def get_task_db():
     return _task_db
 
 
+ALLOWED_API_KEY_ENVS: frozenset[str] = frozenset({
+    "KIMI_CODING_API_KEY",
+    "MOONSHOT_API_KEY",
+    "MINIMAX_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "SILICONFLOW_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "ZHIPU_API_KEY",
+    "TOGETHER_API_KEY",
+    "KLING_API_KEY",
+    "JIMENG_API_KEY",
+    "SEEDANCE_API_KEY",
+})
+
+
 def extract_api_keys(request) -> dict:
     """Extract API keys from request headers (X-Api-Keys JSON header).
 
@@ -79,18 +97,34 @@ def extract_api_keys(request) -> dict:
         import json
         keys = json.loads(raw)
         if isinstance(keys, dict):
-            # Only allow known key names
-            allowed = {
-                "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY",
-                "SILICONFLOW_API_KEY", "MOONSHOT_API_KEY", "KIMI_CODING_API_KEY", "ZHIPU_API_KEY",
-                "DASHSCOPE_API_KEY",
-                "KLING_API_KEY", "JIMENG_API_KEY", "SEEDANCE_API_KEY",
-                "MINIMAX_API_KEY", "TOGETHER_API_KEY",
+            return {
+                k: v for k, v in keys.items()
+                if k in ALLOWED_API_KEY_ENVS and v
             }
-            return {k: v for k, v in keys.items() if k in allowed and v}
         return {}
     except Exception:
         return {}
+
+
+@contextmanager
+def request_api_keys(request: Request):
+    """Context manager exposing ``X-Api-Keys`` on the current thread-local overlay.
+
+    Always restores prior thread keys (or clears them) in ``finally:``.
+    """
+    from src.utils.api_keys import clear_thread_keys, get_thread_keys, set_thread_keys
+
+    prev_keys = get_thread_keys()
+    keys = extract_api_keys(request)
+    if keys:
+        set_thread_keys(keys)
+    try:
+        yield keys
+    finally:
+        if prev_keys:
+            set_thread_keys(prev_keys)
+        else:
+            clear_thread_keys()
 
 
 def submit_to_queue(task_type: str, params: dict, keys: dict | None = None) -> str:

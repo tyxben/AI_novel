@@ -49,17 +49,31 @@ _SINGLE_CHAR_PARTICLES: frozenset[str] = frozenset(
 )
 
 _RESOLUTION_SIGNALS: tuple[str, ...] = (
-    "完成", "解决", "核对完毕", "核对", "驳回", "撤回", "查清", "交割",
-    "落定", "揭晓", "化解", "了结", "平息", "达成", "揭穿", "到手",
-    "突破", "击败", "斩杀", "签字", "收尾", "证实", "交付", "脱险",
-    "逃出", "归案", "清算",
+    "完成", "解决", "核对完毕", "驳回", "撤回", "查清", "交割",
+    "落定", "揭晓", "化解", "了结", "平息", "达成", "揭穿",
+    "签字", "收尾", "证实", "脱险", "归案", "清算",
 )
 
 _NEGATION_PREFIXES: tuple[str, ...] = (
     "暂未", "未能", "无法", "尚未", "还没", "绝不",
     "未", "没", "不", "无", "非", "难", "别", "勿", "尚",
 )
+_STRONG_CLAUSE_NEGATIONS: tuple[str, ...] = (
+    "暂未", "未能", "无法", "尚未", "还没", "还未",
+    "没能", "仍未", "并未", "未曾", "不曾", "绝不", "没有", "毫无",
+)
+_FUTURE_INTENT_MARKERS: tuple[str, ...] = (
+    "将要", "即将", "必须", "须在", "准备", "打算", "计划",
+    "明天", "明日", "次日", "日后", "届时", "想要", "试图",
+    "希望", "务必", "一定", "若能", "若是", "尚未", "还未",
+    "待到", "等明天",
+)
+_COMPLETED_ASPECT_MARKERS: tuple[str, ...] = (
+    "已", "已经", "终于", "彻底", "全部", "顺利", "当场", "果然", "正式",
+)
 _CLAUSE_BREAK_RE = re.compile(r"[。！？；，\n]")
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?；;\n]+")
+_CONTRASTIVE_BREAK_RE = re.compile(r"(?:但是|不过|然而|可是|但)")
 
 _D1_FULFILL_THRESHOLD = 0.72
 _MUST_PAY_EXPIRE_GAP = 5
@@ -75,11 +89,12 @@ def _normalize_debt_key(description: str) -> str:
     """Normalize debt description for duplicate detection.
 
     Strips leading ``[debt]`` prefix, whitespace, and punctuation,
-    and returns the first 48 normalized characters.
+    returning the full lowercased normalized string (never truncated)
+    so distinct debts sharing a long prefix are never falsely merged.
     """
     cleaned = _DEBT_PREFIX_RE.sub("", str(description or ""))
     cleaned = _NON_WORD_RE.sub("", cleaned).lower()
-    return cleaned[:48]
+    return cleaned
 
 
 def _mark_debt_abandoned(
@@ -117,9 +132,23 @@ def _mark_debt_abandoned(
     )
 
 
-def _extract_zh_segments(description: str) -> list[str]:
-    """Extract clean Chinese content segments after stripping stop words/particles."""
+def _extract_zh_segments(
+    description: str,
+    character_names: set[str] | None = None,
+) -> list[str]:
+    """Extract clean Chinese content segments after stripping character names, stop words, and particles."""
     text = _DEBT_PREFIX_RE.sub("", str(description or ""))
+    # Strip known character names first so mentioning a character alone never counts as an event token
+    if character_names:
+        clean_names = sorted(
+            (str(n).strip() for n in character_names if len(str(n).strip()) >= 2),
+            key=len,
+            reverse=True,
+        )
+        for cname in clean_names:
+            if cname in text:
+                text = text.replace(cname, "|")
+
     # Replace stop words with delimiters so adjacent words don't merge falsely
     for sw in sorted(_STOP_WORDS, key=len, reverse=True):
         if sw in text:
@@ -141,13 +170,16 @@ def _extract_zh_segments(description: str) -> list[str]:
     return segments
 
 
-def _extract_content_tokens(description: str) -> list[str]:
+def _extract_content_tokens(
+    description: str,
+    character_names: set[str] | None = None,
+) -> list[str]:
     """Extract meaningful 2–4 char Chinese content tokens from a debt description."""
-    stop_set = set(_STOP_WORDS)
+    stop_set = set(_STOP_WORDS) | set(_RESOLUTION_SIGNALS)
     tokens: list[str] = []
     seen: set[str] = set()
 
-    for seg in _extract_zh_segments(description):
+    for seg in _extract_zh_segments(description, character_names=character_names):
         n = len(seg)
         if n <= 4:
             if seg not in stop_set and seg not in seen:
@@ -185,105 +217,101 @@ def _is_negated(text: str, pos: int) -> bool:
     return any(neg in clause_prefix for neg in _NEGATION_PREFIXES)
 
 
-def _find_all_positions(text: str, needle: str) -> list[int]:
-    """Return all start indices of *needle* inside *text*."""
-    positions: list[int] = []
-    if not text or not needle:
-        return positions
-    start = 0
-    while True:
-        pos = text.find(needle, start)
-        if pos == -1:
-            break
-        positions.append(pos)
-        start = pos + 1
-    return positions
+def _has_future_intent(sentence: str, sig_pos: int) -> bool:
+    """Return True if the signal at *sig_pos* is preceded by a future/intent/plan marker.
+
+    For the narrative temporal transition ``次日`` ("the next day"), if ``次日`` is
+    the only matched marker and an explicit completion aspect marker (e.g. ``已``,
+    ``已经``, ``终于``) appears between ``次日`` and the resolution signal (such as
+    ``次日已查清失踪账本的伪造真相``), treat it as completed past narration rather
+    than future intent.
+    """
+    if sig_pos <= 0 or not sentence:
+        return False
+    prefix = sentence[:sig_pos]
+    active_prefix = _CONTRASTIVE_BREAK_RE.split(prefix)[-1]
+    matched_markers = [m for m in _FUTURE_INTENT_MARKERS if m in active_prefix]
+    if not matched_markers:
+        return False
+    if matched_markers == ["次日"]:
+        after_next_day = active_prefix.rsplit("次日", 1)[-1]
+        if any(cm in after_next_day for cm in _COMPLETED_ASPECT_MARKERS):
+            return False
+    return True
 
 
-def _find_unnegated_signal_in_range(text: str, start: int, end: int) -> str:
-    """Find the first un-negated resolution signal inside ``text[start:end]``."""
-    if not text or start >= end:
+def _is_signal_blocked_in_sentence(sentence: str, sig_pos: int) -> bool:
+    """Return True if a resolution signal at *sig_pos* is negated or future-intended."""
+    if _is_negated(sentence, sig_pos):
+        return True
+    if _has_future_intent(sentence, sig_pos):
+        return True
+    active_prefix = _CONTRASTIVE_BREAK_RE.split(sentence[:sig_pos])[-1]
+    clause_prefix = _CLAUSE_BREAK_RE.split(active_prefix)[-1]
+    return any(neg in clause_prefix for neg in _STRONG_CLAUSE_NEGATIONS)
+
+
+def _find_valid_signal_in_sentence(sentence: str) -> str:
+    """Return the first un-negated, non-future resolution signal in *sentence*."""
+    if not sentence:
         return ""
     for sig in _RESOLUTION_SIGNALS:
-        search_from = start
-        while search_from < end:
-            sig_pos = text.find(sig, search_from, end)
+        search_from = 0
+        while search_from < len(sentence):
+            sig_pos = sentence.find(sig, search_from)
             if sig_pos == -1:
                 break
-            if not _is_negated(text, sig_pos):
+            if not _is_signal_blocked_in_sentence(sentence, sig_pos):
                 return sig
             search_from = sig_pos + 1
     return ""
 
 
-def _match_debt_in_text(
-    description: str,
-    haystack: str,
-    chapter_summary: str = "",
+def _match_debt_in_sentence(
+    segments: list[str],
+    total_slots: int,
+    sentence: str,
+    stop_set: set[str],
+    signal_set: set[str],
 ) -> tuple[bool, list[str], str]:
-    """Determine if a debt description is lexically resolved in *haystack*.
-
-    Uses greedy non-overlapping 2-char matching within cleaned Chinese segments
-    so a single 3-char word (e.g. ``黑衣人``) cannot double-count as two
-    overlapping bigrams. Requires either:
-    - an un-negated resolution signal within ``±_NEAR_SIGNAL_WINDOW`` chars of
-      any occurrence of a matched content token in *haystack*, OR
-    - both matched token(s) and an un-negated resolution signal inside
-      *chapter_summary*.
-
-    Returns:
-        ``(matched, matched_tokens, matched_signal)``
-    """
-    if not haystack or not description:
+    """Check whether *sentence* contains BOTH sufficient event tokens AND a valid signal."""
+    sig = _find_valid_signal_in_sentence(sentence)
+    if not sig:
         return False, [], ""
 
-    stop_set = set(_STOP_WORDS)
-    segments = _extract_zh_segments(description)
-    if not segments:
-        return False, [], ""
-
-    # Count total non-overlapping content slots (approx 2-char units)
-    total_slots = 0
     matched_tokens: list[str] = []
-    matched_spans: list[tuple[int, int]] = []
     seen_matched: set[str] = set()
-    seen_spans: set[tuple[int, int]] = set()
 
     for seg in segments:
         seg_len = len(seg)
         if seg_len < 2:
             continue
-        total_slots += max(1, (seg_len + 1) // 2) if seg_len >= 4 else 1
 
-        # Greedy non-overlapping scan across the segment
+        # Greedy non-overlapping scan across the segment inside this single sentence
         i = 0
         while i <= seg_len - 2:
             matched_here = False
-            # Try 4, 3, 2 char spans preferring longer exact matches first
             for span in (4, 3, 2):
                 if i + span > seg_len:
                     continue
                 cand = seg[i : i + span]
-                if cand in stop_set:
+                if cand in stop_set or cand in signal_set:
                     continue
-                positions = _find_all_positions(haystack, cand)
-                if positions:
+                if cand in sentence:
                     if span == 4:
-                        # A 4-char match represents two 2-char content concepts
                         left, right = cand[:2], cand[2:]
                         for part in (left, right):
-                            if part not in stop_set and part not in seen_matched:
+                            if (
+                                part not in stop_set
+                                and part not in signal_set
+                                and part not in seen_matched
+                            ):
                                 seen_matched.add(part)
                                 matched_tokens.append(part)
                     else:
                         if cand not in seen_matched:
                             seen_matched.add(cand)
                             matched_tokens.append(cand)
-                    for pos in positions:
-                        span_key = (pos, span)
-                        if span_key not in seen_spans:
-                            seen_spans.add(span_key)
-                            matched_spans.append(span_key)
                     i += span
                     matched_here = True
                     break
@@ -293,9 +321,9 @@ def _match_debt_in_text(
     if not matched_tokens:
         return False, [], ""
 
-    # Check token threshold:
-    # - >= 2 distinct content tokens, OR
-    # - >= 45% token overlap when description is short (total_slots <= 2)
+    # Token threshold:
+    # - >= 2 distinct non-signal event tokens in the SAME sentence, OR
+    # - >= 45% overlap when the debt description is very short (total_slots <= 2)
     overlap_ratio = len(matched_tokens) / max(1, total_slots)
     is_short_desc = total_slots <= 2
     tokens_sufficient = len(matched_tokens) >= 2 or (
@@ -304,23 +332,62 @@ def _match_debt_in_text(
     if not tokens_sufficient:
         return False, matched_tokens, ""
 
-    # Option 1: BOTH matched token(s) AND an un-negated signal inside chapter_summary
-    if chapter_summary and any(tok in chapter_summary for tok in matched_tokens):
-        sig = _find_unnegated_signal_in_range(chapter_summary, 0, len(chapter_summary))
-        if sig:
-            return True, matched_tokens, sig
+    return True, matched_tokens, sig
 
-    # Option 2: Un-negated resolution signal within ±_NEAR_SIGNAL_WINDOW of ANY occurrence
-    # of a matched content token (applies to BOTH >=2 tokens and 1-token short descriptions)
-    haystack_len = len(haystack)
-    for pos, tok_len in matched_spans:
-        start = max(0, pos - _NEAR_SIGNAL_WINDOW)
-        end = min(haystack_len, pos + tok_len + _NEAR_SIGNAL_WINDOW)
-        sig = _find_unnegated_signal_in_range(haystack, start, end)
-        if sig:
-            return True, matched_tokens, sig
 
-    return False, matched_tokens, ""
+def _match_debt_in_text(
+    description: str,
+    haystack: str,
+    chapter_summary: str = "",
+    *,
+    character_names: set[str] | None = None,
+) -> tuple[bool, list[str], str]:
+    """Determine if a debt description is lexically resolved in *haystack*.
+
+    Splits *chapter_summary* and *haystack* into sentences and requires
+    sufficient matched non-character, non-signal event content token(s) AND an
+    un-negated, non-future resolution signal to co-occur in the **same sentence**.
+
+    Returns:
+        ``(matched, matched_tokens, matched_signal)``
+    """
+    if (not haystack and not chapter_summary) or not description:
+        return False, [], ""
+
+    stop_set = set(_STOP_WORDS)
+    signal_set = set(_RESOLUTION_SIGNALS)
+    segments = _extract_zh_segments(description, character_names=character_names)
+    if not segments:
+        return False, [], ""
+
+    # Count non-overlapping event content slots (excluding standalone signal-only segments)
+    total_slots = 0
+    for seg in segments:
+        seg_len = len(seg)
+        if seg_len < 2 or seg in signal_set:
+            continue
+        total_slots += max(1, (seg_len + 1) // 2) if seg_len >= 4 else 1
+
+    if total_slots == 0:
+        return False, [], ""
+
+    candidate_sentences: list[str] = []
+    for block in (chapter_summary, haystack):
+        if not block:
+            continue
+        for raw_sent in _SENTENCE_SPLIT_RE.split(block):
+            sent = raw_sent.strip()
+            if sent:
+                candidate_sentences.append(sent)
+
+    for sent in candidate_sentences:
+        matched, tokens, sig = _match_debt_in_sentence(
+            segments, total_slots, sent, stop_set, signal_set
+        )
+        if matched:
+            return True, tokens, sig
+
+    return False, [], ""
 
 
 def _dedup_open_debts(
@@ -459,6 +526,24 @@ def _load_novel_chapters(novel_dir: Path) -> list[tuple[int, str, str]]:
     return loaded
 
 
+def _load_novel_character_names(novel_dir: Path) -> set[str]:
+    """Read character names from ``novel.json`` (read-only) for token filtering."""
+    novel_json = novel_dir / "novel.json"
+    if not novel_json.is_file():
+        return set()
+    try:
+        ndata = json.loads(novel_json.read_text(encoding="utf-8"))
+        names: set[str] = set()
+        for ch in ndata.get("characters") or []:
+            if isinstance(ch, dict):
+                name = str(ch.get("name") or "").strip()
+                if len(name) >= 2:
+                    names.add(name)
+        return names
+    except Exception:
+        return set()
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -472,6 +557,8 @@ def reconcile_chapter_debts(
     chapter_summary: str = "",
     decision_gate: Any | None = None,
     max_d1_batch: int = 8,
+    character_names: set[str] | None = None,
+    allow_long_tail_heuristic: bool = False,
 ) -> dict[str, Any]:
     """Reconcile open narrative debts strictly before *chapter_number*.
 
@@ -484,6 +571,12 @@ def reconcile_chapter_debts(
             concurrent ``noul`` fulfillment evaluation.
         max_d1_batch: Maximum number of open debts evaluated per single
             ``decision_gate.evaluate`` call.
+        character_names: Optional set of known character names excluded from
+            counting as event content tokens.
+        allow_long_tail_heuristic: When ``False`` (default), Step C heuristic
+            lexical matching never silently fulfills ``long_tail_payoff`` debts
+            (only ``d1-2B``, explicit ``foreshadowing_collected``, or author
+            confirmation may resolve long-tail payoffs).
 
     Returns:
         Dict ``{"checked", "fulfilled", "abandoned", "items", "mode"}``.
@@ -597,7 +690,11 @@ def reconcile_chapter_debts(
             )
 
     # --- Step C: Deterministic Chinese lexical + short-term expiration ---
-    haystack = f"{chapter_summary or ''}\n{chapter_text or ''}".strip()
+    char_name_set: set[str] | None = (
+        {str(n).strip() for n in character_names if str(n).strip()}
+        if character_names
+        else None
+    )
 
     for debt in remaining_open:
         debt_id = str(debt.get("debt_id") or "")
@@ -611,9 +708,12 @@ def reconcile_chapter_debts(
         except (TypeError, ValueError):
             src_ch = 0
 
-        if haystack:
+        if has_content and (allow_long_tail_heuristic or debt_type != "long_tail_payoff"):
             matched, matched_tokens, sig = _match_debt_in_text(
-                desc, haystack, chapter_summary=chapter_summary or ""
+                desc,
+                chapter_text or "",
+                chapter_summary=chapter_summary or "",
+                character_names=char_name_set,
             )
             if matched:
                 note = f"第{chapter_number}章自动核销（剧情已推进解决）"
@@ -697,6 +797,7 @@ def reconcile_novel_debts(
             gate = None
 
     chapters = _load_novel_chapters(novel_path)
+    character_names = _load_novel_character_names(novel_path)
     # Check volume_health_audit.json existence (read-only check; never mutate novel.json)
     _audit_exists = (novel_path / "volume_health_audit.json").exists()
     if _audit_exists:
@@ -741,6 +842,7 @@ def reconcile_novel_debts(
                 ch_text,
                 chapter_summary=ch_summary,
                 decision_gate=gate,
+                character_names=character_names,
             )
             total_fulfilled += int(res.get("fulfilled", 0))
             total_abandoned += int(res.get("abandoned", 0))
