@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v4.8-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v4.9-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -37,7 +37,11 @@
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
 
-### 小说创作者工作台重构 & 实测视觉/体检质量打磨（v4.8） `NEW`
+### 划词 AI 局部流式精修 & 叙事债自动核销闭环（v4.9） `NEW`
+- **双栏编辑器「划词 AI 伴写」（`inline_rewriter.py` + `POST .../inline-rewrite/stream` + `chapters-section.tsx`）** — 阅读与编辑双模式选中任意段落（或一键选中首段）即可唤出 5 模式精修条（去 AI 味 / 扩写画面 / 加强冲突 / 改为对话 / 自定义指令），SSE 实时逐字吐字预览 + LCS 行内红绿 Diff 对比 + 一键「采纳并保存」与按章撤销栈（无 API Key 时自动走本地去 AI 味规则润色）
+- **叙事债自动核销引擎（`debt_reconciler.py` + `state_writeback.py` + `POST .../narrative/reconcile-debts`）** — 写完每章自动执行三步核销（重复债归一化去重 + 可选 `d1-2B` 零 Token 并发核验 + 中文完结信号词法核销与短期 `must_pay_next` 跨 5 章自然归档，绝不误删 `long_tail_payoff` 长线伏笔），并在「主编体检」「叙事控制」提供一键智能核销入口
+
+### 小说创作者工作台重构 & 实测视觉/体检质量打磨（v4.8）
 - **5 阶段单行工作台 + 双栏沉浸读写器（`novel/[id]/page.tsx` + `chapters-section.tsx` + `overview-section.tsx`）** — 将顶部 14 个平铺按钮重构为 `创作总览 / 正文读写 / 资产圣经 / 主编体检 / 发布宣发` 5 大阶段主导航与轻量二级切换；「正文读写」升级为左目录（搜索/筛选/批量发布）+ 右沉浸式中文阅读/编辑双栏画布（字号切换、本章一键广播剧/漫剧/校对）；总览升级书本英雄卡与快捷动线，全球侧边栏支持一键折叠释放写作宽屏画布
 - **实测视觉与 128K 体检精准修复（`publishing_kit.py` + `character_portrait.py` + `storyboard_renderer.py` + `volume_health_audit.py`）** — 自动识别并跳过离线占位定妆卡避免推文封面标题叠字、渲染前剥离中文字体不支持的 emoji 消灭 `□` 豆腐块、新增中文避头尾标点换行与内部提示词清洗消灭分镜卡孤立标点/prompt 外露、校准 128K 体检分类扣分封顶与债务归一化去重
 

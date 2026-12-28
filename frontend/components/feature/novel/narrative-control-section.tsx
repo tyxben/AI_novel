@@ -1,6 +1,8 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { api, type ReconcileDebtsResponse } from "@/lib/api-client";
 import {
   useNarrativeOverview,
   useNarrativeDebts,
@@ -17,6 +19,10 @@ import {
   ChevronUp,
   Search,
   Check,
+  CheckCheck,
+  CheckCircle2,
+  AlertCircle,
+  X,
 } from "lucide-react";
 import {
   btnSecondary,
@@ -36,6 +42,7 @@ export const DEBT_STATUS_STYLES: Record<string, { bg: string; border: string }> 
   pending: { bg: "bg-amber-50", border: "border-amber-200" },
   overdue: { bg: "bg-rose-50", border: "border-rose-200" },
   fulfilled: { bg: "bg-emerald-50", border: "border-emerald-200" },
+  abandoned: { bg: "bg-slate-50", border: "border-slate-200" },
 };
 
 export const ARC_PHASE_STYLES: Record<string, { bg: string; text: string; label: string }> = {
@@ -250,9 +257,21 @@ export function KnowledgeGraphVisualization({
 }
 
 export function NarrativeControlSection({ novelId }: { novelId: string }) {
+  const queryClient = useQueryClient();
   const [debtFilter, setDebtFilter] = useState("all");
   const [graphOpen, setGraphOpen] = useState(false);
   const [selectedBriefChapter, setSelectedBriefChapter] = useState<number | null>(null);
+  const [reconcilingDebts, setReconcilingDebts] = useState(false);
+  const [reconcileResult, setReconcileResult] = useState<ReconcileDebtsResponse | null>(null);
+  const [reconcileError, setReconcileError] = useState<string | null>(null);
+  const activeNovelIdRef = useRef(novelId);
+
+  useEffect(() => {
+    activeNovelIdRef.current = novelId;
+    setReconcilingDebts(false);
+    setReconcileResult(null);
+    setReconcileError(null);
+  }, [novelId]);
 
   const { data: overview, isLoading: overviewLoading } = useNarrativeOverview(novelId);
   const { data: debts, isLoading: debtsLoading } = useNarrativeDebts(novelId, debtFilter);
@@ -263,11 +282,36 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
   const fulfillDebt = useFulfillDebt(novelId);
   // NOTE: rebuild-narrative feature removed (architecture-rework-2026 Phase 0).
 
+  const handleReconcileDebts = async () => {
+    const targetNovelId = novelId;
+    setReconcilingDebts(true);
+    setReconcileError(null);
+    try {
+      const res = await api.reconcileNovelDebts(targetNovelId, false);
+      queryClient.invalidateQueries({ queryKey: ["narrative-debts", targetNovelId] });
+      queryClient.invalidateQueries({ queryKey: ["narrative-overview", targetNovelId] });
+      queryClient.invalidateQueries({ queryKey: ["volumes-summary", targetNovelId] });
+      queryClient.invalidateQueries({ queryKey: ["novel", targetNovelId] });
+      if (activeNovelIdRef.current !== targetNovelId) return;
+      setReconcileResult(res);
+    } catch (err) {
+      if (activeNovelIdRef.current !== targetNovelId) return;
+      setReconcileError(
+        err instanceof Error ? err.message : "智能核销债务失败，请稍后重试。"
+      );
+    } finally {
+      if (activeNovelIdRef.current === targetNovelId) {
+        setReconcilingDebts(false);
+      }
+    }
+  };
+
   const debtFilterTabs = [
     { key: "all", label: "全部" },
     { key: "pending", label: "待处理" },
     { key: "overdue", label: "逾期" },
     { key: "fulfilled", label: "已兑现" },
+    { key: "abandoned", label: "已归档" },
   ];
 
   return (
@@ -357,18 +401,71 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
 
       {/* B. Debts Panel */}
       <Panel title="叙事债务">
-        {/* Filter tabs */}
-        <div className="mb-4 flex gap-2">
-          {debtFilterTabs.map((tab) => (
-            <button
-              key={tab.key}
-              onClick={() => setDebtFilter(tab.key)}
-              className={debtFilter === tab.key ? tabActive : tabInactive}
-            >
-              {tab.label}
-            </button>
-          ))}
+        {/* Filter tabs & Reconcile action */}
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-2">
+            {debtFilterTabs.map((tab) => (
+              <button
+                key={tab.key}
+                onClick={() => setDebtFilter(tab.key)}
+                className={debtFilter === tab.key ? tabActive : tabInactive}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleReconcileDebts()}
+            disabled={reconcilingDebts}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-ink transition hover:bg-shell cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {reconcilingDebts ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+            ) : (
+              <CheckCheck className="h-3.5 w-3.5 text-emerald-600" />
+            )}
+            {reconcilingDebts ? "正在核销..." : "一键智能核销"}
+          </button>
         </div>
+
+        {reconcileResult && (
+          <div className="mb-4 flex items-start justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800">
+            <div className="flex items-start gap-2">
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              <span>
+                已核销 {reconcileResult.fulfilled_count} 条已兑现债务 · 归档{" "}
+                {reconcileResult.abandoned_count} 条重复/过期债 · 剩余{" "}
+                {reconcileResult.remaining_open} 条有效待办
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReconcileResult(null)}
+              className="text-emerald-600 hover:text-emerald-800"
+              aria-label="关闭核销提示"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {reconcileError && (
+          <div className="mb-4 flex items-start justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{reconcileError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReconcileError(null)}
+              className="text-rose-500 hover:text-rose-700"
+              aria-label="关闭错误提示"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {debtsLoading ? (
           <div className="flex items-center justify-center py-8 text-slate-400">
@@ -402,11 +499,26 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
                       return (
                         <tr key={debt.id ?? idx} className="hover:bg-slate-50 transition-colors">
                           <td className="px-3 py-1.5 w-8">
-                            <span className={`inline-block h-2 w-2 rounded-full ${
-                              debt.status === "fulfilled" ? "bg-emerald-500" :
-                              debt.status === "overdue" ? "bg-rose-500" :
-                              "bg-amber-400"
-                            }`} title={debt.status === "fulfilled" ? "已兑现" : debt.status === "overdue" ? "已逾期" : "待处理"} />
+                            <span
+                              className={`inline-block h-2 w-2 rounded-full ${
+                                debt.status === "fulfilled"
+                                  ? "bg-emerald-500"
+                                  : debt.status === "overdue"
+                                    ? "bg-rose-500"
+                                    : debt.status === "abandoned"
+                                      ? "bg-slate-300"
+                                      : "bg-amber-400"
+                              }`}
+                              title={
+                                debt.status === "fulfilled"
+                                  ? "已兑现"
+                                  : debt.status === "overdue"
+                                    ? "已逾期"
+                                    : debt.status === "abandoned"
+                                      ? "已归档"
+                                      : "待处理"
+                              }
+                            />
                           </td>
                           <td className="px-3 py-1.5 w-16">
                             <span className={`inline-flex rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${typeStyle.bg} ${typeStyle.text}`}>
@@ -417,11 +529,21 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
                           <td className="px-3 py-1.5 text-slate-700 max-w-0">
                             <p className="truncate" title={debt.description}>{debt.description}</p>
                             {debt.fulfillment_note && (
-                              <p className="truncate text-[10px] text-emerald-600 mt-0.5" title={debt.fulfillment_note}>{debt.fulfillment_note}</p>
+                              <p
+                                className={`truncate text-[10px] mt-0.5 ${
+                                  debt.status === "abandoned"
+                                    ? "text-slate-500"
+                                    : "text-emerald-600"
+                                }`}
+                                title={debt.fulfillment_note}
+                              >
+                                {debt.fulfillment_note}
+                              </p>
                             )}
                           </td>
                           <td className="px-3 py-1.5 w-14">
-                            {debt.status !== "fulfilled" && (
+                            {debt.status !== "fulfilled" &&
+                              debt.status !== "abandoned" && (
                               <button
                                 onClick={() => fulfillDebt.mutate(debt.id)}
                                 disabled={fulfillDebt.isPending}

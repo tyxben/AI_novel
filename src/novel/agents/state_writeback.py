@@ -1364,6 +1364,34 @@ def state_writeback_node(state: NovelState, config: Optional[RunnableConfig] = N
             except Exception:
                 pass
 
+    # --- Step 3.5: Narrative debt auto-reconciliation (non-blocking) ---
+    if obligation_tracker is not None and chapter_text:
+        try:
+            from src.novel.services.debt_reconciler import reconcile_chapter_debts
+
+            reconcile_summary_text = str(
+                committed_extract.get("actual_summary")
+                or changes.get("outline_summary")
+                or ""
+            )
+            reconcile_res = reconcile_chapter_debts(
+                obligation_tracker,
+                current_chapter,
+                chapter_text,
+                chapter_summary=reconcile_summary_text,
+                decision_gate=None,
+            )
+            reconciled_fulfilled = int(reconcile_res.get("fulfilled", 0))
+            if reconciled_fulfilled:
+                summary["debts_fulfilled"] = (
+                    int(summary.get("debts_fulfilled", 0)) + reconciled_fulfilled
+                )
+            reconciled_abandoned = int(reconcile_res.get("abandoned", 0))
+            if reconciled_abandoned:
+                summary["debts_abandoned"] = reconciled_abandoned
+        except Exception as exc:
+            log.warning("StateWriteback: 叙事债自动核销失败（非阻塞）: %s", exc)
+
     # --- Step 4: Narrative debt registration（优先消费合并提取结果，必要时补充 DebtExtractor） ---
     debts_added = 0
     if obligation_tracker is not None:

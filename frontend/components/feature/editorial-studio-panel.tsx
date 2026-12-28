@@ -2,11 +2,13 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { api, type ReconcileDebtsResponse } from "@/lib/api-client";
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
   BookOpen,
+  CheckCheck,
   CheckCircle2,
   Cpu,
   FileCheck2,
@@ -20,6 +22,7 @@ import {
   TrendingUp,
   UserX,
   Wand2,
+  X,
 } from "lucide-react";
 
 const API_BASE =
@@ -829,6 +832,9 @@ export function EditorialStudioPanel({
   const [auditReport, setAuditReport] = useState<VolumeHealthAuditReport | null>(null);
   const [auditError, setAuditError] = useState<string | null>(null);
   const [selectedCurveChapter, setSelectedCurveChapter] = useState<number | null>(null);
+  const [reconcilingDebts, setReconcilingDebts] = useState<boolean>(false);
+  const [reconcileResult, setReconcileResult] = useState<ReconcileDebtsResponse | null>(null);
+  const [reconcileError, setReconcileError] = useState<string | null>(null);
 
   // --- Sub-tab 2: Golden Three Polish Studio State ---
   const [goldenUseDecisionGate, setGoldenUseDecisionGate] = useState<boolean>(true);
@@ -848,6 +854,7 @@ export function EditorialStudioPanel({
   const [applyNotice, setApplyNotice] = useState<string | null>(null);
 
   // AbortController refs for unmount / novelId switch cleanup
+  const activeNovelIdRef = useRef<string>(novelId);
   const auditGetAbortRef = useRef<AbortController | null>(null);
   const auditPostAbortRef = useRef<AbortController | null>(null);
   const goldenGetAbortRef = useRef<AbortController | null>(null);
@@ -864,10 +871,14 @@ export function EditorialStudioPanel({
 
   // Reset state & abort in-flight requests when novelId changes or on unmount
   useEffect(() => {
+    activeNovelIdRef.current = novelId;
     setAuditReport(null);
     setAuditExists(false);
     setAuditError(null);
     setSelectedCurveChapter(null);
+    setReconcilingDebts(false);
+    setReconcileResult(null);
+    setReconcileError(null);
     setGoldenDiagnosis(null);
     setGoldenError(null);
     setSelectedGoldenChapter(1);
@@ -1122,6 +1133,52 @@ export function EditorialStudioPanel({
     },
     [abResult, novelId, fetchGoldenThree, goldenUseDecisionGate, queryClient]
   );
+
+  // Reconcile Fulfilled / Stale Debts (POST)
+  const handleReconcileDebts = useCallback(async () => {
+    const targetNovelId = novelId;
+    setReconcilingDebts(true);
+    setReconcileError(null);
+    try {
+      const res = await api.reconcileNovelDebts(targetNovelId, false);
+
+      // Invalidate narrative & volume audit queries across tabs
+      queryClient.invalidateQueries({ queryKey: ["narrative-debts", targetNovelId] });
+      queryClient.invalidateQueries({ queryKey: ["narrative-overview", targetNovelId] });
+      queryClient.invalidateQueries({ queryKey: ["volumes-summary", targetNovelId] });
+      queryClient.invalidateQueries({ queryKey: ["novel", targetNovelId] });
+
+      if (activeNovelIdRef.current !== targetNovelId) return;
+
+      setReconcileResult(res);
+
+      // Immediately reflect reconciled debts in current volume audit card & KPI
+      const reconciledIds = new Set(
+        (res.reconciled_items ?? []).map((item) => item.debt_id)
+      );
+      if (reconciledIds.size > 0) {
+        setAuditReport((prev) =>
+          prev
+            ? {
+                ...prev,
+                unfulfilled_debts: prev.unfulfilled_debts.filter(
+                  (debt) => !reconciledIds.has(debt.id)
+                ),
+              }
+            : prev
+        );
+      }
+    } catch (err) {
+      if (activeNovelIdRef.current !== targetNovelId) return;
+      setReconcileError(
+        err instanceof Error ? err.message : "智能核销债务失败，请稍后重试。"
+      );
+    } finally {
+      if (activeNovelIdRef.current === targetNovelId) {
+        setReconcilingDebts(false);
+      }
+    }
+  }, [novelId, queryClient]);
 
   // Derived active golden chapter
   const activeGoldenChapterObj = useMemo(() => {
@@ -1622,15 +1679,68 @@ export function EditorialStudioPanel({
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
                 {/* Unfulfilled Debts */}
                 <div className="rounded-[20px] border border-slate-200 bg-white p-5">
-                  <div className="mb-3 flex items-center justify-between">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                     <h3 className="flex items-center gap-2 text-base font-semibold text-ink">
                       <Layers className="h-4 w-4 text-indigo-600" />
                       未兑现伏笔与叙事债务
                     </h3>
-                    <span className="rounded-full bg-shell px-2.5 py-0.5 text-xs font-semibold text-slate-600">
-                      {auditReport.unfulfilled_debts.length} 条
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleReconcileDebts()}
+                        disabled={reconcilingDebts}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-ink transition hover:bg-shell cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {reconcilingDebts ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                        ) : (
+                          <CheckCheck className="h-3.5 w-3.5 text-emerald-600" />
+                        )}
+                        {reconcilingDebts ? "正在核销..." : "一键智能核销"}
+                      </button>
+                      <span className="rounded-full bg-shell px-2.5 py-0.5 text-xs font-semibold text-slate-600">
+                        {auditReport.unfulfilled_debts.length} 条
+                      </span>
+                    </div>
                   </div>
+
+                  {reconcileResult && (
+                    <div className="mb-3 flex items-start justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800">
+                      <div className="flex items-start gap-2">
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                        <span>
+                          已核销 {reconcileResult.fulfilled_count} 条已兑现债务 · 归档{" "}
+                          {reconcileResult.abandoned_count} 条重复/过期债 · 剩余{" "}
+                          {reconcileResult.remaining_open} 条有效待办
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setReconcileResult(null)}
+                        className="text-emerald-600 hover:text-emerald-800"
+                        aria-label="关闭核销提示"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {reconcileError && (
+                    <div className="mb-3 flex items-start justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{reconcileError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setReconcileError(null)}
+                        className="text-rose-500 hover:text-rose-700"
+                        aria-label="关闭错误提示"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
 
                   {auditReport.unfulfilled_debts.length === 0 ? (
                     <div className="flex items-center gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-4 text-sm text-emerald-800">

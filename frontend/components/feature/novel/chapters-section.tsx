@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import {
   useChapter,
   useSaveChapter,
@@ -9,6 +9,11 @@ import {
   usePublishChapters,
   useUpdateChapterMetadata,
 } from "@/lib/hooks";
+import {
+  streamInlineRewrite,
+  type InlineRewriteMode,
+  type InlineRewriteResult,
+} from "@/lib/api-client";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
 import {
@@ -27,6 +32,11 @@ import {
   X,
   SlidersHorizontal,
   Sparkles,
+  Wand2,
+  Undo2,
+  RotateCw,
+  Square,
+  AlertCircle,
 } from "lucide-react";
 import {
   btnPrimary,
@@ -51,6 +61,202 @@ const ISSUE_TYPE_LABELS: Record<string, string> = {
   word_choice: "用词",
   redundancy: "冗余",
 };
+
+interface InlineSelection {
+  text: string;
+  startIdx: number;
+  endIdx: number;
+}
+
+interface ParagraphRange {
+  text: string;
+  startIdx: number;
+  endIdx: number;
+}
+
+interface DiffSegment {
+  text: string;
+  changed: boolean;
+}
+
+const INLINE_REWRITE_MODES: Array<{
+  key: InlineRewriteMode;
+  label: string;
+}> = [
+  { key: "deai", label: "去 AI 味" },
+  { key: "expand", label: "扩写画面" },
+  { key: "intensify", label: "加强冲突" },
+  { key: "dialogue", label: "改为对话" },
+  { key: "custom", label: "自定义" },
+];
+
+const INLINE_MODE_LABELS: Record<string, string> = {
+  deai: "去 AI 味",
+  expand: "扩写画面",
+  intensify: "加强冲突",
+  dialogue: "改为对话",
+  custom: "自定义精修",
+};
+
+function extractParagraphsWithRanges(fullText: string): ParagraphRange[] {
+  if (!fullText) return [];
+  const results: ParagraphRange[] = [];
+  const regex = /[^\n]+/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(fullText)) !== null) {
+    const raw = match[0];
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lead = raw.indexOf(trimmed);
+    const startIdx = match.index + lead;
+    results.push({
+      text: trimmed,
+      startIdx,
+      endIdx: startIdx + trimmed.length,
+    });
+  }
+  return results;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findSelectionInText(
+  fullText: string,
+  selectedTrimmed: string,
+  searchFrom = 0
+): InlineSelection | null {
+  if (!fullText || !selectedTrimmed) return null;
+
+  // 1. Exact match starting from hint offset, then fallback to whole text
+  let idx = fullText.indexOf(selectedTrimmed, Math.max(0, searchFrom));
+  if (idx === -1 && searchFrom > 0) {
+    idx = fullText.indexOf(selectedTrimmed);
+  }
+  if (idx !== -1) {
+    return {
+      text: fullText.slice(idx, idx + selectedTrimmed.length),
+      startIdx: idx,
+      endIdx: idx + selectedTrimmed.length,
+    };
+  }
+
+  // 2. Flexible whitespace/newline match for cross-paragraph selections
+  const parts = selectedTrimmed
+    .split(/\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+
+  const pattern = parts.map(escapeRegExp).join("\\s+");
+  const re = new RegExp(pattern);
+
+  if (searchFrom > 0) {
+    const sliced = fullText.slice(searchFrom);
+    const m = re.exec(sliced);
+    if (m) {
+      const startIdx = searchFrom + m.index;
+      const endIdx = startIdx + m[0].length;
+      return { text: fullText.slice(startIdx, endIdx), startIdx, endIdx };
+    }
+  }
+
+  const mAll = re.exec(fullText);
+  if (mAll) {
+    const startIdx = mAll.index;
+    const endIdx = startIdx + mAll[0].length;
+    return { text: fullText.slice(startIdx, endIdx), startIdx, endIdx };
+  }
+
+  return null;
+}
+
+function getParagraphElementFromNode(node: Node | null): HTMLElement | null {
+  let curr: Node | null = node;
+  while (curr) {
+    if (curr instanceof HTMLElement && curr.hasAttribute("data-para-idx")) {
+      return curr;
+    }
+    curr = curr.parentNode;
+  }
+  return null;
+}
+
+function getParagraphIdxFromNode(node: Node | null): number | null {
+  const el = getParagraphElementFromNode(node);
+  if (!el) return null;
+  const attr = el.getAttribute("data-para-idx");
+  if (attr === null) return null;
+  const parsed = Number.parseInt(attr, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function splitIntoDiffTokens(text: string): string[] {
+  if (!text) return [];
+  const tokens = text.match(/[^。！？；\n]+[。！？；\n]*|[。！？；\n]+/g);
+  return tokens && tokens.length > 0 ? tokens : [text];
+}
+
+function computeSentenceDiff(
+  original: string,
+  rewritten: string
+): { originalSegments: DiffSegment[]; rewrittenSegments: DiffSegment[] } {
+  const a = splitIntoDiffTokens(original);
+  const b = splitIntoDiffTokens(rewritten);
+  const m = a.length;
+  const n = b.length;
+
+  if (m * n > 25000) {
+    const differs = original !== rewritten;
+    return {
+      originalSegments: [{ text: original, changed: differs }],
+      rewrittenSegments: [{ text: rewritten, changed: differs }],
+    };
+  }
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () =>
+    new Array<number>(n + 1).fill(0)
+  );
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+  }
+
+  const originalSegments: DiffSegment[] = [];
+  const rewrittenSegments: DiffSegment[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      originalSegments.push({ text: a[i], changed: false });
+      rewrittenSegments.push({ text: b[j], changed: false });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      originalSegments.push({ text: a[i], changed: true });
+      i++;
+    } else {
+      rewrittenSegments.push({ text: b[j], changed: true });
+      j++;
+    }
+  }
+  while (i < m) {
+    originalSegments.push({ text: a[i], changed: true });
+    i++;
+  }
+  while (j < n) {
+    rewrittenSegments.push({ text: b[j], changed: true });
+    j++;
+  }
+
+  return { originalSegments, rewrittenSegments };
+}
 
 // ─── Editable Chapter Title ───────────────────────────────────────────
 export function EditableTitle({
@@ -523,12 +729,83 @@ export function ChapterEditor({
   const [issues, setIssues] = useState<any[]>([]);
   const [selectedIssues, setSelectedIssues] = useState<Set<number>>(new Set());
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Reset per-chapter transient editor/proofread state when switching chapters
+  // Inline AI Selection Rewriter state
+  const [selection, setSelection] = useState<InlineSelection | null>(null);
+  const [showCustomInput, setShowCustomInput] = useState(false);
+  const [customInstruction, setCustomInstruction] = useState("");
+  const [rewriteStatus, setRewriteStatus] = useState<
+    "idle" | "streaming" | "done" | "error"
+  >("idle");
+  const [rewriteMode, setRewriteMode] = useState<InlineRewriteMode | null>(null);
+  const [rewriteModeLabel, setRewriteModeLabel] = useState("");
+  const [rewriteInstruction, setRewriteInstruction] = useState("");
+  const [rewriteGenMode, setRewriteGenMode] = useState<string>("");
+  const [streamedText, setStreamedText] = useState("");
+  const [rewriteResult, setRewriteResult] = useState<InlineRewriteResult | null>(
+    null
+  );
+  const [rewriteError, setRewriteError] = useState<string | null>(null);
+  const [rewriteTarget, setRewriteTarget] = useState<InlineSelection | null>(
+    null
+  );
+  const [rewriteToast, setRewriteToast] = useState<string | null>(null);
+  const [undoHistoryByChapter, setUndoHistoryByChapter] = useState<
+    Record<number, string[]>
+  >({});
+  const rewriteAbortRef = useRef<AbortController | null>(null);
+  const chapterNumRef = useRef<number>(chapterNum);
+
+  const undoHistory = undoHistoryByChapter[chapterNum] ?? [];
+
   useEffect(() => {
+    chapterNumRef.current = chapterNum;
+  }, [chapterNum]);
+
+  const clearChapterUndoHistory = useCallback((targetChapterNum: number) => {
+    setUndoHistoryByChapter((prev) => {
+      if (!(targetChapterNum in prev) || prev[targetChapterNum].length === 0) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[targetChapterNum];
+      return next;
+    });
+  }, []);
+
+  // Abort in-flight SSE stream on unmount
+  useEffect(() => {
+    return () => {
+      rewriteAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Reset undo history when switching novels
+  useEffect(() => {
+    setUndoHistoryByChapter({});
+  }, [novelId]);
+
+  // Reset per-chapter transient editor/proofread/rewrite state when switching chapters
+  useEffect(() => {
+    rewriteAbortRef.current?.abort();
+    rewriteAbortRef.current = null;
     setEditing(false);
     setIssues([]);
     setSelectedIssues(new Set());
+    setSelection(null);
+    setShowCustomInput(false);
+    setCustomInstruction("");
+    setRewriteStatus("idle");
+    setRewriteMode(null);
+    setRewriteModeLabel("");
+    setRewriteInstruction("");
+    setRewriteGenMode("");
+    setStreamedText("");
+    setRewriteResult(null);
+    setRewriteError(null);
+    setRewriteTarget(null);
+    setRewriteToast(null);
     saveMut.reset();
     proofreadMut.reset();
     applyFixesMut.reset();
@@ -550,11 +827,15 @@ export function ChapterEditor({
   };
 
   const handleSave = () => {
+    const targetChapterNum = chapterNum;
     saveMut.mutate(
-      { chapterNum, text: editText },
+      { chapterNum: targetChapterNum, text: editText },
       {
         onSuccess: () => {
-          setEditing(false);
+          clearChapterUndoHistory(targetChapterNum);
+          if (chapterNumRef.current === targetChapterNum) {
+            setEditing(false);
+          }
         },
       }
     );
@@ -572,16 +853,19 @@ export function ChapterEditor({
   };
 
   const handleApplyFixes = () => {
+    const targetChapterNum = chapterNum;
     const indices = Array.from(selectedIssues);
     applyFixesMut.mutate(
       {
-        chapterNum,
+        chapterNum: targetChapterNum,
         text: editing ? editText : data?.text ?? "",
         issues,
         selectedIndices: indices,
       },
       {
         onSuccess: (result) => {
+          clearChapterUndoHistory(targetChapterNum);
+          if (chapterNumRef.current !== targetChapterNum) return;
           if (result?.text) {
             setEditText(result.text);
             setEditing(true);
@@ -608,13 +892,298 @@ export function ChapterEditor({
     chapterMeta?.word_count ??
     (data?.text ? data.text.replace(/\s+/g, "").length : 0);
 
-  const paragraphs = useMemo(() => {
-    if (!data?.text) return [];
-    return data.text
-      .split(/\n+/)
-      .map((line: string) => line.trim())
-      .filter(Boolean);
-  }, [data?.text]);
+  const paragraphItems = useMemo(
+    () => extractParagraphsWithRanges(data?.text ?? ""),
+    [data?.text]
+  );
+
+  const activeFullText = editing ? editText : data?.text ?? "";
+
+  const handleArticleMouseUp = useCallback(() => {
+    const fullText = data?.text ?? "";
+    if (!fullText) return;
+    const sel = window.getSelection();
+    if (!sel) return;
+    const raw = sel.toString();
+    const trimmed = raw.trim();
+    if (trimmed.length < 5) return;
+
+    const anchorPara = getParagraphIdxFromNode(sel.anchorNode);
+    const focusPara = getParagraphIdxFromNode(sel.focusNode);
+    const paraCandidates = [anchorPara, focusPara].filter(
+      (idx): idx is number => idx !== null
+    );
+    const minParaIdx =
+      paraCandidates.length > 0 ? Math.min(...paraCandidates) : null;
+    let searchFrom =
+      minParaIdx !== null && paragraphItems[minParaIdx]
+        ? paragraphItems[minParaIdx].startIdx
+        : 0;
+
+    const range = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    if (
+      range &&
+      minParaIdx !== null &&
+      paragraphItems[minParaIdx] &&
+      getParagraphIdxFromNode(range.startContainer) === minParaIdx &&
+      range.startContainer.nodeType === Node.TEXT_NODE
+    ) {
+      const paraEl = getParagraphElementFromNode(range.startContainer);
+      if (paraEl) {
+        const prefixRange = document.createRange();
+        prefixRange.selectNodeContents(paraEl);
+        prefixRange.setEnd(range.startContainer, range.startOffset);
+        searchFrom += prefixRange.toString().length;
+      } else {
+        searchFrom += range.startOffset;
+      }
+    }
+
+    const found = findSelectionInText(fullText, trimmed, searchFrom);
+    if (found && found.text.trim().length >= 5) {
+      setSelection(found);
+      setRewriteToast(null);
+    }
+  }, [data?.text, paragraphItems]);
+
+  const handleTextareaSelect = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? 0;
+    if (end <= start) return;
+
+    const raw = editText.slice(start, end);
+    const trimmed = raw.trim();
+    if (trimmed.length < 5) return;
+
+    const lead = raw.indexOf(trimmed);
+    const adjStart = start + Math.max(0, lead);
+    const adjEnd = adjStart + trimmed.length;
+    setSelection({
+      text: editText.slice(adjStart, adjEnd),
+      startIdx: adjStart,
+      endIdx: adjEnd,
+    });
+    setRewriteToast(null);
+  }, [editText]);
+
+  const handleSelectFirstParagraph = useCallback(() => {
+    const list = extractParagraphsWithRanges(activeFullText);
+    if (list.length === 0) return;
+    const target = list.find((p) => p.text.length >= 5) ?? list[0];
+    setSelection({
+      text: target.text,
+      startIdx: target.startIdx,
+      endIdx: target.endIdx,
+    });
+    setRewriteToast(null);
+    if (editing && textareaRef.current) {
+      textareaRef.current.focus();
+      textareaRef.current.setSelectionRange(target.startIdx, target.endIdx);
+    }
+  }, [activeFullText, editing]);
+
+  const handleCancelRewrite = useCallback(() => {
+    rewriteAbortRef.current?.abort();
+    rewriteAbortRef.current = null;
+    setRewriteStatus("idle");
+    setStreamedText("");
+    setRewriteResult(null);
+    setRewriteError(null);
+  }, []);
+
+  const triggerInlineRewrite = useCallback(
+    async (
+      mode: InlineRewriteMode,
+      instruction?: string,
+      explicitTarget?: InlineSelection | null
+    ) => {
+      const target = explicitTarget ?? selection;
+      if (!target) return;
+      if (target.text.length < 5 || target.text.length > 4000) {
+        setRewriteTarget(target);
+        setRewriteStatus("error");
+        setRewriteError("选区长度需在 5 至 4000 字之间，请调整划选范围。");
+        return;
+      }
+      const trimmedInstruction = (instruction ?? "").trim();
+      if (mode === "custom" && !trimmedInstruction) {
+        setShowCustomInput(true);
+        return;
+      }
+
+      rewriteAbortRef.current?.abort();
+      const controller = new AbortController();
+      rewriteAbortRef.current = controller;
+
+      const fullText = editing ? editText : data?.text ?? "";
+      const beforeContext = fullText.slice(
+        Math.max(0, target.startIdx - 300),
+        target.startIdx
+      );
+      const afterContext = fullText.slice(
+        target.endIdx,
+        Math.min(fullText.length, target.endIdx + 300)
+      );
+
+      setRewriteTarget(target);
+      setRewriteMode(mode);
+      setRewriteModeLabel(INLINE_MODE_LABELS[mode] ?? mode);
+      setRewriteInstruction(trimmedInstruction);
+      setRewriteGenMode("");
+      setStreamedText("");
+      setRewriteResult(null);
+      setRewriteError(null);
+      setRewriteToast(null);
+      setRewriteStatus("streaming");
+
+      if (readerScrollRef.current) {
+        readerScrollRef.current.scrollTo({ top: 0, behavior: "smooth" });
+      }
+
+      await streamInlineRewrite(
+        novelId,
+        chapterNum,
+        {
+          selected_text: target.text,
+          mode,
+          ...(mode === "custom" ? { instruction: trimmedInstruction } : {}),
+          ...(beforeContext ? { before_context: beforeContext } : {}),
+          ...(afterContext ? { after_context: afterContext } : {}),
+        },
+        {
+          signal: controller.signal,
+          onMeta: (meta) => {
+            if (controller.signal.aborted) return;
+            if (meta.mode_label) setRewriteModeLabel(meta.mode_label);
+            if (meta.generation_mode) setRewriteGenMode(meta.generation_mode);
+          },
+          onChunk: (delta) => {
+            if (controller.signal.aborted) return;
+            setStreamedText((prev) => prev + delta);
+          },
+          onDone: (result) => {
+            if (controller.signal.aborted) return;
+            setRewriteResult(result);
+            if (result.mode_label) setRewriteModeLabel(result.mode_label);
+            if (result.generation_mode) setRewriteGenMode(result.generation_mode);
+            setStreamedText(result.rewritten_text);
+            setRewriteStatus("done");
+          },
+          onError: (msg) => {
+            if (controller.signal.aborted) return;
+            setRewriteError(msg);
+            setRewriteStatus("error");
+          },
+        }
+      );
+    },
+    [selection, editing, editText, data?.text, novelId, chapterNum]
+  );
+
+  const handleApplyInlineRewrite = useCallback(() => {
+    if (!rewriteResult || !rewriteTarget || saveMut.isPending) return;
+    const baseText = editing ? editText : data?.text ?? "";
+    if (!baseText) return;
+
+    let startIdx = rewriteTarget.startIdx;
+    let endIdx = rewriteTarget.endIdx;
+    if (baseText.slice(startIdx, endIdx) !== rewriteTarget.text) {
+      const firstIdx = baseText.indexOf(rewriteTarget.text);
+      if (firstIdx === -1) {
+        setRewriteError("未能定位原选区（正文可能已被修改），请重新划选后再试。");
+        setRewriteStatus("error");
+        return;
+      }
+      if (baseText.indexOf(rewriteTarget.text, firstIdx + 1) !== -1) {
+        setRewriteError("正文已变更且存在多处相同片段，请重新划选");
+        setRewriteStatus("error");
+        return;
+      }
+      startIdx = firstIdx;
+      endIdx = firstIdx + rewriteTarget.text.length;
+    }
+
+    const newText =
+      baseText.slice(0, startIdx) +
+      rewriteResult.rewritten_text +
+      baseText.slice(endIdx);
+
+    const targetChapterNum = chapterNum;
+    saveMut.mutate(
+      { chapterNum: targetChapterNum, text: newText },
+      {
+        onSuccess: () => {
+          setUndoHistoryByChapter((prev) => ({
+            ...prev,
+            [targetChapterNum]: [
+              ...(prev[targetChapterNum] ?? []).slice(-9),
+              baseText,
+            ],
+          }));
+          if (chapterNumRef.current !== targetChapterNum) return;
+          setEditText(newText);
+          setRewriteStatus("idle");
+          setRewriteResult(null);
+          setRewriteTarget(null);
+          setStreamedText("");
+          setSelection(null);
+          setShowCustomInput(false);
+          setCustomInstruction("");
+          setRewriteToast(
+            `已采纳「${rewriteResult.mode_label || rewriteModeLabel || "AI 精修"}」并保存，可随时点击顶部「撤销上次精修」还原。`
+          );
+        },
+        onError: (err) => {
+          if (chapterNumRef.current !== targetChapterNum) return;
+          setRewriteError(
+            `保存失败：${err instanceof Error ? err.message : "请重试"}`
+          );
+        },
+      }
+    );
+  }, [
+    rewriteResult,
+    rewriteTarget,
+    saveMut,
+    editing,
+    editText,
+    data?.text,
+    chapterNum,
+    rewriteModeLabel,
+  ]);
+
+  const handleUndoInlineRewrite = useCallback(() => {
+    if (undoHistory.length === 0 || saveMut.isPending) return;
+    const previousText = undoHistory[undoHistory.length - 1];
+    const targetChapterNum = chapterNum;
+    saveMut.mutate(
+      { chapterNum: targetChapterNum, text: previousText },
+      {
+        onSuccess: () => {
+          setUndoHistoryByChapter((prev) => {
+            const list = prev[targetChapterNum] ?? [];
+            return {
+              ...prev,
+              [targetChapterNum]: list.slice(0, -1),
+            };
+          });
+          if (chapterNumRef.current !== targetChapterNum) return;
+          setEditText(previousText);
+          setSelection(null);
+          setRewriteToast("已撤销上次局部精修并恢复原文。");
+        },
+      }
+    );
+  }, [undoHistory, saveMut, chapterNum]);
+
+  const diffPreview = useMemo(() => {
+    if (rewriteStatus !== "done" || !rewriteResult) return null;
+    const orig = rewriteResult.original_text || rewriteTarget?.text || "";
+    const rew = rewriteResult.rewritten_text || "";
+    return computeSentenceDiff(orig, rew);
+  }, [rewriteStatus, rewriteResult, rewriteTarget]);
 
   return (
     <section className="flex min-w-0 flex-col rounded-[24px] border border-slate-200/80 bg-white shadow-sm">
@@ -732,6 +1301,23 @@ export function ChapterEditor({
             AI 校对
           </button>
 
+          {undoHistory.length > 0 && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-50"
+              onClick={handleUndoInlineRewrite}
+              disabled={saveMut.isPending}
+              title={`撤销上次精修（可撤销 ${undoHistory.length} 步）`}
+            >
+              {saveMut.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Undo2 className="h-3.5 w-3.5" />
+              )}
+              撤销上次精修
+            </button>
+          )}
+
           {onOpenAudioDrama && (
             <button
               type="button"
@@ -798,6 +1384,22 @@ export function ChapterEditor({
           <p className="mt-2.5 text-xs text-emerald-600">
             AI 校对完成，未发现明显错漏问题。
           </p>
+        )}
+        {rewriteToast && (
+          <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800">
+            <span className="inline-flex items-center gap-1.5">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              {rewriteToast}
+            </span>
+            <button
+              type="button"
+              onClick={() => setRewriteToast(null)}
+              className="text-emerald-600 hover:text-emerald-800"
+              aria-label="关闭提示"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
         )}
       </div>
 
@@ -909,31 +1511,416 @@ export function ChapterEditor({
         )}
 
         {!isLoading && !isError && data?.text && (
-          <>
+          <div className="mx-auto max-w-[74ch] space-y-4">
+            {/* Subtle Inline Rewrite Helper Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200/80 bg-shell/60 px-3.5 py-2 text-xs text-slate-600">
+              <span>
+                ✨ 鼠标划选任意段落，即可唤出 AI 局部精修（去 AI 味 / 扩写画面 / 加强冲突 / 改为对话）
+              </span>
+              <button
+                type="button"
+                onClick={handleSelectFirstParagraph}
+                disabled={rewriteStatus === "streaming"}
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-accent/25 bg-white px-2.5 py-1 text-xs font-semibold text-accent transition hover:bg-accent/5 disabled:opacity-50"
+              >
+                <Wand2 className="h-3 w-3" />
+                精修当前首段
+              </button>
+            </div>
+
+            {/* Active Selection AI Rewrite Action Bar */}
+            {selection && (
+              <div className="rounded-2xl border border-accent/25 bg-accent/[0.04] p-3.5 shadow-sm space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-accent/10 px-2.5 py-0.5 text-xs font-semibold text-accent">
+                      <Sparkles className="h-3 w-3" />
+                      AI 局部精修
+                    </span>
+                    <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                      已选中 {selection.text.length} 字
+                    </span>
+                    {selection.text.length > 4000 && (
+                      <span className="text-[11px] font-semibold text-rose-600">
+                        （最多支持 4000 字，请缩小选区）
+                      </span>
+                    )}
+                    <span className="hidden truncate text-xs text-slate-500 sm:inline max-w-[260px]">
+                      「{selection.text.slice(0, 32)}
+                      {selection.text.length > 32 ? "…" : ""}」
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (rewriteStatus !== "streaming") {
+                        setSelection(null);
+                        setShowCustomInput(false);
+                      }
+                    }}
+                    disabled={rewriteStatus === "streaming"}
+                    className="rounded-lg p-1 text-slate-400 transition hover:bg-white hover:text-slate-600 disabled:opacity-40"
+                    aria-label="取消选中"
+                    title="关闭局部精修条"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {INLINE_REWRITE_MODES.map((m) => {
+                    const isCustomToggle = m.key === "custom";
+                    const isActive =
+                      (isCustomToggle && showCustomInput) ||
+                      (rewriteStatus === "streaming" && rewriteMode === m.key);
+                    return (
+                      <button
+                        key={m.key}
+                        type="button"
+                        disabled={
+                          rewriteStatus === "streaming" ||
+                          selection.text.length > 4000
+                        }
+                        onClick={() => {
+                          if (isCustomToggle) {
+                            setShowCustomInput((prev) => !prev);
+                          } else {
+                            setShowCustomInput(false);
+                            void triggerInlineRewrite(m.key);
+                          }
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
+                          isActive
+                            ? "border-accent bg-accent text-white shadow-sm"
+                            : "border-slate-200 bg-white text-ink hover:border-accent/40 hover:bg-shell"
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {showCustomInput && (
+                  <form
+                    className="flex flex-wrap items-center gap-2 pt-0.5"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (customInstruction.trim()) {
+                        void triggerInlineRewrite("custom", customInstruction);
+                      }
+                    }}
+                  >
+                    <input
+                      type="text"
+                      value={customInstruction}
+                      onChange={(e) => setCustomInstruction(e.target.value)}
+                      placeholder="输入自定义精修要求，如：改用冷峻克制的短句、突出压迫感..."
+                      className="min-w-[220px] flex-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs text-ink outline-none transition focus:border-accent focus:ring-1 focus:ring-accent/30"
+                      disabled={rewriteStatus === "streaming"}
+                    />
+                    <button
+                      type="submit"
+                      disabled={
+                        rewriteStatus === "streaming" ||
+                        !customInstruction.trim() ||
+                        selection.text.length > 4000
+                      }
+                      className="inline-flex items-center gap-1 rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-accent/90 disabled:opacity-50"
+                    >
+                      提交
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {/* Inline AI Rewrite Streaming / Red-Green Diff Preview Card */}
+            {rewriteStatus !== "idle" && (
+              <div className="rounded-2xl border border-accent/25 bg-white p-4 shadow-sm space-y-3.5">
+                {/* Card Header */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {rewriteStatus === "streaming" ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-accent/10 px-2.5 py-1 text-xs font-semibold text-accent">
+                        <Sparkles className="h-3.5 w-3.5 animate-pulse" />
+                        AI 实时精修中...
+                      </span>
+                    ) : rewriteStatus === "done" ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        精修完成 · 对比预览
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700">
+                        <AlertCircle className="h-3.5 w-3.5" />
+                        局部精修出错
+                      </span>
+                    )}
+
+                    {rewriteModeLabel && (
+                      <span className="rounded-lg border border-slate-200 bg-shell px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                        {rewriteModeLabel}
+                      </span>
+                    )}
+
+                    {rewriteGenMode && (
+                      <span
+                        className={`rounded-lg border px-2 py-0.5 text-[11px] font-semibold ${
+                          rewriteGenMode === "llm"
+                            ? "border-indigo-200 bg-indigo-50 text-indigo-700"
+                            : "border-slate-200 bg-slate-50 text-slate-600"
+                        }`}
+                      >
+                        {rewriteGenMode === "llm" ? "LLM 精修" : "本地规则润色"}
+                      </span>
+                    )}
+
+                    {rewriteStatus === "done" && rewriteResult && (() => {
+                      const delta =
+                        rewriteResult.diff_stats?.delta_chars ??
+                        rewriteResult.rewritten_text.length -
+                          (rewriteResult.original_text?.length ?? 0);
+                      const deltaLabel =
+                        delta > 0 ? `+${delta} 字` : `${delta} 字`;
+                      const deltaCls =
+                        delta > 0
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                          : delta < 0
+                            ? "border-amber-200 bg-amber-50 text-amber-700"
+                            : "border-slate-200 bg-slate-50 text-slate-600";
+                      return (
+                        <span
+                          className={`rounded-lg border px-2 py-0.5 text-[11px] font-semibold ${deltaCls}`}
+                        >
+                          {deltaLabel}
+                        </span>
+                      );
+                    })()}
+                  </div>
+
+                  {rewriteStatus === "streaming" ? (
+                    <button
+                      type="button"
+                      onClick={handleCancelRewrite}
+                      className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-100"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      停止
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleCancelRewrite}
+                      className="rounded-lg p-1 text-slate-400 transition hover:bg-shell hover:text-slate-600"
+                      aria-label="关闭精修预览"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Streaming Live Output */}
+                {rewriteStatus === "streaming" && (
+                  <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/40 p-3.5">
+                    <p className="mb-1.5 text-[11px] font-semibold text-emerald-700">
+                      实时生成精修稿
+                    </p>
+                    <p className="min-h-[60px] whitespace-pre-wrap text-sm leading-7 text-slate-800">
+                      {streamedText || "正在构思改写方案，请稍候..."}
+                      <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-sm bg-accent align-middle" />
+                    </p>
+                  </div>
+                )}
+
+                {/* Error State */}
+                {rewriteStatus === "error" && (
+                  <div className="space-y-3">
+                    <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+                      {rewriteError || "局部精修失败，请重试。"}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {rewriteMode && rewriteTarget && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void triggerInlineRewrite(
+                              rewriteMode,
+                              rewriteInstruction,
+                              rewriteTarget
+                            )
+                          }
+                          className={btnSecondary + " py-1.5 px-3 text-xs"}
+                        >
+                          <RotateCw className="h-3.5 w-3.5" />
+                          重试
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleCancelRewrite}
+                        className={btnSecondary + " py-1.5 px-3 text-xs"}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Completed Red / Green Diff Comparison */}
+                {rewriteStatus === "done" && rewriteResult && diffPreview && (
+                  <>
+                    {rewriteResult.notice && (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-800">
+                        {rewriteResult.notice}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      {/* Original (soft red) */}
+                      <div className="rounded-xl border border-rose-200/90 bg-rose-50/60 p-3.5">
+                        <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-rose-700">
+                          <span>原文</span>
+                          <span>
+                            {(
+                              rewriteResult.diff_stats?.original_chars ??
+                              rewriteResult.original_text.length
+                            ).toLocaleString()}{" "}
+                            字
+                          </span>
+                        </div>
+                        <div className="max-h-60 overflow-y-auto whitespace-pre-wrap text-sm leading-7 text-slate-700">
+                          {diffPreview.originalSegments.map((seg, i) => (
+                            <span
+                              key={i}
+                              className={
+                                seg.changed
+                                  ? "rounded bg-rose-200/75 px-0.5 text-rose-950 line-through decoration-rose-400/80"
+                                  : undefined
+                              }
+                            >
+                              {seg.text}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Rewritten (soft green) */}
+                      <div className="rounded-xl border border-emerald-200/90 bg-emerald-50/60 p-3.5">
+                        <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-emerald-700">
+                          <span>精修后</span>
+                          <span>
+                            {(
+                              rewriteResult.diff_stats?.rewritten_chars ??
+                              rewriteResult.rewritten_text.length
+                            ).toLocaleString()}{" "}
+                            字
+                          </span>
+                        </div>
+                        <div className="max-h-60 overflow-y-auto whitespace-pre-wrap text-sm leading-7 text-slate-800">
+                          {diffPreview.rewrittenSegments.map((seg, i) => (
+                            <span
+                              key={i}
+                              className={
+                                seg.changed
+                                  ? "rounded bg-emerald-200/75 px-0.5 font-medium text-emerald-950"
+                                  : undefined
+                              }
+                            >
+                              {seg.text}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {rewriteError && (
+                      <p className="text-xs text-rose-600">{rewriteError}</p>
+                    )}
+
+                    {/* Action Buttons */}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleApplyInlineRewrite}
+                        disabled={saveMut.isPending}
+                        className={btnPrimary + " py-2 px-4 text-xs"}
+                      >
+                        {saveMut.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Check className="h-3.5 w-3.5" />
+                        )}
+                        采纳并保存
+                      </button>
+
+                      {rewriteMode && rewriteTarget && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void triggerInlineRewrite(
+                              rewriteMode,
+                              rewriteInstruction,
+                              rewriteTarget
+                            )
+                          }
+                          disabled={saveMut.isPending}
+                          className={btnSecondary + " py-2 px-3.5 text-xs"}
+                        >
+                          <RotateCw className="h-3.5 w-3.5" />
+                          换一版
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={handleCancelRewrite}
+                        disabled={saveMut.isPending}
+                        className={btnSecondary + " py-2 px-3.5 text-xs"}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
             {editing ? (
-              <div className="mx-auto max-w-[74ch] space-y-2">
+              <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs text-slate-400">
                   <span>正在编辑第 {chapterNum} 章正文</span>
-                  <span>当前 {editText.replace(/\s+/g, "").length.toLocaleString()} 字</span>
+                  <span>
+                    当前 {editText.replace(/\s+/g, "").length.toLocaleString()} 字
+                  </span>
                 </div>
                 <textarea
+                  ref={textareaRef}
                   className={`min-h-[54vh] w-full resize-y rounded-2xl border border-slate-200 bg-shell/30 p-5 text-slate-800 outline-none transition focus:border-accent focus:bg-white ${FONT_SIZE_CLASSES[fontSize]}`}
                   value={editText}
                   onChange={(e) => setEditText(e.target.value)}
+                  onSelect={handleTextareaSelect}
+                  onMouseUp={handleTextareaSelect}
                 />
               </div>
             ) : (
-              <article className="mx-auto max-w-[74ch]">
-                <div className={`space-y-4 text-slate-800 ${FONT_SIZE_CLASSES[fontSize]}`}>
-                  {paragraphs.map((para: string, idx: number) => (
-                    <p key={idx} className="whitespace-pre-wrap">
-                      {para}
+              <article onMouseUp={handleArticleMouseUp}>
+                <div
+                  className={`space-y-4 text-slate-800 ${FONT_SIZE_CLASSES[fontSize]}`}
+                >
+                  {paragraphItems.map((para, idx) => (
+                    <p
+                      key={idx}
+                      data-para-idx={idx}
+                      className="whitespace-pre-wrap"
+                    >
+                      {para.text}
                     </p>
                   ))}
                 </div>
               </article>
             )}
-          </>
+          </div>
         )}
 
         {!isLoading && !isError && !data?.text && (

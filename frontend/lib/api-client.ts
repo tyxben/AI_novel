@@ -82,6 +82,71 @@ export interface CharacterReferenceAudioDeleteResponse {
   stats?: any;
 }
 
+export type InlineRewriteMode =
+  | "deai"
+  | "expand"
+  | "intensify"
+  | "dialogue"
+  | "custom";
+
+export interface InlineRewriteRequest {
+  selected_text: string;
+  mode: InlineRewriteMode;
+  instruction?: string;
+  before_context?: string;
+  after_context?: string;
+}
+
+export interface InlineRewriteDiffStats {
+  original_chars: number;
+  rewritten_chars: number;
+  delta_chars: number;
+}
+
+export interface InlineRewriteMetaEvent {
+  mode: InlineRewriteMode | string;
+  mode_label: string;
+  generation_mode: "llm" | "offline_rule" | string;
+}
+
+export interface InlineRewriteResult {
+  status: string;
+  mode: InlineRewriteMode | string;
+  mode_label: string;
+  original_text: string;
+  rewritten_text: string;
+  generation_mode: "llm" | "offline_rule" | string;
+  diff_stats: InlineRewriteDiffStats;
+  notice?: string;
+}
+
+export interface StreamInlineRewriteCallbacks {
+  onMeta?: (meta: InlineRewriteMetaEvent) => void;
+  onChunk: (delta: string) => void;
+  onDone: (result: InlineRewriteResult) => void;
+  onError: (message: string) => void;
+  signal?: AbortSignal;
+}
+
+export interface ReconcileDebtItem {
+  debt_id: string;
+  action: string;
+  chapter: number;
+  note: string;
+}
+
+export interface ReconcileDebtsResponse {
+  status: string;
+  novel_id: string;
+  chapters_scanned: number;
+  total_before: number;
+  fulfilled_count: number;
+  abandoned_count: number;
+  remaining_open: number;
+  mode: "d1" | "rule" | string;
+  reconciled_items: ReconcileDebtItem[];
+}
+
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
@@ -107,8 +172,10 @@ function getStoredApiKeys(): string {
       "OPENAI_API_KEY",
       "SILICONFLOW_API_KEY",
       "DASHSCOPE_API_KEY",
+      "MOONSHOT_API_KEY",
       "MINIMAX_API_KEY",
       "KIMI_CODING_API_KEY",
+      "ZHIPU_API_KEY",
     ];
     for (const envKey of envKeys) {
       const val = settings?.[envKey];
@@ -118,6 +185,11 @@ function getStoredApiKeys(): string {
   } catch {
     return "";
   }
+}
+
+export function getStoredApiKeysHeader(): Record<string, string> {
+  const apiKeys = getStoredApiKeys();
+  return apiKeys ? { "X-Api-Keys": apiKeys } : {};
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -136,7 +208,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       },
       cache: "no-store",
     });
-  } catch {
+  } catch (err) {
+    if (isAbortLikeError(err)) throw err;
     throw new ApiError(
       0,
       "无法连接到后端服务，请确认服务器已启动。"
@@ -243,6 +316,283 @@ export function testCustomTts(
   });
 }
 
+function isAbortLikeError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (typeof err === "object" &&
+      err !== null &&
+      "name" in err &&
+      (err as { name?: string }).name === "AbortError")
+  );
+}
+
+export async function streamInlineRewrite(
+  novelId: string,
+  chapterNum: number,
+  body: InlineRewriteRequest,
+  callbacks: StreamInlineRewriteCallbacks
+): Promise<void> {
+  const { onMeta, onChunk, onDone, onError, signal } = callbacks;
+  const encodedId = encodeURIComponent(novelId);
+  const streamUrl = `${API_BASE}/api/novels/${encodedId}/chapters/${chapterNum}/inline-rewrite/stream`;
+
+  const runSyncFallback = async () => {
+    if (signal?.aborted) return;
+    try {
+      const result = await api.inlineRewriteChapter(novelId, chapterNum, body, {
+        signal,
+      });
+      if (signal?.aborted) return;
+      onMeta?.({
+        mode: result.mode,
+        mode_label: result.mode_label,
+        generation_mode: result.generation_mode,
+      });
+      if (result.rewritten_text) {
+        onChunk(result.rewritten_text);
+      }
+      onDone(result);
+    } catch (err) {
+      if (signal?.aborted || isAbortLikeError(err)) return;
+      onError(err instanceof Error ? err.message : "局部精修失败，请重试。");
+    }
+  };
+
+  let response: Response;
+  try {
+    response = await fetch(streamUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        ...getStoredApiKeysHeader(),
+      },
+      body: JSON.stringify(body),
+      cache: "no-store",
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted || isAbortLikeError(err)) return;
+    onError("无法连接到后端服务，请确认服务器已启动。");
+    return;
+  }
+
+  if (!response.ok) {
+    if (response.status === 404 || response.status === 405 || response.status === 501) {
+      await runSyncFallback();
+      return;
+    }
+    let detail = response.statusText || `HTTP ${response.status}`;
+    try {
+      const errBody = await response.json();
+      if (typeof errBody?.detail === "string") detail = errBody.detail;
+      else if (Array.isArray(errBody?.detail)) {
+        detail = errBody.detail
+          .map((item: { msg?: string }) => item?.msg || JSON.stringify(item))
+          .join("；");
+      } else if (errBody?.detail) {
+        detail = JSON.stringify(errBody.detail);
+      } else if (typeof errBody?.error === "string") {
+        detail = errBody.error;
+      } else if (typeof errBody?.message === "string") {
+        detail = errBody.message;
+      }
+    } catch {
+      // ignore parse failure
+    }
+    onError(`API ${response.status}: ${detail}`);
+    return;
+  }
+
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.includes("application/json")) {
+    try {
+      const payload = await response.json();
+      if (signal?.aborted) return;
+      if (payload?.error) {
+        onError(String(payload.error));
+        return;
+      }
+      if (typeof payload?.rewritten_text === "string") {
+        onMeta?.({
+          mode: payload.mode ?? body.mode,
+          mode_label: payload.mode_label ?? "",
+          generation_mode: payload.generation_mode ?? "offline_rule",
+        });
+        onChunk(payload.rewritten_text);
+        onDone(payload as InlineRewriteResult);
+        return;
+      }
+      onError("服务器返回的精修数据格式无效。");
+    } catch (err) {
+      if (signal?.aborted || isAbortLikeError(err)) return;
+      onError(err instanceof Error ? err.message : "解析精修响应失败。");
+    }
+    return;
+  }
+
+  if (!response.body) {
+    await runSyncFallback();
+    return;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let accumulated = "";
+  const streamState: {
+    lastMeta: InlineRewriteMetaEvent | null;
+    doneReceived: boolean;
+    errorReceived: boolean;
+  } = {
+    lastMeta: null,
+    doneReceived: false,
+    errorReceived: false,
+  };
+
+  const dispatchFrame = (rawFrame: string) => {
+    const trimmedFrame = rawFrame.trim();
+    if (!trimmedFrame) return;
+
+    let eventType = "message";
+    const dataLines: string[] = [];
+
+    for (const line of trimmedFrame.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventType = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        const val = line.slice(5);
+        dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+      }
+    }
+
+    if (dataLines.length === 0) return;
+    const rawData = dataLines.join("\n").trim();
+    if (!rawData || rawData === "[DONE]") return;
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      if (eventType === "chunk") {
+        accumulated += rawData;
+        onChunk(rawData);
+      } else if (eventType === "error") {
+        streamState.errorReceived = true;
+        onError(rawData);
+      }
+      return;
+    }
+
+    if (eventType === "meta") {
+      const meta: InlineRewriteMetaEvent = {
+        mode: parsed?.mode ?? body.mode,
+        mode_label: parsed?.mode_label ?? "",
+        generation_mode: parsed?.generation_mode ?? "llm",
+      };
+      streamState.lastMeta = meta;
+      onMeta?.(meta);
+    } else if (eventType === "chunk") {
+      const delta = typeof parsed?.delta === "string" ? parsed.delta : "";
+      if (delta) {
+        accumulated += delta;
+        onChunk(delta);
+      }
+    } else if (eventType === "done") {
+      streamState.doneReceived = true;
+      onDone(parsed as InlineRewriteResult);
+    } else if (eventType === "error") {
+      streamState.errorReceived = true;
+      const errMsg = parsed?.error ?? parsed?.message ?? parsed?.detail;
+      onError(
+        typeof errMsg === "string" && errMsg.trim()
+          ? errMsg
+          : errMsg != null
+            ? String(errMsg)
+            : "局部精修失败，请重试。"
+      );
+    } else if (typeof parsed?.delta === "string") {
+      accumulated += parsed.delta;
+      onChunk(parsed.delta);
+    } else if (typeof parsed?.rewritten_text === "string") {
+      streamState.doneReceived = true;
+      onDone(parsed as InlineRewriteResult);
+    }
+  };
+
+  let streamFinished = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (signal?.aborted) return;
+      if (done) {
+        streamFinished = true;
+        break;
+      }
+
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(
+        /\r\n/g,
+        "\n"
+      );
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        dispatchFrame(frame);
+        if (streamState.doneReceived || streamState.errorReceived) break;
+      }
+      if (streamState.doneReceived || streamState.errorReceived) break;
+    }
+
+    // Flush trailing decoder bytes and any residual SSE frame
+    if (!streamState.doneReceived && !streamState.errorReceived) {
+      buffer = (buffer + decoder.decode()).replace(/\r\n?/g, "\n");
+      if (buffer.trim()) {
+        for (const frame of buffer.split("\n\n")) {
+          dispatchFrame(frame);
+          if (streamState.doneReceived || streamState.errorReceived) break;
+        }
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted || isAbortLikeError(err)) return;
+    onError(err instanceof Error ? err.message : "流式连接中断，请重试。");
+    return;
+  } finally {
+    if (!streamFinished) {
+      void reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore lock release errors
+    }
+  }
+
+  if (signal?.aborted || streamState.doneReceived || streamState.errorReceived) return;
+
+  if (accumulated.trim().length > 0) {
+    const originalChars = body.selected_text.length;
+    const rewrittenChars = accumulated.length;
+    const meta = streamState.lastMeta;
+    onDone({
+      status: "ok",
+      mode: meta?.mode ?? body.mode,
+      mode_label: meta?.mode_label ?? "",
+      original_text: body.selected_text,
+      rewritten_text: accumulated,
+      generation_mode: meta?.generation_mode ?? "llm",
+      diff_stats: {
+        original_chars: originalChars,
+        rewritten_chars: rewrittenChars,
+        delta_chars: rewrittenChars - originalChars,
+      },
+    });
+  } else {
+    await runSyncFallback();
+  }
+}
+
 export const api = {
   // Health
   health: () => request<{ status: string }>("/api/health"),
@@ -326,6 +676,20 @@ export const api = {
         body: JSON.stringify({ text, issues, selected_indices: selectedIndices }),
       }
     ),
+  inlineRewriteChapter: (
+    novelId: string,
+    chapterNum: number,
+    body: InlineRewriteRequest,
+    init?: Pick<RequestInit, "signal">
+  ) =>
+    request<InlineRewriteResult>(
+      `/api/novels/${encodeURIComponent(novelId)}/chapters/${chapterNum}/inline-rewrite`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+        signal: init?.signal,
+      }
+    ),
   getNovelSettings: (id: string) => request<any>(`/api/novels/${id}/settings`),
   saveNovelSettings: (id: string, settings: any) =>
     request<any>(`/api/novels/${id}/settings`, {
@@ -394,6 +758,14 @@ export const api = {
     request<any>(`/api/novels/${id}/narrative/debts`, { method: "POST", body: JSON.stringify(data) }),
   fulfillDebt: (id: string, debtId: string) =>
     request<any>(`/api/novels/${id}/narrative/debts/${debtId}/fulfill`, { method: "POST" }),
+  reconcileNovelDebts: (novelId: string, useDecisionGate = false) =>
+    request<ReconcileDebtsResponse>(
+      `/api/novels/${encodeURIComponent(novelId)}/narrative/reconcile-debts`,
+      {
+        method: "POST",
+        body: JSON.stringify({ use_decision_gate: useDecisionGate }),
+      }
+    ),
   getStoryArcs: (id: string) => request<any>(`/api/novels/${id}/narrative/arcs`),
   getChapterBrief: (id: string, chNum: number) => request<any>(`/api/novels/${id}/narrative/briefs/${chNum}`),
   getKnowledgeGraph: (id: string) => request<any>(`/api/novels/${id}/narrative/graph`),

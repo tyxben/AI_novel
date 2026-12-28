@@ -43,6 +43,10 @@ class FulfillDebtRequest(BaseModel):
     note: Optional[str] = None
 
 
+class ReconcileDebtsRequest(BaseModel):
+    use_decision_gate: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -367,6 +371,34 @@ def fulfill_debt(novel_id: str, debt_id: str, req: FulfillDebtRequest):
             json.dump(debts, f, ensure_ascii=False, indent=2)
 
     return {"debt_id": debt_id, "status": "fulfilled"}
+
+
+@router.post("/reconcile-debts")
+def reconcile_debts(
+    novel_id: str,
+    req: Optional[ReconcileDebtsRequest] = None,
+):
+    """Automatically reconcile open narrative debts across written chapters."""
+    project = _project_path(novel_id)
+    use_dg = bool(req.use_decision_gate) if req is not None else False
+
+    gate = None
+    if use_dg:
+        try:
+            from src.novel.services.decision_gate import load_configured_decision_gate
+
+            gate = load_configured_decision_gate()
+        except Exception as exc:
+            log.debug("reconcile_debts: failed to load decision_gate: %s", exc)
+            gate = None
+
+    from src.novel.services.debt_reconciler import reconcile_novel_debts
+
+    return reconcile_novel_debts(
+        project,
+        use_decision_gate=gate is not None,
+        decision_gate=gate,
+    )
 
 
 @router.get("/arcs")

@@ -6,7 +6,7 @@ import json
 import logging
 import shutil
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -97,6 +97,14 @@ class ChapterMetadataUpdate(BaseModel):
 
 class ChapterSaveRequest(BaseModel):
     text: str
+
+
+class InlineRewriteRequest(BaseModel):
+    selected_text: str
+    mode: Literal["deai", "expand", "intensify", "dialogue", "custom"] = "deai"
+    instruction: str = ""
+    before_context: str = ""
+    after_context: str = ""
 
 
 class ApplyFixesRequest(BaseModel):
@@ -913,6 +921,180 @@ def get_polish_diff(novel_id: str, chapter_num: int):
         "original_chars": len(original_text),
         "polished_chars": len(polished_text),
     }
+
+
+# ---------------------------------------------------------------------------
+# Inline Passage AI Rewriter (Sync + SSE Streaming)
+# ---------------------------------------------------------------------------
+
+
+def _load_chapter_for_inline_rewrite(
+    novel_id: str, chapter_num: int
+) -> tuple[dict[str, Any], str]:
+    """Validate novel + chapter existence and return ``(novel_data, chapter_text)``."""
+    validate_id(novel_id)
+    if chapter_num < 1:
+        raise HTTPException(400, "chapter_num must be >= 1")
+    novel_data = _load_novel_json(novel_id)
+
+    from src.novel.storage.file_manager import FileManager
+
+    fm = FileManager(get_workspace())
+    ch_data = fm.load_chapter(novel_id, chapter_num)
+    if ch_data is None:
+        ch_text = fm.load_chapter_text(novel_id, chapter_num)
+        if ch_text is None:
+            raise HTTPException(404, f"Chapter {chapter_num} not found")
+        return novel_data, ch_text
+
+    text = ch_data.get("full_text", "") or fm.load_chapter_text(novel_id, chapter_num) or ""
+    return novel_data, text
+
+
+@router.post("/{novel_id}/chapters/{chapter_num}/inline-rewrite")
+def inline_rewrite_chapter_passage(
+    novel_id: str,
+    chapter_num: int,
+    req: InlineRewriteRequest,
+    request: Request,
+):
+    """Synchronously rewrite a selected passage within a chapter."""
+    from src.novel.services.inline_rewriter import (
+        inline_rewrite_passage,
+        validate_inline_rewrite_input,
+    )
+    from src.utils.api_keys import clear_thread_keys, set_thread_keys
+
+    novel_data, chapter_text = _load_chapter_for_inline_rewrite(novel_id, chapter_num)
+
+    try:
+        validate_inline_rewrite_input(req.selected_text, req.mode, req.instruction)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    keys = extract_api_keys(request)
+    if keys:
+        set_thread_keys(keys)
+    try:
+        return inline_rewrite_passage(
+            req.selected_text,
+            mode=req.mode,
+            instruction=req.instruction,
+            before_context=req.before_context,
+            after_context=req.after_context,
+            chapter_text=chapter_text if (not req.before_context and not req.after_context) else "",
+            genre=str(novel_data.get("genre") or ""),
+            style_name=str(novel_data.get("style_name") or ""),
+        )
+    finally:
+        clear_thread_keys()
+
+
+@router.post("/{novel_id}/chapters/{chapter_num}/inline-rewrite/stream")
+async def stream_inline_rewrite_chapter_passage(
+    novel_id: str,
+    chapter_num: int,
+    req: InlineRewriteRequest,
+    request: Request,
+):
+    """SSE stream an inline passage rewrite (meta -> chunk* -> done)."""
+    import asyncio
+    import threading
+    from fastapi.responses import StreamingResponse
+
+    from src.novel.services.inline_rewriter import (
+        stream_inline_rewrite_passage,
+        validate_inline_rewrite_input,
+    )
+    from src.utils.api_keys import clear_thread_keys, set_thread_keys
+
+    novel_data, chapter_text = _load_chapter_for_inline_rewrite(novel_id, chapter_num)
+
+    try:
+        validate_inline_rewrite_input(req.selected_text, req.mode, req.instruction)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    keys = extract_api_keys(request)
+    genre = str(novel_data.get("genre") or "")
+    style_name = str(novel_data.get("style_name") or "")
+    ctx_chapter = (
+        chapter_text if (not req.before_context and not req.after_context) else ""
+    )
+
+    async def _event_gen():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        stop_event = threading.Event()
+
+        def _safe_enqueue(item: dict[str, Any] | None) -> None:
+            if item is not None and stop_event.is_set():
+                return
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, item)
+            except RuntimeError:
+                pass
+
+        def _worker() -> None:
+            if keys:
+                set_thread_keys(keys)
+            try:
+                for ev in stream_inline_rewrite_passage(
+                    req.selected_text,
+                    mode=req.mode,
+                    instruction=req.instruction,
+                    before_context=req.before_context,
+                    after_context=req.after_context,
+                    chapter_text=ctx_chapter,
+                    genre=genre,
+                    style_name=style_name,
+                ):
+                    if stop_event.is_set():
+                        break
+                    _safe_enqueue(ev)
+            except Exception as exc:
+                _safe_enqueue(
+                    {"event": "error", "data": {"error": str(exc), "message": str(exc)}}
+                )
+            finally:
+                clear_thread_keys()
+                _safe_enqueue(None)
+
+        worker_task = asyncio.create_task(asyncio.to_thread(_worker))
+        idle_ticks = 0
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    idle_ticks += 1
+                    if idle_ticks >= 15:
+                        yield ": keepalive\n\n"
+                        idle_ticks = 0
+                    continue
+                idle_ticks = 0
+                if item is None:
+                    break
+                ev_name = str(item.get("event") or "message")
+                payload = json.dumps(item.get("data", {}), ensure_ascii=False)
+                yield f"event: {ev_name}\ndata: {payload}\n\n"
+        finally:
+            stop_event.set()
+            try:
+                await asyncio.wait_for(asyncio.shield(worker_task), timeout=2.0)
+            except (asyncio.TimeoutError, Exception):
+                pass
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
