@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Wand2,
   Loader2,
@@ -30,23 +30,54 @@ import {
 
 const AGENT_OPTIONS = [
   { value: "", label: "全部 Agent" },
-  { value: "writer", label: "Writer" },
-  { value: "style_keeper", label: "StyleKeeper" },
-  { value: "quality_reviewer", label: "QualityReviewer" },
-  { value: "consistency_checker", label: "ConsistencyChecker" },
-  { value: "novel_director", label: "NovelDirector" },
-  { value: "universal", label: "Universal" },
+  { value: "project_architect", label: "ProjectArchitect · 项目架构" },
+  { value: "volume_director", label: "VolumeDirector · 卷级导演" },
+  { value: "chapter_planner", label: "ChapterPlanner · 章节规划" },
+  { value: "writer", label: "Writer · 正文执笔" },
+  { value: "line_editor", label: "LineEditor · 文字精修" },
+  { value: "reviewer", label: "Reviewer · 审稿质检" },
+  { value: "global", label: "全局通用 (Global)" },
 ];
+
+const AGENT_LABELS: Record<string, string> = {
+  project_architect: "ProjectArchitect",
+  volume_director: "VolumeDirector",
+  chapter_planner: "ChapterPlanner",
+  writer: "Writer",
+  line_editor: "LineEditor",
+  reviewer: "Reviewer",
+  global: "全局通用",
+  universal: "全局通用",
+};
+
+const BLOCK_TYPE_LABELS: Record<string, string> = {
+  anti_pattern: "避坑规则",
+  craft_technique: "写作技法",
+  system_instruction: "系统指令",
+  style_guide: "文风规范",
+  quality_criteria: "质检标准",
+  genre_preset: "题材预设",
+};
 
 const TYPE_OPTIONS = [
   { value: "", label: "全部类型" },
-  { value: "anti_pattern", label: "anti_pattern" },
-  { value: "craft_technique", label: "craft_technique" },
-  { value: "system_instruction", label: "system_instruction" },
-  { value: "style_guide", label: "style_guide" },
-  { value: "quality_criteria", label: "quality_criteria" },
-  { value: "genre_preset", label: "genre_preset" },
+  { value: "anti_pattern", label: "避坑规则" },
+  { value: "craft_technique", label: "写作技法" },
+  { value: "system_instruction", label: "系统指令" },
+  { value: "style_guide", label: "文风规范" },
+  { value: "quality_criteria", label: "质检标准" },
+  { value: "genre_preset", label: "题材预设" },
 ];
+
+function formatBlockTypeLabel(type?: string | null): string {
+  if (!type) return "未分类";
+  return BLOCK_TYPE_LABELS[type] ?? type;
+}
+
+function formatAgentLabel(agent?: string | null): string {
+  if (!agent) return "全局";
+  return AGENT_LABELS[agent] ?? agent;
+}
 
 const TYPE_COLORS: Record<string, string> = {
   anti_pattern: "bg-rose-50 text-rose-700",
@@ -112,24 +143,26 @@ export default function PromptsPage() {
   const versions = versionsQuery.data ?? [];
   const templates = templatesQuery.data ?? [];
 
-  // When block detail loads, set the edit content
+  // When block detail loads, sync edit content safely inside useEffect
   const detail = blockDetail.data;
 
   function handleSelectBlock(baseId: string) {
     setSelectedBlockId(baseId);
+    setEditContent("");
     setEditDirty(false);
     setPreviewResult(null);
   }
 
-  function handleContentLoaded() {
-    if (detail && !editDirty) {
+  useEffect(() => {
+    if (!selectedBlockId) {
+      setEditContent("");
+      setEditDirty(false);
+      return;
+    }
+    if (detail && detail.base_id === selectedBlockId && !editDirty) {
       setEditContent(detail.content ?? "");
     }
-  }
-  // Sync content when detail changes
-  if (detail && !editDirty && editContent !== (detail.content ?? "")) {
-    handleContentLoaded();
-  }
+  }, [selectedBlockId, detail?.base_id, detail?.version, detail?.content, editDirty]);
 
   function handleSave() {
     if (!selectedBlockId || !editDirty) return;
@@ -177,16 +210,16 @@ export default function PromptsPage() {
   return (
     <>
       <PageHeader
-        eyebrow="PROMPT REGISTRY"
-        title="Prompt 管理"
-        description="管理 Prompt Block 版本、模板组装和 A/B 测试。支持按 Agent、类型筛选，编辑保存自动创建新版本。"
+        eyebrow="提示词资产库"
+        title="提示词管理"
+        description="管理提示词模块版本、模板组装与效果追踪。支持按 Agent、模块类型筛选，编辑保存自动创建新版本。"
       />
 
       <div className="space-y-5 px-6 py-6 md:px-8">
         {/* Block List + Detail */}
         <div className="grid gap-5 lg:grid-cols-[380px_minmax(0,1fr)]">
           {/* Left: Block List */}
-          <Panel title="Prompt Blocks" description="按 Agent 和类型筛选">
+          <Panel title="提示词模块" description="按 Agent 和类型筛选">
             {/* Filters */}
             <div className="mb-4 flex gap-2">
               <select
@@ -231,8 +264,9 @@ export default function PromptsPage() {
             {!blocksQuery.isLoading && !blocksQuery.isError && blocks.length === 0 && (
               <div className="flex flex-col items-center gap-3 py-12 text-center">
                 <Database className="h-8 w-8 text-slate-300" />
-                <p className="text-sm text-slate-500">暂无 Prompt Block 数据</p>
+                <p className="text-sm text-slate-500">暂无提示词模块数据</p>
                 <button
+                  type="button"
                   onClick={handleSeed}
                   disabled={seedPrompts.isPending}
                   className="inline-flex items-center gap-2 rounded-xl bg-accent px-4 py-2 text-sm font-medium text-white transition hover:bg-accent/90 disabled:opacity-50"
@@ -246,7 +280,12 @@ export default function PromptsPage() {
                 </button>
                 {seedPrompts.isSuccess && (
                   <p className="text-xs text-emerald-600">
-                    已创建 {seedPrompts.data?.blocks_count ?? 0} 个 Block，{seedPrompts.data?.templates_count ?? 0} 个模板
+                    已创建 {seedPrompts.data?.blocks_count ?? 0} 个模块，{seedPrompts.data?.templates_count ?? 0} 个模板
+                  </p>
+                )}
+                {seedPrompts.isError && (
+                  <p className="text-xs text-rose-600">
+                    初始化失败：{(seedPrompts.error as Error)?.message ?? "未知错误"}
                   </p>
                 )}
               </div>
@@ -260,6 +299,7 @@ export default function PromptsPage() {
                   return (
                     <button
                       key={block.base_id}
+                      type="button"
                       onClick={() => handleSelectBlock(block.base_id)}
                       className={`w-full rounded-2xl border p-3 text-left transition ${
                         isSelected
@@ -278,11 +318,11 @@ export default function PromptsPage() {
                                 TYPE_COLORS[block.block_type] ?? "bg-slate-100 text-slate-600"
                               }`}
                             >
-                              {block.block_type}
+                              {formatBlockTypeLabel(block.block_type)}
                             </span>
                             {block.agent && (
                               <span className="inline-block rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
-                                {block.agent}
+                                {formatAgentLabel(block.agent)}
                               </span>
                             )}
                             <span className="text-[10px] text-slate-400">
@@ -322,10 +362,10 @@ export default function PromptsPage() {
           {/* Right: Block Detail */}
           <div className="space-y-5">
             {!selectedBlockId && (
-              <Panel title="Block 详情" className="flex min-h-[400px] items-center justify-center">
+              <Panel title="模块详情" className="flex min-h-[400px] items-center justify-center">
                 <p className="text-sm text-slate-400">
                   <Wand2 className="mb-2 mx-auto h-8 w-8 text-slate-300" />
-                  从左侧列表选择一个 Block 查看详情
+                  从左侧列表选择一个提示词模块查看详情
                 </p>
               </Panel>
             )}
@@ -335,7 +375,11 @@ export default function PromptsPage() {
                 {/* Block Detail Panel */}
                 <Panel
                   title={detail?.base_id ?? selectedBlockId}
-                  description={detail ? `${detail.block_type} | v${detail.version ?? 1}` : "加载中..."}
+                  description={
+                    detail
+                      ? `${formatBlockTypeLabel(detail.block_type)} | v${detail.version ?? 1}`
+                      : "加载中..."
+                  }
                 >
                   {blockDetail.isLoading && (
                     <div className="flex items-center justify-center py-8">
@@ -355,12 +399,12 @@ export default function PromptsPage() {
                       <div className="flex flex-wrap items-center gap-3">
                         {detail.agent && (
                           <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">
-                            Agent: {detail.agent}
+                            Agent：{formatAgentLabel(detail.agent)}
                           </span>
                         )}
                         {detail.genre && (
                           <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">
-                            Genre: {detail.genre}
+                            题材：{detail.genre}
                           </span>
                         )}
                         {detail.usage_count != null && (
@@ -408,6 +452,7 @@ export default function PromptsPage() {
                       {/* Save button */}
                       <div className="flex items-center gap-3">
                         <button
+                          type="button"
                           onClick={handleSave}
                           disabled={!editDirty || updateBlock.isPending}
                           className="inline-flex items-center gap-2 rounded-xl bg-accent px-4 py-2 text-sm font-medium text-white transition hover:bg-accent/90 disabled:opacity-50"
@@ -434,6 +479,11 @@ export default function PromptsPage() {
 
                 {/* Version History */}
                 <Panel title="版本历史" description="点击回滚到指定版本">
+                  {rollbackBlock.isError && (
+                    <div className="mb-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                      回滚失败：{(rollbackBlock.error as Error)?.message ?? "未知错误"}
+                    </div>
+                  )}
                   {versionsQuery.isLoading && (
                     <div className="flex items-center justify-center py-4">
                       <Loader2 className="h-4 w-4 animate-spin text-accent" />
@@ -466,6 +516,7 @@ export default function PromptsPage() {
                           </div>
                           {v.version !== detail?.version && (
                             <button
+                              type="button"
                               onClick={() => handleRollback(v.version)}
                               disabled={rollbackBlock.isPending}
                               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-shell disabled:opacity-50"
@@ -522,7 +573,7 @@ export default function PromptsPage() {
                       </div>
                       <div className="flex-1 min-w-[140px]">
                         <label className="mb-1 block text-xs font-medium text-slate-500">
-                          Genre
+                          题材
                         </label>
                         <input
                           value={previewGenre}
@@ -533,6 +584,7 @@ export default function PromptsPage() {
                       </div>
                     </div>
                     <button
+                      type="button"
                       onClick={handlePreview}
                       disabled={buildPrompt.isPending}
                       className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell disabled:opacity-50"
@@ -572,7 +624,7 @@ export default function PromptsPage() {
         </div>
 
         {/* Templates Section */}
-        <Panel title="Prompt 模板" description="模板定义了 Agent 在特定场景下使用的 Block 组合">
+        <Panel title="提示词模板" description="模板定义了 Agent 在特定场景下使用的模块组合">
           {templatesQuery.isLoading && (
             <div className="flex items-center justify-center py-8">
               <Loader2 className="h-5 w-5 animate-spin text-accent" />
@@ -596,8 +648,8 @@ export default function PromptsPage() {
                     <th className="py-2.5 pr-4 font-medium text-slate-500">模板 ID</th>
                     <th className="py-2.5 pr-4 font-medium text-slate-500">Agent</th>
                     <th className="py-2.5 pr-4 font-medium text-slate-500">场景</th>
-                    <th className="py-2.5 pr-4 font-medium text-slate-500">Genre</th>
-                    <th className="py-2.5 pr-4 font-medium text-slate-500">Block 引用</th>
+                    <th className="py-2.5 pr-4 font-medium text-slate-500">题材</th>
+                    <th className="py-2.5 pr-4 font-medium text-slate-500">模块引用</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -628,19 +680,30 @@ function TemplateRow({
   const [expanded, setExpanded] = useState(false);
   const refs: string[] = template.block_refs ?? [];
 
+  const handleToggle = () => setExpanded((prev) => !prev);
+
   return (
     <>
       <tr
-        className="border-b border-slate-50 transition hover:bg-shell/50 cursor-pointer"
-        onClick={() => setExpanded(!expanded)}
+        role="button"
+        tabIndex={0}
+        aria-expanded={expanded}
+        className="border-b border-slate-50 transition hover:bg-shell/50 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+        onClick={handleToggle}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleToggle();
+          }
+        }}
       >
         <td className="py-3 pr-4 font-medium text-ink">{template.template_id}</td>
-        <td className="py-3 pr-4 text-slate-600">{template.agent_name}</td>
+        <td className="py-3 pr-4 text-slate-600">{formatAgentLabel(template.agent_name)}</td>
         <td className="py-3 pr-4 text-slate-600">{template.scenario ?? "-"}</td>
         <td className="py-3 pr-4 text-slate-600">{template.genre ?? "-"}</td>
         <td className="py-3 pr-4">
           <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-600">
-            {refs.length} 个 Block
+            {refs.length} 个模块
             <ChevronRight
               className={`h-3 w-3 transition ${expanded ? "rotate-90" : ""}`}
             />
@@ -654,6 +717,7 @@ function TemplateRow({
               {refs.map((refId: string) => (
                 <button
                   key={refId}
+                  type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     onBlockClick(refId);

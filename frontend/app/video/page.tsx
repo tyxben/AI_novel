@@ -69,6 +69,7 @@ export default function VideoPage() {
         action={
           <div className="flex items-center gap-3">
             <button
+              type="button"
               onClick={() => refetch()}
               className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-shell"
             >
@@ -104,8 +105,16 @@ export default function VideoPage() {
                 {error instanceof Error ? error.message : "未知错误"}
               </p>
               <p className="mt-2 text-xs text-rose-500">
-                请确认任务队列服务已启动 (python -m src.task_queue.server)
+                请确认后端服务已启动（./start.sh 或 python -m src.api.app）
               </p>
+              <button
+                type="button"
+                onClick={() => refetch()}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-white px-3.5 py-1.5 text-xs font-medium text-rose-700 transition hover:bg-rose-50"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                重试
+              </button>
             </div>
           </Panel>
         )}
@@ -133,6 +142,7 @@ export default function VideoPage() {
             {projects.map((project) => (
               <button
                 key={project.task_id}
+                type="button"
                 onClick={() => router.push(`/video/${project.task_id}`)}
                 className="block w-full rounded-[22px] border border-slate-200 bg-white p-4 text-left transition hover:border-accent/30 hover:bg-shell"
               >

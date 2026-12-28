@@ -32,11 +32,8 @@ import {
   Upload,
   Volume2,
 } from "lucide-react";
-import { api } from "@/lib/api-client";
+import { api, API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
 import { subscribeTaskProgress } from "@/lib/use-task-stream";
-
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 export interface CharacterAsset {
   name: string;
@@ -335,34 +332,6 @@ const HERO_SLOT_META: Array<{
     btnLabel: "设为高光",
   },
 ];
-
-function getStoredApiKeysHeader(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = localStorage.getItem("ai-novel-settings");
-    if (!raw) return {};
-    const settings = JSON.parse(raw);
-    const keys: Record<string, string> = {};
-    const envKeys = [
-      "GEMINI_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "OPENAI_API_KEY",
-      "SILICONFLOW_API_KEY",
-      "DASHSCOPE_API_KEY",
-      "MINIMAX_API_KEY",
-      "KIMI_CODING_API_KEY",
-    ];
-    for (const envKey of envKeys) {
-      const val = settings?.[envKey];
-      if (val) keys[envKey] = val;
-    }
-    return Object.keys(keys).length > 0
-      ? { "x-api-keys": JSON.stringify(keys) }
-      : {};
-  } catch {
-    return {};
-  }
-}
 
 async function extractErrorDetail(res: Response): Promise<string> {
   try {
@@ -1513,6 +1482,13 @@ export function AssetBiblePanel({
     };
   }, [bible, dirty, serverStats, stills.length]);
 
+  const portraitsReady = useMemo(
+    () =>
+      bible?.characters.filter((c) => Boolean(c.reference_image?.trim())).length ??
+      0,
+    [bible]
+  );
+
   const getBoundSlotTags = (relPath: string): string[] => {
     if (!bible) return [];
     const tags: string[] = [];
@@ -1627,8 +1603,11 @@ export function AssetBiblePanel({
               <p className="text-[11px] font-medium text-indigo-800/80">
                 漫剧跨章定妆
               </p>
-              <p className="text-xs font-semibold text-indigo-950">
-                {computedStats.visual_locked_count} 角色已锁定
+              <p className="text-xs font-semibold tabular-nums text-indigo-950">
+                定妆照 {portraitsReady}/{computedStats.character_count} 已生成
+              </p>
+              <p className="mt-0.5 text-[11px] tabular-nums text-indigo-700/80">
+                文本锚点 {computedStats.visual_locked_count} 已锁定
               </p>
             </div>
           </div>
@@ -1866,6 +1845,7 @@ export function AssetBiblePanel({
                                   });
                                 }}
                                 title="清空定妆参考图"
+                                aria-label={`清空 ${ch.name} 定妆参考图`}
                                 className="absolute right-0.5 top-0.5 rounded-md bg-black/60 p-0.5 text-white transition hover:bg-rose-600"
                               >
                                 <X className="h-3 w-3" />
@@ -2249,60 +2229,71 @@ export function AssetBiblePanel({
               </div>
             ) : (
               <div className="space-y-3">
-                {bible.scenes.map((scene, idx) => (
-                  <div
-                    key={scene.scene_id || idx}
-                    className="rounded-2xl border border-slate-200 bg-shell/30 p-4"
-                  >
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
-                      <div>
-                        <label className={labelCls}>场景名称</label>
-                        <input
-                          type="text"
-                          value={scene.name}
+                {bible.scenes.map((scene, idx) => {
+                  const nameLen = scene.name.trim().length;
+                  const isNameTooLong = nameLen > 24;
+                  return (
+                    <div
+                      key={scene.scene_id || idx}
+                      className="rounded-2xl border border-slate-200 bg-shell/30 p-4"
+                    >
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-start">
+                        <div className="min-w-0">
+                          <label className={labelCls}>场景名称</label>
+                          <input
+                            type="text"
+                            value={scene.name}
+                            onChange={(e) =>
+                              updateScene(idx, { name: e.target.value })
+                            }
+                            placeholder="例如：青云宗演武场 / 赛博暗巷茶馆"
+                            className={inputCls}
+                          />
+                          {isNameTooLong && (
+                            <p className="mt-1 text-[11px] leading-snug text-amber-700">
+                              场景名较长（{nameLen} 字），建议精简为 2–16 字地标简称，详细环境描写请移至下方视觉提示词。
+                            </p>
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <label className={labelCls}>光影 / 氛围基调</label>
+                          <input
+                            type="text"
+                            value={scene.mood}
+                            onChange={(e) =>
+                              updateScene(idx, { mood: e.target.value })
+                            }
+                            placeholder="例如：冷月薄雾、孤寂肃杀"
+                            className={inputCls}
+                          />
+                        </div>
+                        <div className="sm:pt-5">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveScene(idx)}
+                            className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 transition hover:bg-rose-100"
+                            title="删除场景锚点"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            删除
+                          </button>
+                        </div>
+                      </div>
+                      <div className="mt-3">
+                        <label className={labelCls}>场景视觉提示词</label>
+                        <textarea
+                          rows={3}
+                          value={scene.visual_prompt}
                           onChange={(e) =>
-                            updateScene(idx, { name: e.target.value })
+                            updateScene(idx, { visual_prompt: e.target.value })
                           }
-                          placeholder="例如：青云宗演武场 / 赛博暗巷茶馆"
-                          className={inputCls}
+                          placeholder="描述空间结构、标志地标、天气雾效、材质色彩..."
+                          className={`${inputCls} min-h-[76px] resize-y leading-6`}
                         />
                       </div>
-                      <div>
-                        <label className={labelCls}>光影 / 氛围基调</label>
-                        <input
-                          type="text"
-                          value={scene.mood}
-                          onChange={(e) =>
-                            updateScene(idx, { mood: e.target.value })
-                          }
-                          placeholder="例如：冷月薄雾、孤寂肃杀"
-                          className={inputCls}
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveScene(idx)}
-                        className="inline-flex items-center justify-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 transition hover:bg-rose-100"
-                        title="删除场景锚点"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        删除
-                      </button>
                     </div>
-                    <div className="mt-3">
-                      <label className={labelCls}>场景视觉提示词</label>
-                      <textarea
-                        rows={2}
-                        value={scene.visual_prompt}
-                        onChange={(e) =>
-                          updateScene(idx, { visual_prompt: e.target.value })
-                        }
-                        placeholder="描述空间结构、标志地标、天气雾效、材质色彩..."
-                        className={`${inputCls} resize-y leading-relaxed`}
-                      />
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>

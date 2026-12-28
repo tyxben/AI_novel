@@ -1,11 +1,14 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   useAnalyzeFeedback,
   useApplyFeedback,
   useEditNovel,
 } from "@/lib/hooks";
+import { subscribeTaskProgress } from "@/lib/use-task-stream";
+import { formatSeverityLabel, formatTaskStatusLabel } from "@/lib/labels";
 import { Panel } from "@/components/ui/panel";
 import {
   Loader2,
@@ -13,6 +16,8 @@ import {
   Pencil,
   RefreshCw,
   Eye,
+  AlertCircle,
+  CheckCircle2,
 } from "lucide-react";
 import {
   btnPrimary,
@@ -22,13 +27,244 @@ import {
 } from "./shared-styles";
 import { renderChangeDetails } from "./settings-editor-section";
 
+interface FeedbackTaskState {
+  kind: "analyze" | "apply";
+  taskId: string;
+  status: string;
+  progress: number;
+  progressMsg: string;
+}
+
+function parseOptionalChapterNumber(
+  raw: string
+): { ok: true; value: number | undefined } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: undefined };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "章节号仅支持单个正整数（如 5），或留空对全书进行分析。",
+    };
+  }
+  const num = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(num) || num < 1) {
+    return { ok: false, error: "章节号必须是大于等于 1 的整数。" };
+  }
+  return { ok: true, value: num };
+}
+
+function parseTaskResultPayload(raw: unknown): any {
+  if (raw == null) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return { message: trimmed };
+    }
+  }
+  if (typeof raw === "object") {
+    return raw;
+  }
+  return null;
+}
+
+function cleanTaskError(raw?: string | null, fallback = "任务执行失败，请稍后重试。"): string {
+  if (!raw || !raw.trim()) return fallback;
+  const firstPart = raw.split("\n\nTraceback")[0].split("\nTraceback")[0].trim();
+  return firstPart || fallback;
+}
+
 // ─── Feedback Section ─────────────────────────────────────────────────
 export function FeedbackSection({ novelId, totalChapters }: { novelId: string; totalChapters: number }) {
+  const qc = useQueryClient();
   const [feedbackText, setFeedbackText] = useState("");
   const [chapterInput, setChapterInput] = useState("1");
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [activeTask, setActiveTask] = useState<FeedbackTaskState | null>(null);
+  const [analysisResult, setAnalysisResult] = useState<any>(null);
+  const [applyResult, setApplyResult] = useState<any>(null);
+  const [taskError, setTaskError] = useState<string | null>(null);
+
   const analyzeMut = useAnalyzeFeedback(novelId);
   const applyMut = useApplyFeedback(novelId);
-  const [analysisResult, setAnalysisResult] = useState<any>(null);
+
+  const mountedRef = useRef(true);
+  const unsubscribeRef = useRef<(() => void) | null>(null);
+
+  const stopTracking = useCallback(() => {
+    if (unsubscribeRef.current) {
+      unsubscribeRef.current();
+      unsubscribeRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopTracking();
+    };
+  }, [stopTracking]);
+
+  useEffect(() => {
+    stopTracking();
+    setActiveTask(null);
+    setAnalysisResult(null);
+    setApplyResult(null);
+    setTaskError(null);
+    setValidationError(null);
+  }, [novelId, stopTracking]);
+
+  const startTrackingTask = useCallback(
+    (kind: "analyze" | "apply", taskId: string) => {
+      stopTracking();
+      setTaskError(null);
+      setActiveTask({
+        kind,
+        taskId,
+        status: "pending",
+        progress: 0,
+        progressMsg: kind === "analyze" ? "正在排队分析反馈影响..." : "正在排队应用反馈并重写章节...",
+      });
+
+      unsubscribeRef.current = subscribeTaskProgress(taskId, {
+        onUpdate: (task) => {
+          if (!mountedRef.current) return;
+          setActiveTask({
+            kind,
+            taskId,
+            status: task.status,
+            progress: typeof task.progress === "number" ? task.progress : 0,
+            progressMsg: task.progress_msg || "",
+          });
+        },
+        onDone: (finalTask) => {
+          unsubscribeRef.current = null;
+          if (!mountedRef.current) return;
+          setActiveTask(null);
+          qc.invalidateQueries({ queryKey: ["tasks"] });
+
+          if (finalTask.status === "completed") {
+            const parsed = parseTaskResultPayload(finalTask.result);
+            if (kind === "analyze") {
+              setAnalysisResult(parsed);
+            } else {
+              setApplyResult(parsed ?? { rewritten_chapters: [] });
+              qc.invalidateQueries({ queryKey: ["novel", novelId] });
+              qc.invalidateQueries({ queryKey: ["chapter", novelId] });
+              qc.removeQueries({ queryKey: ["chapter", novelId] });
+            }
+          } else if (finalTask.status === "cancelled") {
+            setTaskError(
+              kind === "analyze" ? "反馈影响分析任务已取消。" : "反馈应用重写任务已取消。"
+            );
+          } else {
+            setTaskError(
+              cleanTaskError(
+                finalTask.error,
+                kind === "analyze"
+                  ? "反馈分析失败，请稍后重试。"
+                  : "反馈应用失败，请稍后重试。"
+              )
+            );
+          }
+        },
+        onError: (err) => {
+          unsubscribeRef.current = null;
+          if (!mountedRef.current) return;
+          setActiveTask(null);
+          setTaskError(
+            err.message || "任务进度监听中断，请前往任务中心查看执行结果。"
+          );
+        },
+      });
+    },
+    [novelId, qc, stopTracking]
+  );
+
+  const buildValidatedPayload = (): {
+    feedback_text: string;
+    chapter_number?: number;
+  } | null => {
+    const trimmedFeedback = feedbackText.trim();
+    if (!trimmedFeedback) {
+      setValidationError("请先输入读者反馈内容。");
+      return null;
+    }
+    const parsedChapter = parseOptionalChapterNumber(chapterInput);
+    if (!parsedChapter.ok) {
+      setValidationError(parsedChapter.error);
+      return null;
+    }
+    setValidationError(null);
+    return {
+      feedback_text: trimmedFeedback,
+      ...(parsedChapter.value !== undefined
+        ? { chapter_number: parsedChapter.value }
+        : {}),
+    };
+  };
+
+  const handleAnalyze = () => {
+    const payload = buildValidatedPayload();
+    if (!payload) return;
+    setTaskError(null);
+    setAnalysisResult(null);
+
+    analyzeMut.mutate(payload, {
+      onSuccess: (data) => {
+        if (data && typeof data.task_id === "string" && data.task_id) {
+          startTrackingTask("analyze", data.task_id);
+        } else if (data && "analysis" in (data as Record<string, unknown>)) {
+          setAnalysisResult(data);
+        } else {
+          setTaskError("分析任务已提交，但未返回有效的任务 ID。");
+        }
+      },
+      onError: (err) => {
+        setTaskError(
+          cleanTaskError((err as Error)?.message, "提交反馈分析失败，请稍后重试。")
+        );
+      },
+    });
+  };
+
+  const handleApply = () => {
+    const payload = buildValidatedPayload();
+    if (!payload) return;
+    setTaskError(null);
+    setApplyResult(null);
+
+    applyMut.mutate(payload, {
+      onSuccess: (data) => {
+        if (data && typeof data.task_id === "string" && data.task_id) {
+          startTrackingTask("apply", data.task_id);
+        } else if (data && "rewritten_chapters" in (data as Record<string, unknown>)) {
+          setApplyResult(data);
+          qc.invalidateQueries({ queryKey: ["novel", novelId] });
+          qc.invalidateQueries({ queryKey: ["chapter", novelId] });
+        } else {
+          setTaskError("应用任务已提交，但未返回有效的任务 ID。");
+        }
+      },
+      onError: (err) => {
+        setTaskError(
+          cleanTaskError((err as Error)?.message, "提交反馈应用失败，请稍后重试。")
+        );
+      },
+    });
+  };
+
+  const isAnalyzing = analyzeMut.isPending || activeTask?.kind === "analyze";
+  const isApplying = applyMut.isPending || activeTask?.kind === "apply";
+  const isBusy = isAnalyzing || isApplying;
+  const progressPct = activeTask
+    ? Math.min(100, Math.max(0, Math.round(activeTask.progress * 100)))
+    : 0;
 
   return (
     <Panel title="读者反馈" description="输入反馈内容，分析影响范围或直接应用到指定章节。">
@@ -44,42 +280,45 @@ export function FeedbackSection({ novelId, totalChapters }: { novelId: string; t
             className={inputCls + " min-h-[80px] resize-y"}
             placeholder="例如：第5章主角性格变化太突兀，跟前面的铺垫不一致..."
             value={feedbackText}
-            onChange={(e) => setFeedbackText(e.target.value)}
+            onChange={(e) => {
+              setFeedbackText(e.target.value);
+              if (validationError) setValidationError(null);
+            }}
             rows={3}
+            disabled={isBusy}
           />
         </div>
 
         <div>
           <label className={labelCls}>
-            相关章节（支持: 单章 8，范围 8-12，多章 3,7,15）
+            目标章节（可选，留空表示全局分析
+            {totalChapters > 0 ? `，共 ${totalChapters} 章` : ""}）
           </label>
           <input
             type="text"
+            inputMode="numeric"
             className={inputCls + " max-w-xs"}
-            placeholder="例如: 5 或 3-8 或 1,5,10"
+            placeholder="输入单个章节号如 5，或留空"
             value={chapterInput}
-            onChange={(e) => setChapterInput(e.target.value)}
+            onChange={(e) => {
+              setChapterInput(e.target.value);
+              if (validationError) setValidationError(null);
+            }}
+            disabled={isBusy}
           />
+          {validationError && (
+            <p className="mt-1.5 text-xs text-rose-600">{validationError}</p>
+          )}
         </div>
 
-        <div className="flex gap-3">
+        <div className="flex flex-wrap gap-3">
           <button
+            type="button"
             className={btnSecondary}
-            onClick={() => {
-              analyzeMut.mutate(
-                {
-                  feedback_text: feedbackText,
-                  chapter_input: chapterInput,
-                  dry_run: true,
-                },
-                {
-                  onSuccess: (data) => setAnalysisResult(data),
-                }
-              );
-            }}
-            disabled={!feedbackText.trim() || analyzeMut.isPending}
+            onClick={handleAnalyze}
+            disabled={!feedbackText.trim() || isBusy}
           >
-            {analyzeMut.isPending ? (
+            {isAnalyzing ? (
               <Loader2 className="h-4 w-4 animate-spin" />
             ) : (
               <Eye className="h-4 w-4" />
@@ -87,17 +326,12 @@ export function FeedbackSection({ novelId, totalChapters }: { novelId: string; t
             分析影响
           </button>
           <button
+            type="button"
             className={btnPrimary}
-            onClick={() =>
-              applyMut.mutate({
-                feedback_text: feedbackText,
-                chapter_input: chapterInput,
-                dry_run: false,
-              })
-            }
-            disabled={!feedbackText.trim() || applyMut.isPending}
+            onClick={handleApply}
+            disabled={!feedbackText.trim() || isBusy}
           >
-            {applyMut.isPending ? (
+            {isApplying ? (
               <Loader2 className="h-4 w-4 animate-spin" />
             ) : (
               <RefreshCw className="h-4 w-4" />
@@ -106,11 +340,42 @@ export function FeedbackSection({ novelId, totalChapters }: { novelId: string; t
           </button>
         </div>
 
+        {/* Live async task progress banner */}
+        {activeTask && (
+          <div className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-4 text-xs text-indigo-900">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+                <span>
+                  {activeTask.kind === "analyze"
+                    ? "正在分析反馈影响"
+                    : "正在应用反馈并重写章节"}
+                </span>
+                <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-200">
+                  {formatTaskStatusLabel(activeTask.status)}
+                </span>
+              </div>
+              <span className="font-mono font-semibold text-indigo-700">
+                {progressPct}%
+              </span>
+            </div>
+            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-indigo-100">
+              <div
+                className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+                style={{ width: `${Math.max(4, progressPct)}%` }}
+              />
+            </div>
+            {activeTask.progressMsg && (
+              <p className="mt-1.5 text-indigo-700">{activeTask.progressMsg}</p>
+            )}
+          </div>
+        )}
+
         {/* Analysis results */}
         {analysisResult && (
           <div className="rounded-[20px] border border-blue-200 bg-blue-50 p-4">
             <p className="mb-2 text-sm font-semibold text-blue-900">分析结果</p>
-            {analysisResult.analysis && (
+            {analysisResult.analysis ? (
               <div className="space-y-2 text-sm">
                 <div className="flex items-center gap-3">
                   <span className="text-xs font-semibold text-blue-700">问题类型:</span>
@@ -120,14 +385,15 @@ export function FeedbackSection({ novelId, totalChapters }: { novelId: string; t
                   <span className="text-xs font-semibold text-blue-700">严重程度:</span>
                   <span
                     className={`rounded-full px-2 py-0.5 text-xs font-medium ${
-                      analysisResult.analysis.severity === "high"
+                      analysisResult.analysis.severity === "high" ||
+                      analysisResult.analysis.severity === "critical"
                         ? "bg-rose-100 text-rose-700"
                         : analysisResult.analysis.severity === "medium"
                           ? "bg-amber-100 text-amber-700"
                           : "bg-emerald-100 text-emerald-700"
                     }`}
                   >
-                    {analysisResult.analysis.severity ?? "?"}
+                    {formatSeverityLabel(analysisResult.analysis.severity)}
                   </span>
                 </div>
                 {analysisResult.analysis.summary && (
@@ -163,63 +429,77 @@ export function FeedbackSection({ novelId, totalChapters }: { novelId: string; t
                         .map(([chNum, instr]: [string, any]) => (
                           <div key={chNum} className="mt-1 border-t border-blue-100 pt-1">
                             <p className="text-xs font-semibold text-blue-800">第{chNum}章:</p>
-                            <p className="text-xs text-blue-700">{instr}</p>
+                            <p className="text-xs text-blue-700">{String(instr)}</p>
                           </div>
                         ))}
                     </div>
                   )}
               </div>
+            ) : (
+              <p className="text-xs text-blue-800">
+                {analysisResult.message || "分析已完成，未检测到需要重写的章节影响。"}
+              </p>
             )}
           </div>
         )}
 
         {/* Apply feedback results */}
-        {applyMut.isSuccess && (applyMut.data as any)?.rewritten_chapters && (
+        {applyResult && (
           <div className="rounded-[20px] border border-emerald-200 bg-emerald-50 p-4">
-            <p className="mb-2 text-sm font-semibold text-emerald-900">重写完成</p>
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b border-emerald-200 text-left text-emerald-700">
-                    <th className="py-1.5 pr-4">章节</th>
-                    <th className="py-1.5 pr-4">原字数</th>
-                    <th className="py-1.5 pr-4">新字数</th>
-                    <th className="py-1.5">类型</th>
-                  </tr>
-                </thead>
-                <tbody className="text-emerald-900">
-                  {((applyMut.data as any).rewritten_chapters ?? []).map((rw: any) => (
-                    <tr key={rw.chapter_number} className="border-b border-emerald-100">
-                      <td className="py-1.5 pr-4">第{rw.chapter_number}章</td>
-                      <td className="py-1.5 pr-4">{rw.original_chars}字</td>
-                      <td className="py-1.5 pr-4">{rw.new_chars}字</td>
-                      <td className="py-1.5">
-                        {rw.is_propagation ? "传播修改" : "直接修改"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-emerald-900">
+              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+              <span>反馈应用完成</span>
             </div>
+            {Array.isArray(applyResult.rewritten_chapters) &&
+            applyResult.rewritten_chapters.length > 0 ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-emerald-200 text-left text-emerald-700">
+                      <th className="py-1.5 pr-4">章节</th>
+                      <th className="py-1.5 pr-4">原字数</th>
+                      <th className="py-1.5 pr-4">新字数</th>
+                      <th className="py-1.5">类型</th>
+                    </tr>
+                  </thead>
+                  <tbody className="text-emerald-900">
+                    {applyResult.rewritten_chapters.map((rw: any, idx: number) => (
+                      <tr
+                        key={`${rw.chapter_number ?? idx}-${idx}`}
+                        className="border-b border-emerald-100"
+                      >
+                        <td className="py-1.5 pr-4">
+                          第{rw.chapter_number}章{rw.title ? ` · ${rw.title}` : ""}
+                        </td>
+                        <td className="py-1.5 pr-4">{rw.original_chars}字</td>
+                        <td className="py-1.5 pr-4">{rw.new_chars}字</td>
+                        <td className="py-1.5">
+                          {rw.is_propagation ? "传播修改" : "直接修改"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="text-xs text-emerald-800">
+                任务已完成，本次未修改任何章节内容。
+              </p>
+            )}
+            {Array.isArray(applyResult.skipped_published) &&
+              applyResult.skipped_published.length > 0 && (
+                <p className="mt-2 text-xs text-amber-700">
+                  已跳过已发布章节：第{applyResult.skipped_published.join("、")}章（如需修改请先取消发布）。
+                </p>
+              )}
           </div>
         )}
 
-        {/* Error messages */}
-        {(analyzeMut.isError || applyMut.isError) && (
-          <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
-            {(analyzeMut.error as Error)?.message ??
-              (applyMut.error as Error)?.message ??
-              "操作失败"}
-          </div>
-        )}
-        {analyzeMut.isSuccess && !analysisResult && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
-            分析任务已提交，请在任务中心查看进度。
-          </div>
-        )}
-        {applyMut.isSuccess && !(applyMut.data as any)?.rewritten_chapters && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
-            反馈应用任务已提交，请在任务中心查看进度。
+        {/* Error banner */}
+        {taskError && (
+          <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{taskError}</span>
           </div>
         )}
       </div>
@@ -278,6 +558,7 @@ export function EditSection({ novelId }: { novelId: string }) {
         </div>
 
         <button
+          type="button"
           className={btnPrimary}
           onClick={() =>
             editMut.mutate(

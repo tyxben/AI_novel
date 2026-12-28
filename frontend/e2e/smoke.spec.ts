@@ -183,7 +183,7 @@ test.describe("AI_novel Core Offline E2E Smoke Suite", () => {
         res.url().includes("/api/novels/novel_e2e_smoke/asset-bible") &&
         res.request().method() === "GET"
     );
-    await page.getByRole("button", { name: "资产圣经" }).click();
+    await page.getByRole("tab", { name: "资产圣经" }).click();
     expect((await assetBiblePromise).status()).toBe(200);
 
     await expect(
@@ -200,7 +200,7 @@ test.describe("AI_novel Core Offline E2E Smoke Suite", () => {
           .includes("/api/novels/novel_e2e_smoke/editorial/golden-three") &&
         res.request().method() === "GET"
     );
-    await page.getByRole("button", { name: "主编体检" }).click();
+    await page.getByRole("tab", { name: "主编体检" }).click();
     await expect(
       page.getByText("整卷 128K 全局体检 & 黄金三章精修台")
     ).toBeVisible();
@@ -244,7 +244,7 @@ test.describe("AI_novel Core Offline E2E Smoke Suite", () => {
     await assertZeroNaNInSvgs(page);
 
     // --- Tab 3: 发布宣发 ---
-    await page.getByRole("button", { name: "发布宣发" }).click();
+    await page.getByRole("tab", { name: "发布宣发" }).click();
 
     // Generate EPUB3
     const epubPromise = page.waitForResponse(

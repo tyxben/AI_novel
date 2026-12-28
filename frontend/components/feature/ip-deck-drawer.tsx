@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Presentation,
   Sparkles,
@@ -19,9 +20,7 @@ import {
   ListChecks,
   Image as ImageIcon,
 } from "lucide-react";
-
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+import { API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
 
 export interface IpDeckDrawerProps {
   novelId: string;
@@ -126,34 +125,6 @@ const THEME_OPTIONS = [
   },
 ] as const;
 
-function getStoredApiKeysHeader(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = localStorage.getItem("ai-novel-settings");
-    if (!raw) return {};
-    const settings = JSON.parse(raw);
-    const keys: Record<string, string> = {};
-    const envKeys = [
-      "GEMINI_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "OPENAI_API_KEY",
-      "SILICONFLOW_API_KEY",
-      "DASHSCOPE_API_KEY",
-      "MINIMAX_API_KEY",
-      "KIMI_CODING_API_KEY",
-    ];
-    for (const envKey of envKeys) {
-      const val = settings?.[envKey];
-      if (val) keys[envKey] = val;
-    }
-    return Object.keys(keys).length > 0
-      ? { "x-api-keys": JSON.stringify(keys) }
-      : {};
-  } catch {
-    return {};
-  }
-}
-
 async function extractErrorDetail(res: Response): Promise<string> {
   try {
     const body = await res.json();
@@ -218,6 +189,7 @@ export function IpDeckDrawer({
   open,
   onClose,
 }: IpDeckDrawerProps) {
+  const [mounted, setMounted] = useState(false);
   const [audience, setAudience] = useState<string>(AUDIENCE_OPTIONS[0].value);
   const [theme, setTheme] = useState<string>(THEME_OPTIONS[0].value);
   const [useAssetBibleStills, setUseAssetBibleStills] = useState<boolean>(true);
@@ -229,12 +201,25 @@ export function IpDeckDrawer({
   const onCloseRef = useRef(onClose);
 
   useEffect(() => {
+    setMounted(true);
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
 
-  // ESC key + background body scroll lock (decoupled from onClose identity & in-flight generation)
+  // ESC key + background body scroll lock + AbortController cleanup on close
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      setGenerating(false);
+      return;
+    }
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -244,15 +229,21 @@ export function IpDeckDrawer({
     return () => {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", handleKeyDown);
+      abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, [open]);
 
   // Reset state on novel change and abort on unmount
   useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setGenerating(false);
     setResult(null);
     setError(null);
     return () => {
       abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, [novelId]);
 
@@ -309,13 +300,13 @@ export function IpDeckDrawer({
     }
   };
 
-  if (!open) return null;
+  if (!open || !mounted || typeof document === "undefined") return null;
 
   const qc = result?.qc_report;
   const qcPassed = qc ? Boolean(qc.passed) : false;
   const slides = result?.slides ?? [];
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/30 backdrop-blur-[1px]"
       role="dialog"
@@ -349,6 +340,7 @@ export function IpDeckDrawer({
             onClick={onClose}
             className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink"
             title="关闭"
+            aria-label="关闭 IP 路演提案抽屉"
           >
             <X className="h-4 w-4" />
           </button>
@@ -691,6 +683,7 @@ export function IpDeckDrawer({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

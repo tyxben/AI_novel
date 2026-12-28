@@ -3,22 +3,14 @@
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
+import { formatStyleLabel } from "@/lib/labels";
 import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
-import { Loader2, BookOpenText, Plus } from "lucide-react";
-
-const STATUS_LABELS: Record<string, string> = {
-  created: "已创建",
-  generating: "生成中",
-  completed: "已完成",
-  polished: "已润色",
-  error: "异常",
-  unknown: "未知",
-};
+import { Loader2, BookOpenText, Plus, RefreshCw } from "lucide-react";
 
 export default function NovelPage() {
-  const { data: novels, isLoading, isError, error } = useQuery<any[]>({
+  const { data: novels, isLoading, isError, error, refetch } = useQuery<any[]>({
     queryKey: ["novels"],
     queryFn: () => api.listNovels(),
   });
@@ -49,8 +41,16 @@ export default function NovelPage() {
           )}
 
           {isError && (
-            <div className="rounded-[20px] border border-rose-200 bg-rose-50 p-5 text-sm text-rose-700">
-              加载失败：{(error as Error)?.message ?? "未知错误"}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[20px] border border-rose-200 bg-rose-50 p-5 text-sm text-rose-700">
+              <span>加载失败：{(error as Error)?.message ?? "未知错误"}</span>
+              <button
+                type="button"
+                onClick={() => refetch()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                重试
+              </button>
             </div>
           )}
 
@@ -76,6 +76,11 @@ export default function NovelPage() {
                 // Extract a short display title
                 const rawTitle: string = novel.title ?? novel.id;
                 const displayTitle = rawTitle.length > 30 ? rawTitle.slice(0, 30) + "..." : rawTitle;
+                const targetWordsNum = Number(novel.target_words);
+                const targetWordsLabel =
+                  Number.isFinite(targetWordsNum) && targetWordsNum > 0
+                    ? `${Math.round(targetWordsNum / 10000)}万字`
+                    : "未设定";
 
                 return (
                   <Link
@@ -93,13 +98,12 @@ export default function NovelPage() {
                           <StatusBadge status={novel.status} />
                         </div>
                         <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
-                          <span>{novel.genre}</span>
+                          {novel.genre && <span>{novel.genre}</span>}
                           {novel.author_name && <span>作者: {novel.author_name}</span>}
-                          <span>目标: {(novel.target_words / 10000).toFixed(0)}万字</span>
+                          <span>目标: {targetWordsLabel}</span>
                           {novel.published_count != null && novel.published_count > 0 && (
                             <span className="text-emerald-600">已发布: {novel.published_count}章</span>
                           )}
-                          <span>{STATUS_LABELS[novel.status] ?? novel.status}</span>
                         </div>
                         {novel.synopsis && (
                           <p className="mt-2 text-sm leading-6 text-slate-600 line-clamp-2">
@@ -119,7 +123,7 @@ export default function NovelPage() {
                           />
                         </div>
                         <div className="mt-2 flex items-center justify-between text-xs text-slate-400">
-                          <span>{novel.style_name}</span>
+                          <span>{formatStyleLabel(novel.style_name)}</span>
                           <span>{novel.id}</span>
                         </div>
                       </div>

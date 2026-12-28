@@ -1,11 +1,12 @@
 "use client";
 
-import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useEffect, useMemo, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
 import { useCreateNovel, useCreateVideo, useCreatePPT } from "@/lib/hooks";
-import { Loader2, BookOpenText, Clapperboard, FileStack } from "lucide-react";
+import { formatStyleLabel } from "@/lib/labels";
+import { Loader2, BookOpenText, Clapperboard, FileStack, Sparkles } from "lucide-react";
 
 const GENRES = [
   { value: "玄幻", label: "玄幻" },
@@ -46,6 +47,26 @@ const AUDIENCES = [
   { value: "青少年", label: "青少年" },
 ];
 
+const PPT_THEMES = [
+  { value: "modern", label: "简约现代" },
+  { value: "business", label: "商务正式" },
+  { value: "creative", label: "创意活泼" },
+  { value: "tech", label: "科技极客" },
+  { value: "education", label: "教育清新" },
+] as const;
+
+type CreateKind = "novel" | "video" | "ppt";
+
+interface CreateQueryPreset {
+  type: CreateKind | null;
+  genre: string;
+  theme: string;
+  style: string;
+  targetWords: number | null;
+  template: string;
+  templateId: string;
+}
+
 const inputCls =
   "w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-ink outline-none transition focus:border-accent focus:ring-1 focus:ring-accent/30";
 const selectCls =
@@ -60,26 +81,118 @@ export default function CreatePage() {
         title="开始创作"
         description="选择创作类型，填写参数，一键启动后台任务。"
       />
-      <div className="grid gap-5 px-6 py-6 md:px-8 xl:grid-cols-3">
-        <NovelCreateForm />
-        <VideoCreateForm />
-        <PPTCreateForm />
-      </div>
+      <Suspense
+        fallback={
+          <div className="flex items-center gap-2 px-6 py-10 text-sm text-slate-500 md:px-8">
+            <Loader2 className="h-4 w-4 animate-spin text-accent" />
+            <span>正在加载创作表单...</span>
+          </div>
+        }
+      >
+        <CreateFormsGrid />
+      </Suspense>
     </>
   );
 }
 
-function NovelCreateForm() {
+function CreateFormsGrid() {
+  const searchParams = useSearchParams();
+
+  const preset = useMemo<CreateQueryPreset>(() => {
+    const rawType = (searchParams.get("type") ?? "").trim().toLowerCase();
+    const type: CreateKind | null =
+      rawType === "novel" || rawType === "video" || rawType === "ppt"
+        ? rawType
+        : null;
+    const rawWords = searchParams.get("target_words");
+    const parsedWords = rawWords ? Number.parseInt(rawWords, 10) : NaN;
+    const targetWords =
+      Number.isFinite(parsedWords) && parsedWords > 0
+        ? Math.min(500000, Math.max(10000, Math.round(parsedWords / 10000) * 10000))
+        : null;
+
+    return {
+      type,
+      genre: (searchParams.get("genre") ?? "").trim(),
+      theme: (searchParams.get("theme") ?? "").trim(),
+      style: (searchParams.get("style") ?? "").trim(),
+      targetWords,
+      template: (searchParams.get("template") ?? "").trim(),
+      templateId: (searchParams.get("template_id") ?? "").trim(),
+    };
+  }, [searchParams]);
+
+  const hasNovelPreset = Boolean(
+    preset.genre || preset.theme || preset.style || preset.targetWords || preset.templateId
+  );
+
+  return (
+    <div className="space-y-4 px-6 py-6 md:px-8">
+      {preset.type === "novel" && hasNovelPreset && (
+        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-accent/25 bg-accent/5 px-4 py-2.5 text-xs text-ink">
+          <Sparkles className="h-4 w-4 shrink-0 text-accent" />
+          <span className="font-semibold text-accent">已自动载入引导模板参数</span>
+          {preset.genre && <span className="text-slate-600">题材：{preset.genre}</span>}
+          {preset.style && (
+            <span className="text-slate-600">风格：{formatStyleLabel(preset.style)}</span>
+          )}
+          {preset.targetWords && (
+            <span className="text-slate-600">
+              目标：{(preset.targetWords / 10000).toFixed(0)} 万字
+            </span>
+          )}
+        </div>
+      )}
+
+      <div className="grid gap-5 xl:grid-cols-3">
+        <NovelCreateForm preset={preset} highlighted={preset.type === "novel"} />
+        <VideoCreateForm preset={preset} highlighted={preset.type === "video"} />
+        <PPTCreateForm preset={preset} highlighted={preset.type === "ppt"} />
+      </div>
+    </div>
+  );
+}
+
+function NovelCreateForm({
+  preset,
+  highlighted,
+}: {
+  preset: CreateQueryPreset;
+  highlighted?: boolean;
+}) {
   const router = useRouter();
   const createMut = useCreateNovel();
-  const [genre, setGenre] = useState("玄幻");
-  const [theme, setTheme] = useState("");
-  const [targetWords, setTargetWords] = useState(100000);
-  const [style, setStyle] = useState("webnovel.shuangwen");
-  const [template, setTemplate] = useState("cyclic_upgrade");
+  const [genre, setGenre] = useState(preset.genre || "玄幻");
+  const [theme, setTheme] = useState(
+    preset.type === null || preset.type === "novel" ? preset.theme : ""
+  );
+  const [targetWords, setTargetWords] = useState(preset.targetWords ?? 100000);
+  const [style, setStyle] = useState(preset.style || "webnovel.shuangwen");
+  const [template, setTemplate] = useState(preset.template || "cyclic_upgrade");
   const [customIdeas, setCustomIdeas] = useState("");
   const [authorName, setAuthorName] = useState("");
   const [audience, setAudience] = useState("通用");
+
+  useEffect(() => {
+    if (preset.type && preset.type !== "novel") return;
+    if (preset.genre) setGenre(preset.genre);
+    if (preset.theme) setTheme(preset.theme);
+    if (preset.style) setStyle(preset.style);
+    if (preset.targetWords) setTargetWords(preset.targetWords);
+    if (preset.template && TEMPLATES.some((t) => t.value === preset.template)) {
+      setTemplate(preset.template);
+    }
+  }, [preset]);
+
+  const genreOptions = useMemo(() => {
+    if (!genre || GENRES.some((g) => g.value === genre)) return GENRES;
+    return [{ value: genre, label: genre }, ...GENRES];
+  }, [genre]);
+
+  const styleOptions = useMemo(() => {
+    if (!style || STYLES.some((s) => s.value === style)) return STYLES;
+    return [{ value: style, label: formatStyleLabel(style) }, ...STYLES];
+  }, [style]);
 
   const handleSubmit = async () => {
     try {
@@ -102,7 +215,11 @@ function NovelCreateForm() {
   };
 
   return (
-    <Panel title="小说" description="设定题材、风格和模板，创建 AI 长篇小说项目。">
+    <Panel
+      title="小说"
+      description="设定题材、风格和模板，创建 AI 长篇小说项目。"
+      className={highlighted ? "ring-2 ring-accent/40" : undefined}
+    >
       <div className="space-y-4">
         <div className="flex items-center gap-2 text-accent">
           <BookOpenText className="h-5 w-5" />
@@ -116,7 +233,7 @@ function NovelCreateForm() {
             value={genre}
             onChange={(e) => setGenre(e.target.value)}
           >
-            {GENRES.map((g) => (
+            {genreOptions.map((g) => (
               <option key={g.value} value={g.value}>
                 {g.label}
               </option>
@@ -140,7 +257,7 @@ function NovelCreateForm() {
           </label>
           <input
             type="range"
-            min={50000}
+            min={10000}
             max={500000}
             step={10000}
             value={targetWords}
@@ -148,7 +265,7 @@ function NovelCreateForm() {
             className="w-full accent-accent"
           />
           <div className="mt-1 flex justify-between text-xs text-slate-400">
-            <span>5 万</span>
+            <span>1 万</span>
             <span>50 万</span>
           </div>
         </div>
@@ -160,7 +277,7 @@ function NovelCreateForm() {
             value={style}
             onChange={(e) => setStyle(e.target.value)}
           >
-            {STYLES.map((s) => (
+            {styleOptions.map((s) => (
               <option key={s.value} value={s.value}>
                 {s.label}
               </option>
@@ -227,6 +344,7 @@ function NovelCreateForm() {
         )}
 
         <button
+          type="button"
           onClick={handleSubmit}
           disabled={!theme.trim() || createMut.isPending}
           className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-4 py-3 text-sm font-semibold text-white transition hover:bg-accent/90 disabled:opacity-50"
@@ -241,12 +359,26 @@ function NovelCreateForm() {
   );
 }
 
-function VideoCreateForm() {
+function VideoCreateForm({
+  preset,
+  highlighted,
+}: {
+  preset: CreateQueryPreset;
+  highlighted?: boolean;
+}) {
   const router = useRouter();
   const createMut = useCreateVideo();
-  const [inspiration, setInspiration] = useState("");
+  const [inspiration, setInspiration] = useState(
+    preset.type === "video" ? preset.theme : ""
+  );
   const [mode, setMode] = useState("director");
   const [budget, setBudget] = useState(false);
+
+  useEffect(() => {
+    if (preset.type === "video" && preset.theme) {
+      setInspiration(preset.theme);
+    }
+  }, [preset]);
 
   const handleSubmit = async () => {
     try {
@@ -265,6 +397,7 @@ function VideoCreateForm() {
     <Panel
       title="视频"
       description="输入灵感创意，AI 导演自动规划并生成短视频。"
+      className={highlighted ? "ring-2 ring-accent/40" : undefined}
     >
       <div className="space-y-4">
         <div className="flex items-center gap-2 text-accent">
@@ -312,6 +445,7 @@ function VideoCreateForm() {
         )}
 
         <button
+          type="button"
           onClick={handleSubmit}
           disabled={!inspiration.trim() || createMut.isPending}
           className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-4 py-3 text-sm font-semibold text-white transition hover:bg-accent/90 disabled:opacity-50"
@@ -326,12 +460,30 @@ function VideoCreateForm() {
   );
 }
 
-function PPTCreateForm() {
+function PPTCreateForm({
+  preset,
+  highlighted,
+}: {
+  preset: CreateQueryPreset;
+  highlighted?: boolean;
+}) {
   const router = useRouter();
   const createMut = useCreatePPT();
-  const [topic, setTopic] = useState("");
-  const [theme, setTheme] = useState("professional");
+  const [topic, setTopic] = useState(preset.type === "ppt" ? preset.theme : "");
+  const [theme, setTheme] = useState<string>(
+    preset.type === "ppt" && PPT_THEMES.some((t) => t.value === preset.style)
+      ? preset.style
+      : "modern"
+  );
   const [pages, setPages] = useState(10);
+
+  useEffect(() => {
+    if (preset.type !== "ppt") return;
+    if (preset.theme) setTopic(preset.theme);
+    if (preset.style && PPT_THEMES.some((t) => t.value === preset.style)) {
+      setTheme(preset.style);
+    }
+  }, [preset]);
 
   const handleSubmit = async () => {
     try {
@@ -347,7 +499,11 @@ function PPTCreateForm() {
   };
 
   return (
-    <Panel title="PPT" description="输入主题或文档内容，AI 自动生成演示文稿。">
+    <Panel
+      title="PPT"
+      description="输入主题或文档内容，AI 自动生成演示文稿。"
+      className={highlighted ? "ring-2 ring-accent/40" : undefined}
+    >
       <div className="space-y-4">
         <div className="flex items-center gap-2 text-accent">
           <FileStack className="h-5 w-5" />
@@ -372,10 +528,11 @@ function PPTCreateForm() {
             value={theme}
             onChange={(e) => setTheme(e.target.value)}
           >
-            <option value="professional">商务专业</option>
-            <option value="creative">创意设计</option>
-            <option value="minimal">极简</option>
-            <option value="dark">暗色</option>
+            {PPT_THEMES.map((t) => (
+              <option key={t.value} value={t.value}>
+                {t.label}
+              </option>
+            ))}
           </select>
         </div>
 
@@ -403,6 +560,7 @@ function PPTCreateForm() {
         )}
 
         <button
+          type="button"
           onClick={handleSubmit}
           disabled={!topic.trim() || createMut.isPending}
           className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-4 py-3 text-sm font-semibold text-white transition hover:bg-accent/90 disabled:opacity-50"

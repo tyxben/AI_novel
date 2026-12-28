@@ -1,10 +1,12 @@
 "use client";
 
 import { useState, use, useCallback, useEffect, useMemo, useRef } from "react";
+import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNovel, useTasks } from "@/lib/hooks";
 import { subscribeTaskProgress } from "@/lib/use-task-stream";
+import { formatStyleLabel, matchNovelTask } from "@/lib/labels";
 import type { TaskDetail } from "@/lib/types";
 import { PageHeader } from "@/components/layout/page-header";
 import { OverviewSection } from "@/components/feature/novel/overview-section";
@@ -14,7 +16,9 @@ import {
   tabInactive,
   subTabActive,
   subTabInactive,
+  btnCls,
   btnPrimary,
+  btnSecondary,
   inputCls,
   type NovelStageKey,
   type AssetsSubTab,
@@ -41,6 +45,8 @@ import {
   Activity,
   Film,
   ArrowUpRight,
+  RotateCw,
+  ArrowLeft,
 } from "lucide-react";
 
 function TabLoadingFallback() {
@@ -193,6 +199,21 @@ export default function NovelDetailPage({
     });
   }, []);
 
+  // Ensure the active stage and its active sub-panel are always marked visited
+  // so AssetBiblePanel, EditorialStudioPanel, PublishingStudioPanel, etc. stay mounted once visited.
+  useEffect(() => {
+    setVisitedPanels((prev) => {
+      const keysToAdd: string[] = [activeStage];
+      if (activeStage === "assets") keysToAdd.push(`assets:${assetsSubTab}`);
+      if (activeStage === "editorial") keysToAdd.push(`editorial:${editorialSubTab}`);
+      if (activeStage === "publish") keysToAdd.push(`publish:${publishSubTab}`);
+      if (keysToAdd.every((k) => prev.has(k))) return prev;
+      const next = new Set(prev);
+      for (const k of keysToAdd) next.add(k);
+      return next;
+    });
+  }, [activeStage, assetsSubTab, editorialSubTab, publishSubTab]);
+
   const handleSelectStage = useCallback(
     (stage: NovelStageKey) => {
       setActiveStage(stage);
@@ -265,7 +286,7 @@ export default function NovelDetailPage({
     handleSelectStage("chapters");
   }, [handleSelectStage]);
 
-  const { data: novel, isLoading, isError, error } = useNovel(id);
+  const { data: novel, isLoading, isError, error, refetch, isFetching } = useNovel(id);
   const qc = useQueryClient();
   const { data: tasks } = useTasks(20);
   const taskStreamsRef = useRef<Map<string, () => void>>(new Map());
@@ -293,26 +314,24 @@ export default function NovelDetailPage({
     );
   }, [chapters, mediaChapterNum]);
 
-  const activeTaskIds = useMemo(() => {
+  const novelMatchedTasks = useMemo(() => {
     if (!tasks) return [];
-    return tasks
+    return tasks.filter((t: TaskDetail) => matchNovelTask(t, id));
+  }, [tasks, id]);
+
+  const hasNovelTasks = novelMatchedTasks.length > 0;
+
+  const activeTaskIds = useMemo(() => {
+    return novelMatchedTasks
       .filter((t: TaskDetail) => {
-        if (t.status !== "pending" && t.status !== "running") return false;
-        const projectPath = String(t.params?.project_path || "").replace(/[\\/]+$/, "");
-        const matchesPath =
-          Boolean(projectPath) &&
-          (projectPath === id ||
-            projectPath.endsWith(`/${id}`) ||
-            projectPath.endsWith(`\\${id}`));
+        const status = String(t.status);
         return (
-          matchesPath ||
-          t.params?.novel_id === id ||
-          t.params?.project_id === id
+          status === "pending" || status === "running" || status === "queued"
         );
       })
       .map((t) => t.task_id)
       .sort();
-  }, [tasks, id]);
+  }, [novelMatchedTasks]);
 
   const activeTaskIdsKey = activeTaskIds.join(",");
 
@@ -396,8 +415,27 @@ export default function NovelDetailPage({
           description={(error as Error)?.message ?? "未知错误"}
         />
         <div className="px-6 py-6 md:px-8">
-          <div className="rounded-[20px] border border-rose-200 bg-rose-50 p-5 text-sm text-rose-700">
-            无法加载项目数据。请确认后端服务正在运行，且项目 ID 正确。
+          <div className="space-y-4 rounded-[20px] border border-rose-200 bg-rose-50 p-5 text-sm text-rose-700">
+            <p>无法加载项目数据。请确认后端服务正在运行，且项目 ID 正确。</p>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => void refetch()}
+                disabled={isFetching}
+                className={btnPrimary}
+              >
+                {isFetching ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <RotateCw className="h-4 w-4" />
+                )}
+                重试
+              </button>
+              <Link href="/novel" className={btnSecondary}>
+                <ArrowLeft className="h-4 w-4" />
+                返回小说列表
+              </Link>
+            </div>
           </div>
         </div>
       </>
@@ -412,14 +450,14 @@ export default function NovelDetailPage({
     );
   }
 
-  const showRightTaskRail = activeStage === "overview";
+  const showRightTaskRail = activeStage === "overview" && hasNovelTasks;
 
   return (
     <>
       <PageHeader
         eyebrow="小说创作工坊"
         title={novel.title || `项目 ${id}`}
-        description={`${novel.genre} / ${novel.style_name || "默认风格"} / 目标 ${((novel.target_words ?? 0) / 10000).toFixed(0)} 万字`}
+        description={`${novel.genre} / ${formatStyleLabel(novel.style_name)} / 目标 ${((novel.target_words ?? 0) / 10000).toFixed(0)} 万字`}
       />
 
       {/* 5-Stage Single-Row Studio Navigation Bar */}
@@ -436,6 +474,8 @@ export default function NovelDetailPage({
               <button
                 key={stage.key}
                 type="button"
+                role="tab"
+                aria-selected={active}
                 onClick={() => handleSelectStage(stage.key)}
                 className={active ? tabActive : tabInactive}
               >
@@ -531,20 +571,28 @@ export default function NovelDetailPage({
             </div>
           )}
 
-          {/* Stage 3: 资产圣经 (Defaults directly to IP 资产圣经) */}
-          {activeStage === "assets" && (
-            <div className="space-y-4">
-              <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1">
+          {/* Stage 3: 资产圣经 (Defaults directly to IP 资产圣经, kept mounted once visited) */}
+          {visitedPanels.has("assets") && (
+            <div
+              style={{ display: activeStage === "assets" ? "block" : "none" }}
+              className="space-y-4"
+            >
+              <div
+                role="tablist"
+                aria-label="资产圣经子模块"
+                className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1"
+              >
                 {ASSETS_SUBTABS.map((sub) => {
                   const Icon = sub.icon;
+                  const active = assetsSubTab === sub.key;
                   return (
                     <button
                       key={sub.key}
                       type="button"
+                      role="tab"
+                      aria-selected={active}
                       onClick={() => handleSelectAssetsSubTab(sub.key)}
-                      className={
-                        assetsSubTab === sub.key ? subTabActive : subTabInactive
-                      }
+                      className={active ? subTabActive : subTabInactive}
                     >
                       <Icon className="h-3.5 w-3.5" />
                       {sub.label}
@@ -553,12 +601,14 @@ export default function NovelDetailPage({
                 })}
               </div>
 
-              {assetsSubTab === "bible" && (
-                <AssetBiblePanel
-                  novelId={id}
-                  novelTitle={novel.title}
-                  onGoToChapters={handleGoToChapters}
-                />
+              {visitedPanels.has("assets:bible") && (
+                <div style={{ display: assetsSubTab === "bible" ? "block" : "none" }}>
+                  <AssetBiblePanel
+                    novelId={id}
+                    novelTitle={novel.title}
+                    onGoToChapters={handleGoToChapters}
+                  />
+                </div>
               )}
               {visitedPanels.has("assets:settings") && (
                 <div style={{ display: assetsSubTab === "settings" ? "block" : "none" }}>
@@ -573,20 +623,28 @@ export default function NovelDetailPage({
             </div>
           )}
 
-          {/* Stage 4: 主编体检 (Defaults directly to 128K 体检 & 黄金三章) */}
-          {activeStage === "editorial" && (
-            <div className="space-y-4">
-              <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1">
+          {/* Stage 4: 主编体检 (Defaults directly to 128K 体检 & 黄金三章, kept mounted once visited) */}
+          {visitedPanels.has("editorial") && (
+            <div
+              style={{ display: activeStage === "editorial" ? "block" : "none" }}
+              className="space-y-4"
+            >
+              <div
+                role="tablist"
+                aria-label="主编体检子模块"
+                className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1"
+              >
                 {EDITORIAL_SUBTABS.map((sub) => {
                   const Icon = sub.icon;
+                  const active = editorialSubTab === sub.key;
                   return (
                     <button
                       key={sub.key}
                       type="button"
+                      role="tab"
+                      aria-selected={active}
                       onClick={() => handleSelectEditorialSubTab(sub.key)}
-                      className={
-                        editorialSubTab === sub.key ? subTabActive : subTabInactive
-                      }
+                      className={active ? subTabActive : subTabInactive}
                     >
                       <Icon className="h-3.5 w-3.5" />
                       {sub.label}
@@ -595,12 +653,14 @@ export default function NovelDetailPage({
                 })}
               </div>
 
-              {editorialSubTab === "studio" && (
-                <EditorialStudioPanel
-                  novelId={id}
-                  novelTitle={novel.title}
-                  totalChapters={chapters.length}
-                />
+              {visitedPanels.has("editorial:studio") && (
+                <div style={{ display: editorialSubTab === "studio" ? "block" : "none" }}>
+                  <EditorialStudioPanel
+                    novelId={id}
+                    novelTitle={novel.title}
+                    totalChapters={chapters.length}
+                  />
+                </div>
               )}
               {visitedPanels.has("editorial:agent") && (
                 <div
@@ -626,20 +686,28 @@ export default function NovelDetailPage({
             </div>
           )}
 
-          {/* Stage 5: 发布宣发 (Defaults directly to EPUB3 & 平台宣发) */}
-          {activeStage === "publish" && (
-            <div className="space-y-4">
-              <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1">
+          {/* Stage 5: 发布宣发 (Defaults directly to EPUB3 & 平台宣发, kept mounted once visited) */}
+          {visitedPanels.has("publish") && (
+            <div
+              style={{ display: activeStage === "publish" ? "block" : "none" }}
+              className="space-y-4"
+            >
+              <div
+                role="tablist"
+                aria-label="发布宣发子模块"
+                className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1"
+              >
                 {PUBLISH_SUBTABS.map((sub) => {
                   const Icon = sub.icon;
+                  const active = publishSubTab === sub.key;
                   return (
                     <button
                       key={sub.key}
                       type="button"
+                      role="tab"
+                      aria-selected={active}
                       onClick={() => handleSelectPublishSubTab(sub.key)}
-                      className={
-                        publishSubTab === sub.key ? subTabActive : subTabInactive
-                      }
+                      className={active ? subTabActive : subTabInactive}
                     >
                       <Icon className="h-3.5 w-3.5" />
                       {sub.label}
@@ -648,12 +716,17 @@ export default function NovelDetailPage({
                 })}
               </div>
 
-              {publishSubTab === "publishing" && (
-                <PublishingStudioPanel novelId={id} novelTitle={novel.title} />
+              {visitedPanels.has("publish:publishing") && (
+                <div style={{ display: publishSubTab === "publishing" ? "block" : "none" }}>
+                  <PublishingStudioPanel novelId={id} novelTitle={novel.title} />
+                </div>
               )}
 
-              {publishSubTab === "media" && (
-                <div className="space-y-5">
+              {visitedPanels.has("publish:media") && (
+                <div
+                  style={{ display: publishSubTab === "media" ? "block" : "none" }}
+                  className="space-y-5"
+                >
                   {/* Chapter Selector Bar (defaults to Chapter 1) */}
                   <div className="flex flex-col gap-3 rounded-[22px] border border-slate-200/80 bg-white p-5 sm:flex-row sm:items-center sm:justify-between">
                     <div>
@@ -721,7 +794,7 @@ export default function NovelDetailPage({
                             selectedMediaChapter.title
                           );
                         }}
-                        className={btnPrimary + " mt-5 w-full justify-center bg-emerald-600 hover:bg-emerald-700"}
+                        className={btnCls + " mt-5 w-full justify-center bg-emerald-600 text-white hover:bg-emerald-700"}
                       >
                         <Headphones className="h-4 w-4" />
                         启动广播剧工坊
@@ -758,7 +831,7 @@ export default function NovelDetailPage({
                             selectedMediaChapter.title
                           );
                         }}
-                        className={btnPrimary + " mt-5 w-full justify-center bg-indigo-600 hover:bg-indigo-700"}
+                        className={btnCls + " mt-5 w-full justify-center bg-indigo-600 text-white hover:bg-indigo-700"}
                       >
                         <Clapperboard className="h-4 w-4" />
                         启动漫剧分镜台
@@ -785,7 +858,7 @@ export default function NovelDetailPage({
                       <button
                         type="button"
                         onClick={() => setIpDeckOpen(true)}
-                        className={btnPrimary + " mt-5 w-full justify-center bg-amber-600 hover:bg-amber-700"}
+                        className={btnCls + " mt-5 w-full justify-center bg-amber-600 text-white hover:bg-amber-700"}
                       >
                         <Presentation className="h-4 w-4" />
                         生成 IP 路演 PPT

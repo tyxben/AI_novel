@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Headphones,
   Sparkles,
@@ -19,9 +20,7 @@ import {
   Palette,
   Save,
 } from "lucide-react";
-
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+import { API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
 
 export interface AudioDramaDrawerProps {
   novelId: string;
@@ -161,34 +160,6 @@ const EMOTION_PROSODY_MAP: Record<EmotionKey, { rate: string; pitch: string }> =
 };
 
 const RENDER_AUDIO_TIMEOUT_MS = 300_000;
-
-function getStoredApiKeysHeader(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = localStorage.getItem("ai-novel-settings");
-    if (!raw) return {};
-    const settings = JSON.parse(raw);
-    const keys: Record<string, string> = {};
-    const envKeys = [
-      "GEMINI_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "OPENAI_API_KEY",
-      "SILICONFLOW_API_KEY",
-      "DASHSCOPE_API_KEY",
-      "MINIMAX_API_KEY",
-      "KIMI_CODING_API_KEY",
-    ];
-    for (const envKey of envKeys) {
-      const val = settings?.[envKey];
-      if (val) keys[envKey] = val;
-    }
-    return Object.keys(keys).length > 0
-      ? { "x-api-keys": JSON.stringify(keys) }
-      : {};
-  } catch {
-    return {};
-  }
-}
 
 function normalizeVoices(
   raw: Array<string | Record<string, unknown>> | undefined
@@ -351,6 +322,7 @@ export function AudioDramaDrawer({
   open,
   onClose,
 }: AudioDramaDrawerProps) {
+  const [mounted, setMounted] = useState(false);
   const [script, setScript] = useState<AudioDramaScript | null>(null);
   const [castFormat, setCastFormat] = useState<"array" | "record">("array");
   const [castList, setCastList] = useState<CastMember[]>([]);
@@ -400,6 +372,7 @@ export function AudioDramaDrawer({
   }, []);
 
   useEffect(() => {
+    setMounted(true);
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -878,7 +851,7 @@ export function AudioDramaDrawer({
     });
   };
 
-  if (!open) return null;
+  if (!open || !mounted || typeof document === "undefined") return null;
 
   const lines = script?.lines ?? [];
   const speakerOptions = Array.from(
@@ -894,7 +867,7 @@ export function AudioDramaDrawer({
   const resolvedAudioSrc = audioUrl ? resolveMediaUrl(audioUrl, cacheBust) : null;
   const durationLabel = formatDuration(durationSec);
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/30 backdrop-blur-[1px]"
       role="dialog"
@@ -939,6 +912,7 @@ export function AudioDramaDrawer({
               disabled={loading || analyzing || rendering}
               className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink disabled:opacity-50"
               title="刷新台本与音频状态"
+              aria-label="刷新台本与音频状态"
             >
               <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
             </button>
@@ -947,6 +921,7 @@ export function AudioDramaDrawer({
               onClick={onClose}
               className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink"
               title="关闭"
+              aria-label="关闭广播剧工坊"
             >
               <X className="h-4 w-4" />
             </button>
@@ -1105,7 +1080,7 @@ export function AudioDramaDrawer({
               </h3>
               <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500">
                 系统将自动拆解本章旁白与角色对白，结合角色性格与情绪强度分配多角色{" "}
-                <code className="rounded bg-white px-1 py-0.5 text-[11px] ring-1 ring-slate-200">
+                <code className="whitespace-nowrap rounded bg-white px-1 py-0.5 text-[11px] ring-1 ring-slate-200">
                   edge-tts
                 </code>{" "}
                 中文音色，支持自由微调后再合成完整 MP3。
@@ -1335,6 +1310,7 @@ export function AudioDramaDrawer({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

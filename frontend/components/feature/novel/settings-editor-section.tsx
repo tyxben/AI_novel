@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   useNovelSettings,
@@ -9,6 +9,7 @@ import {
   useRewriteAffected,
 } from "@/lib/hooks";
 import { subscribeTaskProgress } from "@/lib/use-task-stream";
+import { formatSeverityLabel } from "@/lib/labels";
 import { Panel } from "@/components/ui/panel";
 import {
   Loader2,
@@ -21,15 +22,15 @@ import {
   RefreshCw,
   Plus,
   X,
+  RotateCw,
 } from "lucide-react";
 import {
   btnPrimary,
   btnSecondary,
   btnDanger,
+  btnCompactSecondary,
   inputCls,
   labelCls,
-  tabActive,
-  tabInactive,
 } from "./shared-styles";
 
 export function flattenDict(d: any, prefix = ""): Record<string, any> {
@@ -74,7 +75,14 @@ export function renderChangeDetails(oldVal: any, newVal: any): React.ReactNode {
 // ─── Settings Editor Section ──────────────────────────────────────────
 export function SettingsEditorSection({ novelId }: { novelId: string }) {
   const qc = useQueryClient();
-  const { data: settings, isLoading, isError, error } = useNovelSettings(novelId);
+  const {
+    data: settings,
+    isLoading,
+    isError,
+    error,
+    refetch,
+    isFetching,
+  } = useNovelSettings(novelId);
   const saveMut = useSaveNovelSettings(novelId);
   const impactMut = useAnalyzeSettingImpact(novelId);
   const rewriteMut = useRewriteAffected(novelId);
@@ -89,9 +97,17 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
     errors: string[];
   } | null>(null);
   const [rewriteError, setRewriteError] = useState<string | null>(null);
+  const [isDirty, setIsDirty] = useState(false);
+  const [hasRemoteUpdate, setHasRemoteUpdate] = useState(false);
+  const [confirmDeleteChar, setConfirmDeleteChar] = useState(false);
+
   const rewriteUnsubRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
   const activeNovelIdRef = useRef(novelId);
+  const hydratedNovelIdRef = useRef<string | null>(null);
+  const lastHydratedJsonRef = useRef<string>("");
+  const isDirtyRef = useRef(false);
+  isDirtyRef.current = isDirty;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -104,6 +120,8 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
 
   useEffect(() => {
     activeNovelIdRef.current = novelId;
+    hydratedNovelIdRef.current = null;
+    lastHydratedJsonRef.current = "";
     rewriteUnsubRef.current?.();
     rewriteUnsubRef.current = null;
     setImpactResult(null);
@@ -112,6 +130,9 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
     setRewriteProgressMsg("");
     setRewriteSummary(null);
     setRewriteError(null);
+    setIsDirty(false);
+    setHasRemoteUpdate(false);
+    setConfirmDeleteChar(false);
   }, [novelId]);
 
   // World setting state
@@ -131,11 +152,9 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
   const [selectedChIdx, setSelectedChIdx] = useState(0);
   const [mainStoryline, setMainStoryline] = useState<any>({});
 
-  // Load settings into state
-  useEffect(() => {
-    if (settings) {
-      // World
-      const ws = settings.world_setting ?? {};
+  const hydrateFromSettings = useCallback(
+    (data: any, targetNovelId: string, resetSelection = false) => {
+      const ws = data.world_setting ?? {};
       setEra(ws.era ?? "");
       setLocation(ws.location ?? "");
       const ps = ws.power_system ?? {};
@@ -155,17 +174,63 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
         }))
       );
 
-      // Characters
-      setCharacters(settings.characters ?? []);
-      setSelectedCharIdx(0);
+      const nextChars = data.characters ?? [];
+      setCharacters(nextChars);
+      setSelectedCharIdx((prev) =>
+        resetSelection ? 0 : Math.min(prev, Math.max(0, nextChars.length - 1))
+      );
 
-      // Outline
-      const outline = settings.outline ?? {};
-      setOutlineChapters(outline.chapters ?? []);
+      const outline = data.outline ?? {};
+      const nextChapters = outline.chapters ?? [];
+      setOutlineChapters(nextChapters);
       setMainStoryline(outline.main_storyline ?? {});
-      setSelectedChIdx(0);
+      setSelectedChIdx((prev) =>
+        resetSelection ? 0 : Math.min(prev, Math.max(0, nextChapters.length - 1))
+      );
+
+      hydratedNovelIdRef.current = targetNovelId;
+      try {
+        lastHydratedJsonRef.current = JSON.stringify(data);
+      } catch {
+        lastHydratedJsonRef.current = "";
+      }
+      setIsDirty(false);
+      setHasRemoteUpdate(false);
+      setConfirmDeleteChar(false);
+    },
+    []
+  );
+
+  // Hydrate form from settings ONLY when not dirty (or when novelId changes)
+  useEffect(() => {
+    if (!settings) return;
+    let serialized = "";
+    try {
+      serialized = JSON.stringify(settings);
+    } catch {
+      serialized = "";
     }
-  }, [settings]);
+
+    const novelChanged = hydratedNovelIdRef.current !== novelId;
+    if (novelChanged) {
+      hydrateFromSettings(settings, novelId, true);
+      return;
+    }
+
+    if (serialized && serialized === lastHydratedJsonRef.current) {
+      return;
+    }
+
+    if (!isDirtyRef.current) {
+      hydrateFromSettings(settings, novelId, false);
+    } else {
+      setHasRemoteUpdate(true);
+    }
+  }, [settings, novelId, hydrateFromSettings]);
+
+  const markDirty = () => {
+    setIsDirty(true);
+  };
 
   const handleSave = () => {
     // Build settings object from form state
@@ -201,7 +266,12 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
         chapters: outlineChapters,
       },
     };
-    saveMut.mutate(newSettings);
+    saveMut.mutate(newSettings, {
+      onSuccess: () => {
+        setIsDirty(false);
+        setHasRemoteUpdate(false);
+      },
+    });
   };
 
   const handleAnalyzeImpact = () => {
@@ -335,6 +405,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
   const currentChar = characters[selectedCharIdx] ?? {};
 
   const updateChar = (field: string, value: any) => {
+    markDirty();
     setCharacters((prev) => {
       const copy = [...prev];
       copy[selectedCharIdx] = { ...copy[selectedCharIdx], [field]: value };
@@ -343,6 +414,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
   };
 
   const updateCharNested = (parent: string, field: string, value: any) => {
+    markDirty();
     setCharacters((prev) => {
       const copy = [...prev];
       const existing = copy[selectedCharIdx]?.[parent] ?? {};
@@ -367,14 +439,18 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
       personality: { traits: [], core_belief: "", motivation: "", flaw: "", speech_style: "", catchphrases: [] },
       character_arc: { initial_state: "", final_state: "", turning_points: [] },
     };
+    markDirty();
     setCharacters([...characters, newChar]);
     setSelectedCharIdx(characters.length);
+    setConfirmDeleteChar(false);
   };
 
   const deleteCharacter = () => {
     if (characters.length <= 1) return;
+    markDirty();
     setCharacters((prev) => prev.filter((_, i) => i !== selectedCharIdx));
     setSelectedCharIdx(Math.max(0, selectedCharIdx - 1));
+    setConfirmDeleteChar(false);
   };
 
   if (isLoading) {
@@ -391,101 +467,214 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
   if (isError) {
     return (
       <Panel title="设定编辑">
-        <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
-          加载失败：{(error as Error)?.message}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-700">
+          <span>加载失败：{(error as Error)?.message ?? "未知错误"}</span>
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            disabled={isFetching}
+            className={btnCompactSecondary}
+          >
+            {isFetching ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RotateCw className="h-3.5 w-3.5" />
+            )}
+            重试
+          </button>
         </div>
       </Panel>
     );
   }
 
   return (
-    <div className="space-y-5">
-      {/* Settings sub-tabs */}
-      <div className="flex gap-2">
-        {[
-          { key: "world" as const, label: "世界观", icon: Globe },
-          { key: "characters" as const, label: "角色", icon: Users },
-          { key: "outline" as const, label: "大纲", icon: BookOpenText },
-        ].map((tab) => (
-          <button
-            key={tab.key}
-            onClick={() => setSettingsTab(tab.key)}
-            className={settingsTab === tab.key ? tabActive : tabInactive}
-          >
-            <tab.icon className="mr-1 inline h-3.5 w-3.5" />
-            {tab.label}
-          </button>
-        ))}
+    <div className="space-y-4">
+      {/* Lightweight underline sub-tabs + dirty indicator */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200">
+        <div
+          role="tablist"
+          aria-label="设定分类"
+          className="flex items-center gap-1"
+        >
+          {[
+            { key: "world" as const, label: "世界观", icon: Globe },
+            { key: "characters" as const, label: "角色", icon: Users },
+            { key: "outline" as const, label: "大纲", icon: BookOpenText },
+          ].map((tab) => {
+            const active = settingsTab === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSettingsTab(tab.key)}
+                className={`-mb-px inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3.5 py-2 text-sm font-semibold transition cursor-pointer ${
+                  active
+                    ? "border-accent text-accent"
+                    : "border-transparent text-slate-500 hover:border-slate-300 hover:text-ink"
+                }`}
+              >
+                <tab.icon className="h-3.5 w-3.5" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {isDirty && !hasRemoteUpdate && (
+          <div className="flex items-center gap-2 pb-1.5">
+            <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 ring-1 ring-amber-200">
+              有未保存修改
+            </span>
+            <button
+              type="button"
+              onClick={() => settings && hydrateFromSettings(settings, novelId, false)}
+              className="text-xs font-medium text-slate-500 underline-offset-2 hover:text-ink hover:underline"
+            >
+              重新加载最新设定
+            </button>
+          </div>
+        )}
       </div>
+
+      {/* Non-destructive remote update banner when background refetch happened during dirty editing */}
+      {hasRemoteUpdate && isDirty && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+        >
+          <span className="inline-flex items-center gap-2 font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+            后台设定已更新，当前有未保存修改
+          </span>
+          <button
+            type="button"
+            onClick={() => settings && hydrateFromSettings(settings, novelId, false)}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            放弃修改并加载最新
+          </button>
+        </div>
+      )}
 
       {/* World setting editor */}
       {settingsTab === "world" && (
         <Panel title="世界观编辑">
           <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               <div>
                 <label className={labelCls}>时代</label>
-                <input className={inputCls} value={era} onChange={(e) => setEra(e.target.value)} placeholder="如: 仙侠世界" />
+                <textarea
+                  rows={2}
+                  className={inputCls + " resize-y leading-6"}
+                  value={era}
+                  onChange={(e) => {
+                    markDirty();
+                    setEra(e.target.value);
+                  }}
+                  placeholder="如: 仙侠世界"
+                />
               </div>
               <div>
                 <label className={labelCls}>地点</label>
-                <input className={inputCls} value={location} onChange={(e) => setLocation(e.target.value)} placeholder="如: 天元大陆" />
+                <textarea
+                  rows={2}
+                  className={inputCls + " resize-y leading-6"}
+                  value={location}
+                  onChange={(e) => {
+                    markDirty();
+                    setLocation(e.target.value);
+                  }}
+                  placeholder="如: 天元大陆"
+                />
               </div>
             </div>
 
             <div>
               <label className={labelCls}>力量体系名称</label>
-              <input className={inputCls} value={powerName} onChange={(e) => setPowerName(e.target.value)} placeholder="如: 灵气修炼" />
+              <input
+                className={inputCls}
+                value={powerName}
+                onChange={(e) => {
+                  markDirty();
+                  setPowerName(e.target.value);
+                }}
+                placeholder="如: 灵气修炼"
+              />
             </div>
 
             {/* Power levels table */}
             <div>
               <label className={labelCls}>等级体系</label>
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 {powerLevels.map((level, i) => (
-                  <div key={i} className="flex items-center gap-2">
-                    <span className="min-w-[2rem] text-center text-xs font-mono text-slate-400">{i + 1}</span>
+                  <div
+                    key={i}
+                    className="grid grid-cols-1 gap-2 rounded-2xl border border-slate-100 bg-shell/35 p-3 md:grid-cols-[2rem_140px_minmax(0,1.2fr)_minmax(0,1fr)_auto] md:items-start"
+                  >
+                    <span className="pt-2 text-center font-mono text-xs text-slate-400">
+                      {i + 1}
+                    </span>
                     <input
-                      className={inputCls + " max-w-[120px]"}
+                      className={inputCls}
                       value={level.name}
                       onChange={(e) => {
+                        markDirty();
                         const copy = [...powerLevels];
                         copy[i] = { ...copy[i], name: e.target.value };
                         setPowerLevels(copy);
                       }}
                       placeholder="等级名"
                     />
-                    <input
-                      className={inputCls + " max-w-[200px]"}
+                    <textarea
+                      rows={2}
+                      className={inputCls + " resize-y leading-6"}
                       value={level.description}
                       onChange={(e) => {
+                        markDirty();
                         const copy = [...powerLevels];
                         copy[i] = { ...copy[i], description: e.target.value };
                         setPowerLevels(copy);
                       }}
-                      placeholder="描述"
+                      placeholder="等级描述"
                     />
-                    <input
-                      className={inputCls}
+                    <textarea
+                      rows={2}
+                      className={inputCls + " resize-y leading-6"}
                       value={level.abilities}
                       onChange={(e) => {
+                        markDirty();
                         const copy = [...powerLevels];
                         copy[i] = { ...copy[i], abilities: e.target.value };
                         setPowerLevels(copy);
                       }}
-                      placeholder="能力（逗号分隔）"
+                      placeholder="典型能力（逗号分隔）"
                     />
                     <button
-                      className="text-slate-400 hover:text-rose-500"
-                      onClick={() => setPowerLevels(powerLevels.filter((_, j) => j !== i))}
+                      type="button"
+                      aria-label={`删除第 ${i + 1} 个等级`}
+                      className="mt-2 text-slate-400 hover:text-rose-500"
+                      onClick={() => {
+                        markDirty();
+                        setPowerLevels(powerLevels.filter((_, j) => j !== i));
+                      }}
                     >
                       <X className="h-4 w-4" />
                     </button>
                   </div>
                 ))}
                 <button
+                  type="button"
                   className="text-xs font-semibold text-accent hover:underline"
-                  onClick={() => setPowerLevels([...powerLevels, { name: "", description: "", abilities: "" }])}
+                  onClick={() => {
+                    markDirty();
+                    setPowerLevels([
+                      ...powerLevels,
+                      { name: "", description: "", abilities: "" },
+                    ]);
+                  }}
                 >
                   <Plus className="mr-1 inline h-3 w-3" />
                   添加等级
@@ -496,9 +685,12 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
             <div>
               <label className={labelCls}>世界规则（每行一条）</label>
               <textarea
-                className={inputCls + " min-h-[80px] resize-y"}
+                className={inputCls + " min-h-[80px] resize-y leading-6"}
                 value={rules}
-                onChange={(e) => setRules(e.target.value)}
+                onChange={(e) => {
+                  markDirty();
+                  setRules(e.target.value);
+                }}
                 placeholder="每行一条世界规则..."
                 rows={3}
               />
@@ -507,23 +699,29 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
             {/* Terms dictionary */}
             <div>
               <label className={labelCls}>专有名词</label>
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 {terms.map((t, i) => (
-                  <div key={i} className="flex items-center gap-2">
+                  <div
+                    key={i}
+                    className="grid grid-cols-1 gap-2 sm:grid-cols-[160px_minmax(0,1fr)_auto] sm:items-start"
+                  >
                     <input
-                      className={inputCls + " max-w-[150px]"}
+                      className={inputCls}
                       value={t.term}
                       onChange={(e) => {
+                        markDirty();
                         const copy = [...terms];
                         copy[i] = { ...copy[i], term: e.target.value };
                         setTerms(copy);
                       }}
                       placeholder="名词"
                     />
-                    <input
-                      className={inputCls}
+                    <textarea
+                      rows={2}
+                      className={inputCls + " resize-y leading-6"}
                       value={t.desc}
                       onChange={(e) => {
+                        markDirty();
                         const copy = [...terms];
                         copy[i] = { ...copy[i], desc: e.target.value };
                         setTerms(copy);
@@ -531,16 +729,25 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                       placeholder="释义"
                     />
                     <button
-                      className="text-slate-400 hover:text-rose-500"
-                      onClick={() => setTerms(terms.filter((_, j) => j !== i))}
+                      type="button"
+                      aria-label={`删除专有名词 ${t.term || i + 1}`}
+                      className="mt-2 text-slate-400 hover:text-rose-500"
+                      onClick={() => {
+                        markDirty();
+                        setTerms(terms.filter((_, j) => j !== i));
+                      }}
                     >
                       <X className="h-4 w-4" />
                     </button>
                   </div>
                 ))}
                 <button
+                  type="button"
                   className="text-xs font-semibold text-accent hover:underline"
-                  onClick={() => setTerms([...terms, { term: "", desc: "" }])}
+                  onClick={() => {
+                    markDirty();
+                    setTerms([...terms, { term: "", desc: "" }]);
+                  }}
                 >
                   <Plus className="mr-1 inline h-3 w-3" />
                   添加名词
@@ -550,16 +757,17 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
 
             {/* Action buttons */}
             <div className="flex flex-wrap gap-3 border-t border-slate-100 pt-4">
-              <button className={btnPrimary} onClick={handleSave} disabled={saveMut.isPending}>
+              <button type="button" className={btnPrimary} onClick={handleSave} disabled={saveMut.isPending}>
                 {saveMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                 保存设定
               </button>
-              <button className={btnSecondary} onClick={handleAnalyzeImpact} disabled={impactMut.isPending}>
+              <button type="button" className={btnSecondary} onClick={handleAnalyzeImpact} disabled={impactMut.isPending}>
                 {impactMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <AlertTriangle className="h-4 w-4" />}
                 评估影响
               </button>
               {impactResult?.affected_chapters?.length > 0 && (
                 <button
+                  type="button"
                   className={btnSecondary}
                   onClick={handleRewriteAffected}
                   disabled={rewriteMut.isPending || !!rewriteTaskId}
@@ -642,11 +850,14 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
         <Panel title="角色编辑">
           <div className="space-y-4">
             {/* Character selector */}
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <select
                 className={inputCls + " max-w-xs"}
                 value={selectedCharIdx}
-                onChange={(e) => setSelectedCharIdx(Number(e.target.value))}
+                onChange={(e) => {
+                  setSelectedCharIdx(Number(e.target.value));
+                  setConfirmDeleteChar(false);
+                }}
               >
                 {characters.map((c, i) => (
                   <option key={i} value={i}>
@@ -654,18 +865,41 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                   </option>
                 ))}
               </select>
-              <button className={btnSecondary} onClick={addCharacter}>
+              <button type="button" className={btnSecondary} onClick={addCharacter}>
                 <Plus className="h-3.5 w-3.5" />
                 新增
               </button>
-              <button
-                className={btnDanger}
-                onClick={deleteCharacter}
-                disabled={characters.length <= 1}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                删除
-              </button>
+              {confirmDeleteChar ? (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-800">
+                  <span>
+                    确认删除「{currentChar.name || "未命名"}」？
+                  </span>
+                  <button
+                    type="button"
+                    className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-rose-700"
+                    onClick={deleteCharacter}
+                  >
+                    确认删除
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:bg-shell"
+                    onClick={() => setConfirmDeleteChar(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className={btnDanger}
+                  onClick={() => setConfirmDeleteChar(true)}
+                  disabled={characters.length <= 1}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  删除
+                </button>
+              )}
             </div>
 
             {characters.length > 0 && (
@@ -812,19 +1046,21 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                 {/* Character Arc */}
                 <div>
                   <p className="mb-2 text-xs font-semibold uppercase tracking-[0.15em] text-accent">角色弧线</p>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                     <div>
                       <label className={labelCls}>初始状态</label>
-                      <input
-                        className={inputCls}
+                      <textarea
+                        rows={2}
+                        className={inputCls + " resize-y leading-6"}
                         value={currentChar.character_arc?.initial_state ?? ""}
                         onChange={(e) => updateCharNested("character_arc", "initial_state", e.target.value)}
                       />
                     </div>
                     <div>
                       <label className={labelCls}>最终状态</label>
-                      <input
-                        className={inputCls}
+                      <textarea
+                        rows={2}
+                        className={inputCls + " resize-y leading-6"}
                         value={currentChar.character_arc?.final_state ?? ""}
                         onChange={(e) => updateCharNested("character_arc", "final_state", e.target.value)}
                       />
@@ -835,7 +1071,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
             )}
 
             {/* Save button */}
-            <button className={btnPrimary} onClick={handleSave} disabled={saveMut.isPending}>
+            <button type="button" className={btnPrimary} onClick={handleSave} disabled={saveMut.isPending}>
               {saveMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
               保存全部设定
             </button>
@@ -852,37 +1088,53 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
             {/* Main storyline */}
             <div className="rounded-[20px] border border-accent/20 bg-accent/5 p-4">
               <p className="mb-3 text-sm font-semibold text-accent">主线设定</p>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <div>
                   <label className={labelCls}>主角目标</label>
-                  <input
-                    className={inputCls}
+                  <textarea
+                    rows={2}
+                    className={inputCls + " resize-y leading-6"}
                     value={mainStoryline.protagonist_goal ?? ""}
-                    onChange={(e) => setMainStoryline({ ...mainStoryline, protagonist_goal: e.target.value })}
+                    onChange={(e) => {
+                      markDirty();
+                      setMainStoryline({ ...mainStoryline, protagonist_goal: e.target.value });
+                    }}
                   />
                 </div>
                 <div>
                   <label className={labelCls}>核心冲突</label>
-                  <input
-                    className={inputCls}
+                  <textarea
+                    rows={2}
+                    className={inputCls + " resize-y leading-6"}
                     value={mainStoryline.core_conflict ?? ""}
-                    onChange={(e) => setMainStoryline({ ...mainStoryline, core_conflict: e.target.value })}
+                    onChange={(e) => {
+                      markDirty();
+                      setMainStoryline({ ...mainStoryline, core_conflict: e.target.value });
+                    }}
                   />
                 </div>
                 <div>
                   <label className={labelCls}>赌注</label>
-                  <input
-                    className={inputCls}
+                  <textarea
+                    rows={2}
+                    className={inputCls + " resize-y leading-6"}
                     value={mainStoryline.stakes ?? ""}
-                    onChange={(e) => setMainStoryline({ ...mainStoryline, stakes: e.target.value })}
+                    onChange={(e) => {
+                      markDirty();
+                      setMainStoryline({ ...mainStoryline, stakes: e.target.value });
+                    }}
                   />
                 </div>
                 <div>
                   <label className={labelCls}>角色弧线</label>
-                  <input
-                    className={inputCls}
+                  <textarea
+                    rows={2}
+                    className={inputCls + " resize-y leading-6"}
                     value={mainStoryline.character_arc ?? ""}
-                    onChange={(e) => setMainStoryline({ ...mainStoryline, character_arc: e.target.value })}
+                    onChange={(e) => {
+                      markDirty();
+                      setMainStoryline({ ...mainStoryline, character_arc: e.target.value });
+                    }}
                   />
                 </div>
               </div>
@@ -908,13 +1160,14 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
 
                 {outlineChapters[selectedChIdx] && (
                   <div className="space-y-3 rounded-[20px] border border-slate-100 p-4">
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div>
                         <label className={labelCls}>章节标题</label>
                         <input
                           className={inputCls}
                           value={outlineChapters[selectedChIdx]?.title ?? ""}
                           onChange={(e) => {
+                            markDirty();
                             const copy = [...outlineChapters];
                             copy[selectedChIdx] = { ...copy[selectedChIdx], title: e.target.value };
                             setOutlineChapters(copy);
@@ -927,6 +1180,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                           className={inputCls}
                           value={outlineChapters[selectedChIdx]?.mood ?? "蓄力"}
                           onChange={(e) => {
+                            markDirty();
                             const copy = [...outlineChapters];
                             copy[selectedChIdx] = { ...copy[selectedChIdx], mood: e.target.value };
                             setOutlineChapters(copy);
@@ -940,10 +1194,12 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                     </div>
                     <div>
                       <label className={labelCls}>章节目标</label>
-                      <input
-                        className={inputCls}
+                      <textarea
+                        rows={2}
+                        className={inputCls + " resize-y leading-6"}
                         value={outlineChapters[selectedChIdx]?.goal ?? ""}
                         onChange={(e) => {
+                          markDirty();
                           const copy = [...outlineChapters];
                           copy[selectedChIdx] = { ...copy[selectedChIdx], goal: e.target.value };
                           setOutlineChapters(copy);
@@ -953,9 +1209,10 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                     <div>
                       <label className={labelCls}>关键事件（每行一条）</label>
                       <textarea
-                        className={inputCls + " min-h-[80px] resize-y"}
+                        className={inputCls + " min-h-[80px] resize-y leading-6"}
                         value={(outlineChapters[selectedChIdx]?.key_events ?? []).join("\n")}
                         onChange={(e) => {
+                          markDirty();
                           const copy = [...outlineChapters];
                           copy[selectedChIdx] = {
                             ...copy[selectedChIdx],
@@ -969,14 +1226,15 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                     <div>
                       <label className={labelCls}>章节摘要</label>
                       <textarea
-                        className={inputCls + " min-h-[60px] resize-y"}
+                        className={inputCls + " min-h-[76px] resize-y leading-6"}
                         value={outlineChapters[selectedChIdx]?.chapter_summary ?? ""}
                         onChange={(e) => {
+                          markDirty();
                           const copy = [...outlineChapters];
                           copy[selectedChIdx] = { ...copy[selectedChIdx], chapter_summary: e.target.value };
                           setOutlineChapters(copy);
                         }}
-                        rows={2}
+                        rows={3}
                       />
                     </div>
                   </div>
@@ -985,7 +1243,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
             )}
 
             {/* Save button */}
-            <button className={btnPrimary} onClick={handleSave} disabled={saveMut.isPending}>
+            <button type="button" className={btnPrimary} onClick={handleSave} disabled={saveMut.isPending}>
               {saveMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
               保存全部设定
             </button>
@@ -1002,19 +1260,29 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
 export function ImpactReport({ impact }: { impact: any }) {
   if (!impact) return null;
 
+  const severityKey = String(impact.severity ?? "").toLowerCase();
   const severityColors: Record<string, string> = {
+    critical: "bg-rose-100 text-rose-800 border-rose-300",
     high: "bg-rose-100 text-rose-700 border-rose-200",
     medium: "bg-amber-100 text-amber-700 border-amber-200",
     low: "bg-emerald-100 text-emerald-700 border-emerald-200",
   };
+  const badgeColors: Record<string, string> = {
+    critical: "bg-rose-200/80 text-rose-900",
+    high: "bg-rose-200/70 text-rose-800",
+    medium: "bg-amber-200/70 text-amber-900",
+    low: "bg-emerald-200/70 text-emerald-900",
+  };
 
   return (
-    <div className={`rounded-[20px] border p-4 ${severityColors[impact.severity] ?? "bg-slate-100 text-slate-700 border-slate-200"}`}>
+    <div className={`rounded-[20px] border p-4 ${severityColors[severityKey] ?? "bg-slate-100 text-slate-700 border-slate-200"}`}>
       <p className="mb-2 text-sm font-semibold">影响评估报告</p>
       <div className="space-y-2 text-sm">
-        <p>
-          <span className="font-semibold">严重度: </span>
-          {impact.severity ?? "未知"}
+        <p className="flex items-center gap-2">
+          <span className="font-semibold">严重度:</span>
+          <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${badgeColors[severityKey] ?? "bg-slate-200 text-slate-700"}`}>
+            {formatSeverityLabel(impact.severity)}
+          </span>
         </p>
         {impact.summary && (
           <p>

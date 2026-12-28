@@ -25,9 +25,7 @@ import {
   Tag,
   Wand2,
 } from "lucide-react";
-
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+import { API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
 
 // ---------------------------------------------------------------------------
 // Backend Contract Types
@@ -198,38 +196,6 @@ const btnPrimary = `${btnBase} bg-accent text-white hover:bg-accent/90`;
 const btnSecondary = `${btnBase} border border-slate-200 bg-white text-ink hover:bg-shell`;
 const inputCls =
   "w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-ink outline-none transition focus:border-accent focus:ring-1 focus:ring-accent/30";
-
-function getStoredApiKeysHeader(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = localStorage.getItem("ai-novel-settings");
-    if (!raw) return {};
-    const settings = JSON.parse(raw);
-    const keys: Record<string, string> = {};
-    const envKeys = [
-      "GEMINI_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "OPENAI_API_KEY",
-      "SILICONFLOW_API_KEY",
-      "DASHSCOPE_API_KEY",
-      "MOONSHOT_API_KEY",
-      "MINIMAX_API_KEY",
-      "KIMI_CODING_API_KEY",
-      "ZHIPU_API_KEY",
-    ];
-    for (const envKey of envKeys) {
-      const val = settings?.[envKey];
-      if (typeof val === "string" && val.trim()) {
-        keys[envKey] = val.trim();
-      }
-    }
-    return Object.keys(keys).length > 0
-      ? { "X-Api-Keys": JSON.stringify(keys) }
-      : {};
-  } catch {
-    return {};
-  }
-}
 
 async function extractErrorDetail(res: Response): Promise<string> {
   try {
@@ -509,7 +475,10 @@ export function PublishingStudioPanel({
         `${API_BASE}/api/novels/${encodeURIComponent(novelId)}/publish/epub`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...getStoredApiKeysHeader(),
+          },
           body: JSON.stringify(payload),
           signal: controller.signal,
         }
@@ -548,7 +517,10 @@ export function PublishingStudioPanel({
         )}/publish/compliance-check`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...getStoredApiKeysHeader(),
+          },
           body: JSON.stringify({
             chapters: null,
             custom_words: customWords,
@@ -644,7 +616,10 @@ export function PublishingStudioPanel({
         )}/publish/promo-card`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...getStoredApiKeysHeader(),
+          },
           body: JSON.stringify(payload),
           signal: controller.signal,
         }
@@ -1565,7 +1540,7 @@ export function PublishingStudioPanel({
                         <p className="text-sm font-semibold text-ink">
                           {opt.label}
                         </p>
-                        <p className="truncate text-[11px] text-slate-500">
+                        <p className="line-clamp-2 text-[11px] leading-snug text-slate-500">
                           {opt.desc}
                         </p>
                       </div>

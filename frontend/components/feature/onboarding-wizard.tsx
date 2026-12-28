@@ -20,12 +20,12 @@ import {
   Zap,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
 
 /* ------------------------------------------------------------------ */
 /*  Constants                                                         */
 /* ------------------------------------------------------------------ */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 const SETTINGS_STORAGE_KEY = "ai-novel-settings";
 const DISMISSED_STORAGE_KEY = "ai-novel-onboarding-dismissed";
 
@@ -35,6 +35,8 @@ const ENV_KEYS = [
   "OPENAI_API_KEY",
   "SILICONFLOW_API_KEY",
   "DASHSCOPE_API_KEY",
+  "MOONSHOT_API_KEY",
+  "ZHIPU_API_KEY",
   "MINIMAX_API_KEY",
   "KIMI_CODING_API_KEY",
 ] as const;
@@ -89,6 +91,20 @@ const QUICK_PROVIDERS: ProviderOption[] = [
     envKey: "SILICONFLOW_API_KEY",
     placeholder: "sk-...",
     hint: "开源模型与多模态生图",
+  },
+  {
+    id: "moonshot",
+    label: "Moonshot (Kimi)",
+    envKey: "MOONSHOT_API_KEY",
+    placeholder: "sk-...",
+    hint: "月之暗面长文本创作模型",
+  },
+  {
+    id: "zhipu",
+    label: "智谱 GLM",
+    envKey: "ZHIPU_API_KEY",
+    placeholder: "your-key...",
+    hint: "智谱清言 GLM 系列大模型",
   },
 ];
 
@@ -156,18 +172,6 @@ function readLocalSettings(): Record<string, string> {
   } catch {
     return {};
   }
-}
-
-function buildApiKeysHeader(): string {
-  const settings = readLocalSettings();
-  const keys: Record<string, string> = {};
-  for (const envKey of ENV_KEYS) {
-    const val = settings[envKey];
-    if (typeof val === "string" && val.trim()) {
-      keys[envKey] = val.trim();
-    }
-  }
-  return Object.keys(keys).length > 0 ? JSON.stringify(keys) : "";
 }
 
 async function extractHttpError(res: Response): Promise<string> {
@@ -279,11 +283,9 @@ export function OnboardingWizard() {
     setFetchError(null);
 
     try {
-      const headers: Record<string, string> = {};
-      const apiKeysHeader = buildApiKeysHeader();
-      if (apiKeysHeader) {
-        headers["X-Api-Keys"] = apiKeysHeader;
-      }
+      const headers: Record<string, string> = {
+        ...getStoredApiKeysHeader(),
+      };
 
       const res = await fetch(`${API_BASE}/api/onboarding/status`, {
         method: "GET",
@@ -297,7 +299,13 @@ export function OnboardingWizard() {
       }
 
       const data: OnboardingStatusResponse = await res.json();
-      if (controller.signal.aborted || !mountedRef.current) return;
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        statusAbortRef.current !== controller
+      ) {
+        return;
+      }
 
       setStatusData(data);
 
@@ -315,7 +323,7 @@ export function OnboardingWizard() {
         setExpanded(!storedDismissed && !data.all_ready);
       }
     } catch (e) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || statusAbortRef.current !== controller) return;
       if (e instanceof DOMException && e.name === "AbortError") {
         if (timedOut) {
           setFetchError("检测引导状态超时（8s），请确认后端服务已启动。");
@@ -329,9 +337,9 @@ export function OnboardingWizard() {
       window.clearTimeout(timeoutId);
       if (statusAbortRef.current === controller) {
         statusAbortRef.current = null;
-      }
-      if (mountedRef.current) {
-        setLoading(false);
+        if (mountedRef.current && (!controller.signal.aborted || timedOut)) {
+          setLoading(false);
+        }
       }
     }
   }, []);
@@ -591,10 +599,10 @@ export function OnboardingWizard() {
     (statusData?.step3_has_projects ? 1 : 0);
 
   /* ---------------------------------------------------------------- */
-  /*  Loading skeleton (first paint)                                  */
+  /*  Loading skeleton (first paint / StrictMode re-mount safety)     */
   /* ---------------------------------------------------------------- */
 
-  if (loading && !statusData && !fetchError) {
+  if (!statusData && !fetchError) {
     return (
       <div className="flex items-center justify-between gap-3 rounded-[20px] border border-slate-200 bg-white px-5 py-3.5">
         <div className="flex items-center gap-2.5 text-sm text-slate-500">
@@ -690,6 +698,7 @@ export function OnboardingWizard() {
             onClick={() => fetchStatus()}
             disabled={loading}
             title="刷新就绪状态"
+            aria-label="刷新就绪状态"
             className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-shell disabled:opacity-50"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
@@ -755,7 +764,7 @@ export function OnboardingWizard() {
           <div className="flex items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-full bg-accent/10 px-2.5 py-0.5 text-xs font-semibold text-accent">
               <Sparkles className="h-3.5 w-3.5" />
-              v4.0 快速上手引导
+              快速上手引导
             </span>
             <span className="text-xs font-medium text-slate-500">
               已完成 {completedStepsCount} / 3 步

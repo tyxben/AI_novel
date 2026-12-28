@@ -14,6 +14,7 @@ import {
 } from "@/lib/hooks";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { formatStyleLabel, normalizeProgressPct } from "@/lib/labels";
 import {
   Loader2,
   ChevronDown,
@@ -36,6 +37,7 @@ import {
   MessageSquare,
 } from "lucide-react";
 import {
+  btnBase,
   btnPrimary,
   btnSecondary,
   btnDanger,
@@ -100,7 +102,11 @@ export function ProjectOverview({
   );
   const latestChapter =
     chapters.length > 0 ? chapters[chapters.length - 1] : null;
-  const progress = Math.min(100, Math.max(0, Number(novel.progress ?? 0)));
+  const progress = normalizeProgressPct(
+    novel.progress,
+    novel.current_chapter,
+    novel.total_chapters
+  );
 
   return (
     <section className="rounded-[24px] border border-slate-200/80 bg-gradient-to-br from-white via-white to-shell/70 p-6 shadow-sm">
@@ -115,7 +121,7 @@ export function ProjectOverview({
               </span>
             )}
             <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-              {novel.style_name || "默认风格"}
+              {formatStyleLabel(novel.style_name)}
             </span>
           </div>
           <p className="text-sm leading-6 text-slate-600">
@@ -148,7 +154,7 @@ export function ProjectOverview({
           <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
             章节进度
           </p>
-          <p className="mt-1 text-lg font-semibold text-ink">
+          <p className="mt-1 whitespace-nowrap text-lg font-semibold tabular-nums text-ink">
             {novel.current_chapter ?? 0} / {novel.total_chapters ?? 0}
           </p>
         </div>
@@ -156,7 +162,7 @@ export function ProjectOverview({
           <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
             累计字数
           </p>
-          <p className="mt-1 text-lg font-semibold text-ink">
+          <p className="mt-1 whitespace-nowrap text-lg font-semibold tabular-nums text-ink">
             {totalWordCount > 0 ? `${totalWordCount.toLocaleString()} 字` : "0 字"}
           </p>
         </div>
@@ -164,13 +170,15 @@ export function ProjectOverview({
           <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
             完成度
           </p>
-          <p className="mt-1 text-lg font-semibold text-ink">{progress}%</p>
+          <p className="mt-1 whitespace-nowrap text-lg font-semibold tabular-nums text-ink">
+            {progress}%
+          </p>
         </div>
         <div className="rounded-2xl border border-slate-100 bg-white/90 px-4 py-3">
           <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
             已发布章节
           </p>
-          <p className="mt-1 text-lg font-semibold text-ink">
+          <p className="mt-1 whitespace-nowrap text-lg font-semibold tabular-nums text-ink">
             {publishedCount} 章
           </p>
         </div>
@@ -255,6 +263,7 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
   const [plannedOutlines, setPlannedOutlines] = useState<any[] | null>(null);
   const [planContext, setPlanContext] = useState<any>(null);
   const [planError, setPlanError] = useState<string | null>(null);
+  const [planCancelledNotice, setPlanCancelledNotice] = useState<string | null>(null);
   const { data: planTaskData } = useTask(planTaskId);
 
   useEffect(() => {
@@ -276,6 +285,10 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
       qc.invalidateQueries({ queryKey: ["novel", id] });
     } else if (planTaskData.status === "failed") {
       setPlanError(planTaskData.error || "大纲规划失败，未知错误");
+      setPlanTaskId(null);
+      planMut.reset();
+    } else if (planTaskData.status === "cancelled") {
+      setPlanCancelledNotice("大纲规划任务已取消。");
       setPlanTaskId(null);
       planMut.reset();
     }
@@ -304,6 +317,7 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
 
   const handlePlan = () => {
     setPlanError(null);
+    setPlanCancelledNotice(null);
     const params: any = {};
     if (batchSize) params.num_chapters = batchSize;
     if (genStartCh) params.start_chapter = Number(genStartCh);
@@ -416,16 +430,27 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
                 <button
                   type="button"
                   className={btnDanger}
+                  disabled={deleteMut.isPending}
                   onClick={async () => {
-                    await deleteMut.mutateAsync(id);
-                    router.push("/novel");
+                    try {
+                      await deleteMut.mutateAsync(id);
+                      router.push("/novel");
+                    } catch {
+                      // Error is surfaced inline via deleteMut.isError
+                    }
                   }}
                 >
-                  确认删除
+                  {deleteMut.isPending ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-4 w-4" />
+                  )}
+                  {deleteMut.isPending ? "删除中..." : "确认删除"}
                 </button>
                 <button
                   type="button"
                   className={btnSecondary}
+                  disabled={deleteMut.isPending}
                   onClick={() => setConfirmDelete(false)}
                 >
                   取消
@@ -435,6 +460,7 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
               <button
                 type="button"
                 className={btnDanger}
+                disabled={deleteMut.isPending}
                 onClick={() => setConfirmDelete(true)}
               >
                 <Trash2 className="h-4 w-4" />
@@ -452,6 +478,7 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
               <button
                 type="button"
                 onClick={() => setShowGenOptions(false)}
+                aria-label="关闭章节生成参数"
                 className="text-slate-400 hover:text-slate-600"
               >
                 <X className="h-4 w-4" />
@@ -562,10 +589,15 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
           </div>
         )}
 
-        {/* Plan task failed */}
+        {/* Plan task failed or cancelled */}
         {planError && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
             {planError}
+          </div>
+        )}
+        {planCancelledNotice && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+            {planCancelledNotice}
           </div>
         )}
 
@@ -691,6 +723,7 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
               <button
                 type="button"
                 onClick={() => setShowPolishOptions(false)}
+                aria-label="关闭润色参数"
                 className="text-slate-400 hover:text-slate-600"
               >
                 <X className="h-4 w-4" />
@@ -750,6 +783,7 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
               <button
                 type="button"
                 onClick={() => setShowResizeForm(false)}
+                aria-label="关闭调整规模表单"
                 className="text-slate-400 hover:text-slate-600"
               >
                 <X className="h-4 w-4" />
@@ -804,13 +838,6 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
               )}
               确认调整
             </button>
-            {resizeMut.isSuccess && (
-              <div className="mt-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
-                {(resizeMut.data as any)?.action === "expanding"
-                  ? "扩容任务已提交，请在右侧任务面板查看进度。"
-                  : `章节数已从 ${(resizeMut.data as any)?.old_total ?? "?"} 调整为 ${(resizeMut.data as any)?.new_total ?? "?"}`}
-              </div>
-            )}
             {resizeMut.isError && (
               <div className="mt-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
                 {(resizeMut.error as Error)?.message ?? "调整失败"}
@@ -823,13 +850,22 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
         {(genMut.isError ||
           planMut.isError ||
           polishMut.isError ||
-          exportMut.isError) && (
+          exportMut.isError ||
+          deleteMut.isError) && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
-            {(genMut.error as Error)?.message ??
+            {(deleteMut.error as Error)?.message ??
+              (genMut.error as Error)?.message ??
               (planMut.error as Error)?.message ??
               (polishMut.error as Error)?.message ??
               (exportMut.error as Error)?.message ??
               "操作失败"}
+          </div>
+        )}
+        {resizeMut.isSuccess && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
+            {(resizeMut.data as any)?.action === "expanding"
+              ? "扩容任务已提交，请在右侧任务面板查看进度。"
+              : `章节数已从 ${(resizeMut.data as any)?.old_total ?? "?"} 调整为 ${(resizeMut.data as any)?.new_total ?? "?"}`}
           </div>
         )}
         {genMut.isSuccess && (
@@ -852,7 +888,12 @@ export function ActionButtons({ novel, id }: { novel: any; id: string }) {
         )}
         {exportMut.isSuccess && (
           <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">
-            TXT 导出成功
+            <p className="font-medium">TXT 导出成功</p>
+            {(exportMut.data as any)?.path && (
+              <p className="mt-1 break-all font-mono text-[11px] text-emerald-800/90">
+                保存路径：{(exportMut.data as any).path}
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -913,7 +954,7 @@ function LatestChapterPreview({
                     chapterNum: latest.chapter_number,
                   })
                 }
-                className={btnPrimary + " py-2 px-3.5 text-xs"}
+                className={btnBase + " bg-accent px-3.5 py-2 text-xs text-white hover:bg-accent/90 whitespace-nowrap"}
               >
                 <FileText className="h-3.5 w-3.5" />
                 阅读第 {latest.chapter_number} 章

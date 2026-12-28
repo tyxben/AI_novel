@@ -1,7 +1,8 @@
 "use client";
 
-import { use } from "react";
+import { use, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   Play,
@@ -16,11 +17,15 @@ import {
   Clock,
   Monitor,
   FileText,
+  Copy,
+  Check,
+  ExternalLink,
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
-import { useTask } from "@/lib/hooks";
+import { API_BASE } from "@/lib/api-client";
+import { useCreateVideo, useTask } from "@/lib/hooks";
 import type { TaskDetail } from "@/lib/types";
 
 /* ------------------------------------------------------------------ */
@@ -30,6 +35,9 @@ import type { TaskDetail } from "@/lib/types";
 type ParsedResult = {
   output?: string;
   output_path?: string;
+  final_video?: string;
+  video_url?: string;
+  download_url?: string;
   segments?: Array<{
     text?: string;
     prompt?: string;
@@ -62,14 +70,31 @@ function getStageStatus(
   taskStatus: string,
   stageRange: number[]
 ): "pending" | "running" | "completed" | "failed" {
+  if (taskStatus === "completed") return "completed";
   if (taskStatus === "failed") {
     if (progress >= stageRange[1]) return "completed";
     if (progress >= stageRange[0]) return "failed";
     return "pending";
   }
+  if (
+    taskStatus === "pending" ||
+    taskStatus === "queued" ||
+    taskStatus === "cancelled"
+  ) {
+    if (progress >= stageRange[1]) return "completed";
+    return "pending";
+  }
   if (progress >= stageRange[1]) return "completed";
-  if (progress >= stageRange[0]) return "running";
+  if (taskStatus === "running" && progress >= stageRange[0]) return "running";
   return "pending";
+}
+
+function resolveHttpMediaUrl(candidate?: string | null): string | null {
+  const raw = (candidate ?? "").trim();
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (raw.startsWith("/api/")) return `${API_BASE}${raw}`;
+  return null;
 }
 
 function getStageIcon(status: string) {
@@ -127,7 +152,10 @@ export default function VideoDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
-  const { data: task, isLoading, isError, error } = useTask(id);
+  const router = useRouter();
+  const { data: task, isLoading, isError, error, refetch } = useTask(id);
+  const createVideoMut = useCreateVideo();
+  const [copiedOutput, setCopiedOutput] = useState(false);
 
   if (isLoading && !task) {
     return (
@@ -169,7 +197,42 @@ export default function VideoDetailPage({
   }
 
   const parsed = parseResult(task.result);
-  const outputPath = parsed?.output ?? parsed?.output_path;
+  const outputPath =
+    parsed?.final_video ?? parsed?.output ?? parsed?.output_path;
+  const mediaUrl =
+    resolveHttpMediaUrl(parsed?.video_url) ??
+    resolveHttpMediaUrl(parsed?.download_url) ??
+    resolveHttpMediaUrl(parsed?.final_video) ??
+    resolveHttpMediaUrl(outputPath);
+
+  const handleCopyOutputPath = async () => {
+    if (!outputPath) return;
+    try {
+      await navigator.clipboard.writeText(outputPath);
+      setCopiedOutput(true);
+      window.setTimeout(() => setCopiedOutput(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleTriggerGenerate = async () => {
+    const p = task.params ?? {};
+    if (p.inspiration || p.input_file) {
+      try {
+        const res = await createVideoMut.mutateAsync(p);
+        if (res?.task_id) {
+          router.push(`/video/${encodeURIComponent(res.task_id)}`);
+          return;
+        }
+        router.push("/tasks");
+      } catch {
+        // surfaced via createVideoMut.error
+      }
+      return;
+    }
+    router.push("/video/create");
+  };
 
   return (
     <>
@@ -209,26 +272,119 @@ export default function VideoDetailPage({
             </div>
             {task.status === "completed" && (
               <div className="mt-4 flex flex-wrap gap-3">
-                {outputPath && (
-                  <button className="inline-flex items-center gap-2 rounded-full bg-accent px-4 py-2 text-sm font-semibold text-white transition hover:bg-accent/90">
-                    <Eye className="h-4 w-4" />
-                    预览
-                  </button>
-                )}
-                {outputPath && (
-                  <button className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell">
-                    <Download className="h-4 w-4" />
-                    导出
-                  </button>
+                {mediaUrl ? (
+                  <>
+                    <a
+                      href={mediaUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 rounded-full bg-accent px-4 py-2 text-sm font-semibold text-white transition hover:bg-accent/90"
+                    >
+                      <Eye className="h-4 w-4" />
+                      预览
+                    </a>
+                    <a
+                      href={mediaUrl}
+                      download
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell"
+                    >
+                      <Download className="h-4 w-4" />
+                      导出
+                    </a>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled
+                      title={
+                        outputPath
+                          ? "成品视频保存在本地磁盘，暂无在线播放链接，请复制下方输出路径本地打开"
+                          : "视频成片尚未生成，完成后可预览"
+                      }
+                      className="inline-flex cursor-not-allowed items-center gap-2 rounded-full bg-slate-200 px-4 py-2 text-sm font-semibold text-slate-500"
+                    >
+                      <Eye className="h-4 w-4" />
+                      预览（仅本地文件）
+                    </button>
+                    {outputPath ? (
+                      <button
+                        type="button"
+                        onClick={handleCopyOutputPath}
+                        className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell"
+                      >
+                        {copiedOutput ? (
+                          <Check className="h-4 w-4 text-emerald-600" />
+                        ) : (
+                          <Copy className="h-4 w-4" />
+                        )}
+                        {copiedOutput ? "已复制本地路径" : "复制输出路径"}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled
+                        title="成片文件路径不可用"
+                        className="inline-flex cursor-not-allowed items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-4 py-2 text-sm font-medium text-slate-400"
+                      >
+                        <Download className="h-4 w-4" />
+                        导出
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             )}
             {task.status === "pending" && (
-              <div className="mt-4">
-                <button className="inline-flex items-center gap-2 rounded-full bg-ink px-4 py-2 text-sm font-semibold text-white transition hover:bg-ink/90">
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  disabled
+                  title="任务已进入后台队列，Worker 就绪后将自动开始生成"
+                  className="inline-flex cursor-not-allowed items-center gap-2 rounded-full bg-slate-200 px-4 py-2 text-sm font-semibold text-slate-500"
+                >
                   <Play className="h-4 w-4" />
-                  生成视频
+                  已排队等待生成
                 </button>
+                <button
+                  type="button"
+                  onClick={() => refetch()}
+                  className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  刷新状态
+                </button>
+                <Link
+                  href="/tasks"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  查看任务中心
+                </Link>
+              </div>
+            )}
+            {(task.status === "failed" || task.status === "cancelled") && (
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleTriggerGenerate}
+                  disabled={createVideoMut.isPending}
+                  className="inline-flex items-center gap-2 rounded-full bg-ink px-4 py-2 text-sm font-semibold text-white transition hover:bg-ink/90 disabled:opacity-50"
+                >
+                  {createVideoMut.isPending ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Play className="h-4 w-4" />
+                  )}
+                  重新生成视频
+                </button>
+                {createVideoMut.isError && (
+                  <span className="text-xs text-rose-600">
+                    {(createVideoMut.error as Error)?.message ?? "提交生成任务失败"}
+                  </span>
+                )}
               </div>
             )}
           </Panel>

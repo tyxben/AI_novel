@@ -21,6 +21,7 @@ import {
 import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
 import {
+  API_BASE,
   api,
   type CustomTtsProvider,
   type CustomTtsTestResponse,
@@ -30,7 +31,6 @@ import {
 /*  Constants                                                         */
 /* ------------------------------------------------------------------ */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 const STORAGE_KEY = "ai-novel-settings";
 
 /* ------------------------------------------------------------------ */
@@ -366,6 +366,7 @@ export default function SettingsPage() {
   const [settingsHydrated, setSettingsHydrated] = useState(false);
 
   const mountedRef = useRef(true);
+  const editedKeysRef = useRef<Set<string>>(new Set());
   const probeAbortRef = useRef<AbortController | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
 
@@ -409,8 +410,12 @@ export default function SettingsPage() {
   }, []);
 
   // Save keys whenever they change (guarded until localStorage hydration completes)
+  // Merge with existing localStorage to preserve keys managed outside this list
+  // (e.g. MOONSHOT_API_KEY, ZHIPU_API_KEY, video provider keys, etc.)
   const persistSettings = useCallback(() => {
+    const existing = loadSettings();
     const toSave: Record<string, string> = {
+      ...existing,
       _llmProvider: llmProvider,
       _mainModel: mainModel,
       _fastModel: fastModel,
@@ -420,7 +425,12 @@ export default function SettingsPage() {
       _workers: String(workers),
     };
     API_KEYS.forEach((k) => {
-      if (keys[k.name]) toSave[k.envKey] = keys[k.name];
+      const val = keys[k.name];
+      if (val) {
+        toSave[k.envKey] = val;
+      } else if (editedKeysRef.current.has(k.name)) {
+        delete toSave[k.envKey];
+      }
     });
     saveSettings(toSave);
   }, [keys, llmProvider, mainModel, fastModel, reasoningEffort, imageBackend, videoBackend, workers]);
@@ -431,6 +441,7 @@ export default function SettingsPage() {
   }, [settingsHydrated, persistSettings]);
 
   const handleKeyChange = (name: string, value: string) => {
+    editedKeysRef.current.add(name);
     setKeys((prev) => ({ ...prev, [name]: value }));
   };
 
@@ -977,8 +988,8 @@ export default function SettingsPage() {
 
         {/* System One DecisionGate (Native Jev / LiquidAI d1-2B) */}
         <Panel
-          title="System One 原生决策模型（真·Jev 范式 · LiquidAI/d1-2B）"
-          description="原生非自回归决策模型（默认 LiquidAI/d1-2B，3.6GB），单次前向并行输出校准概率（零输出 token，60–90ms 短判定 / 1.4s 整章 10 问并发），负责防撞梗、否定陷阱里程碑核对、角色状态体检与审稿路由；未启用或离线时自动无感降级。"
+          title="本地决策副主编（LiquidAI/d1-2B）"
+          description="基于 System One / Jev 范式的原生非自回归决策模型（默认 LiquidAI/d1-2B，3.6GB），单次前向并行输出校准概率（零输出 token，60–90ms 短判定 / 1.4s 整章 10 问并发），负责防撞梗、否定陷阱里程碑核对、角色状态体检与审稿路由；未启用或离线时自动无感降级。"
         >
           <div className="space-y-4">
             {/* Hardware & Environment Probe Banner */}
@@ -1729,7 +1740,10 @@ export default function SettingsPage() {
                       </span>
                     )}
                     <button
+                      type="button"
                       onClick={checkHealth}
+                      title="刷新后端服务状态"
+                      aria-label="刷新后端服务状态"
                       className="rounded-lg p-1.5 text-slate-400 transition hover:bg-shell hover:text-slate-600"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
@@ -1784,7 +1798,7 @@ export default function SettingsPage() {
                     启动后端服务
                   </p>
                   <pre className="mt-1 font-mono text-xs text-amber-600">
-                    python -m src.task_queue.server
+                    ./start.sh 或 python -m src.api.app
                   </pre>
                 </div>
               )}

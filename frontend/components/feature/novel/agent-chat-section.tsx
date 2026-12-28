@@ -21,8 +21,9 @@ import {
   Send,
   GitBranch,
   Copy,
+  Check,
 } from "lucide-react";
-import { btnPrimary, inputCls } from "./shared-styles";
+import { inputCls } from "./shared-styles";
 
 // ─── Agent Chat ──────────────────────────────────────────────────────
 export interface ToolStep {
@@ -38,6 +39,41 @@ export interface ChatMessage {
   content: string;
   steps?: ToolStep[];
   model?: string;
+  /** Local UI notice (e.g., error or cancelled banner), never persisted to server */
+  noticeTone?: "error" | "cancelled";
+}
+
+interface PendingMessage extends ChatMessage {
+  localId: string;
+  baselineServerCount?: number;
+  isLocalOnly?: boolean;
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+  if (typeof document === "undefined") return false;
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.left = "-9999px";
+    textarea.style.top = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export const TOOL_LABELS: Record<string, { label: string; icon: string }> = {
@@ -212,6 +248,7 @@ export function ToolStepCard({ step, defaultOpen }: { step: ToolStep; defaultOpe
   return (
     <div className={`rounded-lg border text-xs overflow-hidden ${hasError ? "border-rose-200 bg-rose-50/50" : "border-slate-200 bg-white"}`}>
       <button
+        type="button"
         onClick={() => setOpen(!open)}
         className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50/50 transition rounded-lg"
       >
@@ -248,12 +285,15 @@ export function ToolStepCard({ step, defaultOpen }: { step: ToolStep; defaultOpe
 
 export function AgentChatSection({ novelId }: { novelId: string }) {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [optimisticMessages, setOptimisticMessages] = useState<ChatMessage[]>([]);
+  const [optimisticMessages, setOptimisticMessages] = useState<PendingMessage[]>([]);
   const [inputMessage, setInputMessage] = useState("");
   const [contextChapters, setContextChapters] = useState("");
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const skipNextSessionResetRef = useRef(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const qc = useQueryClient();
 
   const { data: conversations, isLoading: convsLoading } = useConversations(novelId);
@@ -263,36 +303,101 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
   const agentChatMut = useAgentChat(novelId);
   const { data: taskData } = useTask(activeTaskId);
 
-  // Merge server messages with optimistic messages
-  const displayMessages: ChatMessage[] = (() => {
-    const base: ChatMessage[] = (serverMessages ?? []).map((m) => ({
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopyMessage = useCallback(async (key: string, text: string) => {
+    const ok = await copyTextWithFallback(text);
+    if (!ok) return;
+    setCopiedKey(key);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedKey((prev) => (prev === key ? null : prev));
+      copyTimerRef.current = null;
+    }, 2000);
+  }, []);
+
+  // Merge server messages with pending optimistic messages (appended AFTER serverMessages)
+  const displayMessages: Array<ChatMessage & { _key: string; _isLocalOnly?: boolean }> = (() => {
+    const base = (serverMessages ?? []).map((m, i) => ({
+      _key: m.message_id || `srv-${i}`,
       role: m.role,
       content: m.content,
       steps: m.steps,
       model: m.model,
     }));
-    // Append optimistic messages not yet in server response
-    const serverCount = base.length;
-    const optimisticNew = optimisticMessages.slice(
-      Math.max(0, serverCount)
-    );
-    // Always include error messages — they're never persisted to server
-    const errorMsgs = optimisticMessages.filter(
-      (m) => m.role === "agent" && m.content.startsWith("[错误]")
-    );
-    const combined = [...base, ...optimisticNew];
-    for (const err of errorMsgs) {
-      if (!combined.includes(err)) combined.push(err);
+
+    // Track server user messages already matched against optimistic user entries
+    const consumedServerIndices = new Set<number>();
+    const pendingToShow: Array<ChatMessage & { _key: string; _isLocalOnly?: boolean }> = [];
+
+    for (const opt of optimisticMessages) {
+      if (opt.isLocalOnly) {
+        pendingToShow.push({
+          _key: opt.localId,
+          role: opt.role,
+          content: opt.content,
+          steps: opt.steps,
+          model: opt.model,
+          noticeTone: opt.noticeTone,
+          _isLocalOnly: true,
+        });
+        continue;
+      }
+
+      if (opt.role === "user") {
+        const startIdx = Math.max(0, opt.baselineServerCount ?? 0);
+        const normOpt = opt.content.trim();
+        let matchedIdx = -1;
+        for (let i = startIdx; i < base.length; i++) {
+          if (
+            !consumedServerIndices.has(i) &&
+            base[i].role === "user" &&
+            base[i].content.trim() === normOpt
+          ) {
+            matchedIdx = i;
+            break;
+          }
+        }
+        if (matchedIdx !== -1) {
+          consumedServerIndices.add(matchedIdx);
+          continue;
+        }
+      }
+
+      pendingToShow.push({
+        _key: opt.localId,
+        role: opt.role,
+        content: opt.content,
+        steps: opt.steps,
+        model: opt.model,
+        noticeTone: opt.noticeTone,
+      });
     }
-    return combined;
+
+    return [...base, ...pendingToShow];
   })();
 
-  // Auto-select latest conversation on load
+  // Auto-select latest conversation on load (unless user is already sending in a brand-new session)
   useEffect(() => {
-    if (!activeSessionId && conversations && conversations.length > 0) {
+    if (
+      !activeSessionId &&
+      !activeTaskId &&
+      !agentChatMut.isPending &&
+      conversations &&
+      conversations.length > 0
+    ) {
       setActiveSessionId(conversations[0].session_id);
     }
-  }, [conversations, activeSessionId]);
+  }, [conversations, activeSessionId, activeTaskId, agentChatMut.isPending]);
 
   // Auto-scroll to bottom when messages change
   const scrollToBottom = useCallback(() => {
@@ -305,20 +410,28 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
     scrollToBottom();
   }, [displayMessages.length, scrollToBottom]);
 
-  // Clear optimistic messages when switching sessions
+  // Clear optimistic messages only when user manually switches sessions
   useEffect(() => {
+    if (skipNextSessionResetRef.current) {
+      skipNextSessionResetRef.current = false;
+      return;
+    }
     setOptimisticMessages([]);
     setActiveTaskId(null);
   }, [activeSessionId]);
 
-  // Poll task completion
+  // Poll task completion / failure / cancellation
   useEffect(() => {
     if (!taskData || !activeTaskId) return;
+    if (taskData.task_id && taskData.task_id !== activeTaskId) return;
+
     if (taskData.status === "completed") {
-      // Refetch server messages to get the stored agent reply
-      refetchMessages();
-      setOptimisticMessages([]);
       setActiveTaskId(null);
+      // Refetch server messages first, then clear pending non-local optimistic entries
+      // to avoid any flicker where the user bubble vanishes before server messages arrive
+      void refetchMessages().finally(() => {
+        setOptimisticMessages((prev) => prev.filter((m) => m.isLocalOnly));
+      });
       // Invalidate caches — agent may have modified chapters, settings, etc.
       qc.invalidateQueries({ queryKey: ["novel", novelId] });
       // Remove stale chapter cache so re-opening a chapter fetches fresh data
@@ -333,15 +446,36 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
       const shortErr = rawErr.split("\n\nTraceback")[0].split("\nTraceback")[0].trim();
       setOptimisticMessages((prev) => [
         ...prev,
-        { role: "agent", content: `[错误] ${shortErr}` },
+        {
+          localId: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: "agent",
+          content: `[错误] ${shortErr}`,
+          isLocalOnly: true,
+          noticeTone: "error",
+        },
       ]);
       setActiveTaskId(null);
+      qc.invalidateQueries({ queryKey: ["tasks"] });
+    } else if (taskData.status === "cancelled") {
+      setOptimisticMessages((prev) => [
+        ...prev,
+        {
+          localId: `cancel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: "agent",
+          content: "本次对话任务已取消",
+          isLocalOnly: true,
+          noticeTone: "cancelled",
+        },
+      ]);
+      setActiveTaskId(null);
+      qc.invalidateQueries({ queryKey: ["tasks"] });
     }
   }, [taskData, activeTaskId, novelId, qc, refetchMessages]);
 
   const handleNewConversation = async () => {
     try {
       const conv = await createConv.mutateAsync(undefined);
+      skipNextSessionResetRef.current = false;
       setActiveSessionId(conv.session_id);
       setOptimisticMessages([]);
       setActiveTaskId(null);
@@ -354,6 +488,7 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
     try {
       await deleteConv.mutateAsync(sessionId);
       if (activeSessionId === sessionId) {
+        skipNextSessionResetRef.current = false;
         setActiveSessionId(null);
         setOptimisticMessages([]);
         setActiveTaskId(null);
@@ -365,6 +500,7 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
 
   const handleSelectConversation = (sessionId: string) => {
     if (sessionId === activeSessionId) return;
+    skipNextSessionResetRef.current = false;
     setActiveSessionId(sessionId);
   };
 
@@ -377,12 +513,19 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
       .map((s) => parseInt(s.trim(), 10))
       .filter((n) => !isNaN(n) && n > 0);
 
+    const baselineCount = serverMessages?.length ?? 0;
+    const localId = `opt-user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
     // Optimistically add user message
-    setOptimisticMessages((prev) => [...prev, { role: "user", content: msg }]);
+    setOptimisticMessages((prev) => [
+      ...prev,
+      { localId, role: "user", content: msg, baselineServerCount: baselineCount },
+    ]);
     setInputMessage("");
 
-    // Build conversation history for multi-turn context
-    const allMsgs = [...displayMessages, { role: "user" as const, content: msg }];
+    // Build conversation history for multi-turn context (excluding local-only notices)
+    const persistedHistory = displayMessages.filter((m) => !m._isLocalOnly);
+    const allMsgs = [...persistedHistory, { role: "user" as const, content: msg }];
     const history = allMsgs.map((m) => ({
       role: m.role === "agent" ? "assistant" : "user",
       content: m.content,
@@ -398,8 +541,9 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
       {
         onSuccess: (data) => {
           setActiveTaskId(data.task_id);
-          // If backend created a new session, track it
+          // If backend created a new session, track it WITHOUT wiping activeTaskId / optimisticMessages
           if (data.session_id && !activeSessionId) {
+            skipNextSessionResetRef.current = true;
             setActiveSessionId(data.session_id);
             qc.invalidateQueries({ queryKey: ["conversations", novelId] });
           }
@@ -408,8 +552,11 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
           setOptimisticMessages((prev) => [
             ...prev,
             {
+              localId: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               role: "agent",
               content: `[错误] ${(err as Error)?.message ?? "发送失败"}`,
+              isLocalOnly: true,
+              noticeTone: "error",
             },
           ]);
         },
@@ -446,6 +593,7 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
           <div className="flex flex-col h-full w-[200px]">
             {/* New conversation button */}
             <button
+              type="button"
               onClick={handleNewConversation}
               disabled={createConv.isPending}
               className="m-2 flex items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-300 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:border-accent hover:text-accent disabled:opacity-50"
@@ -470,35 +618,41 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
                 </p>
               ) : (
                 <div className="space-y-0.5 px-1.5">
-                  {conversations.map((conv) => (
-                    <div
-                      key={conv.session_id}
-                      className={`group relative flex items-center rounded-lg px-2.5 py-2 text-xs cursor-pointer transition ${
-                        activeSessionId === conv.session_id
-                          ? "bg-accent/10 text-accent font-semibold"
-                          : "text-slate-600 hover:bg-slate-50"
-                      }`}
-                      onClick={() => handleSelectConversation(conv.session_id)}
-                    >
-                      <div className="flex-1 min-w-0">
-                        <p className="truncate">{conv.title || "新对话"}</p>
-                        <p className="mt-0.5 text-[10px] text-slate-400">
-                          {formatDate(conv.updated_at || conv.created_at)}
-                          {conv.message_count > 0 && ` / ${conv.message_count}条`}
-                        </p>
-                      </div>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteConversation(conv.session_id);
-                        }}
-                        className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-300 opacity-0 transition hover:bg-rose-50 hover:text-rose-500 group-hover:opacity-100"
-                        title="删除对话"
+                  {conversations.map((conv) => {
+                    const isActive = activeSessionId === conv.session_id;
+                    return (
+                      <div
+                        key={conv.session_id}
+                        className={`group relative flex items-center rounded-lg text-xs transition ${
+                          isActive
+                            ? "bg-accent/10 text-accent font-semibold"
+                            : "text-slate-600 hover:bg-slate-50"
+                        }`}
                       >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
+                        <button
+                          type="button"
+                          onClick={() => handleSelectConversation(conv.session_id)}
+                          aria-current={isActive ? "true" : undefined}
+                          className="flex-1 min-w-0 rounded-lg px-2.5 py-2 pr-7 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+                        >
+                          <p className="truncate">{conv.title || "新对话"}</p>
+                          <p className="mt-0.5 text-[10px] font-normal text-slate-400">
+                            {formatDate(conv.updated_at || conv.created_at)}
+                            {conv.message_count > 0 && ` / ${conv.message_count}条`}
+                          </p>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteConversation(conv.session_id)}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-300 opacity-0 transition hover:bg-rose-50 hover:text-rose-500 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 group-hover:opacity-100"
+                          title="删除对话"
+                          aria-label={`删除对话 ${conv.title || "新对话"}`}
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -510,9 +664,11 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
           {/* Toggle sidebar button */}
           <div className="shrink-0 flex items-center gap-2 border-b border-slate-100 px-2 py-1">
             <button
+              type="button"
               onClick={() => setSidebarOpen(!sidebarOpen)}
               className="rounded p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
               title={sidebarOpen ? "收起会话列表" : "展开会话列表"}
+              aria-label={sidebarOpen ? "收起会话列表" : "展开会话列表"}
             >
               {sidebarOpen ? (
                 <ChevronRight className="h-3.5 w-3.5 rotate-180" />
@@ -542,25 +698,52 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
               </div>
             )}
 
-            {displayMessages.map((msg, idx) =>
-              msg.role === "user" ? (
-                <div key={idx} className="flex justify-end">
-                  <div className="group relative max-w-[80%]">
-                    <div className="rounded-2xl rounded-br-md bg-accent px-4 py-2.5 text-sm text-white select-text break-words">
-                      <p className="whitespace-pre-wrap">{msg.content}</p>
+            {displayMessages.map((msg, idx) => {
+              const msgKey = msg._key || `msg-${idx}`;
+              const isCopied = copiedKey === msgKey;
+              if (msg.role === "user") {
+                return (
+                  <div key={msgKey} className="flex justify-end">
+                    <div className="group relative max-w-[80%]">
+                      <div className="rounded-2xl rounded-br-md bg-accent px-4 py-2.5 text-sm text-white select-text break-words">
+                        <p className="whitespace-pre-wrap">{msg.content}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyMessage(msgKey, msg.content)}
+                        className={`absolute -left-2 top-1 -translate-x-full inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-1 text-[11px] transition ${
+                          isCopied
+                            ? "bg-emerald-50 text-emerald-700 opacity-100"
+                            : "text-slate-400 opacity-0 hover:bg-slate-100 hover:text-slate-600 focus-visible:opacity-100 group-hover:opacity-100"
+                        }`}
+                        title={isCopied ? "已复制" : "复制"}
+                        aria-label={isCopied ? "已复制" : "复制消息"}
+                      >
+                        {isCopied ? (
+                          <>
+                            <Check className="h-3 w-3" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </button>
                     </div>
-                    <button
-                      onClick={() => navigator.clipboard.writeText(msg.content)}
-                      className="absolute -left-8 top-1 rounded p-1 text-slate-300 opacity-0 transition hover:bg-slate-100 hover:text-slate-600 group-hover:opacity-100"
-                      title="复制"
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                    </button>
                   </div>
-                </div>
-              ) : (
-                <div key={idx} className="flex justify-start">
-                  <div className="max-w-[90%] space-y-2">
+                );
+              }
+              if (msg.noticeTone === "cancelled") {
+                return (
+                  <div key={msgKey} className="flex justify-center">
+                    <div className="rounded-full border border-amber-200 bg-amber-50 px-3.5 py-1.5 text-xs font-medium text-amber-800">
+                      {msg.content}
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <div key={msgKey} className="flex justify-start">
+                  <div className="max-w-[85%] space-y-2">
                     {msg.steps && msg.steps.length > 0 && (
                       <div className="space-y-1.5">
                         {msg.steps.map((step, si) => (
@@ -569,7 +752,13 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
                       </div>
                     )}
                     <div className="group relative">
-                      <div className="rounded-2xl rounded-bl-md border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-ink select-text break-words">
+                      <div
+                        className={`rounded-2xl rounded-bl-md border px-4 py-2.5 text-sm select-text break-words ${
+                          msg.noticeTone === "error"
+                            ? "border-rose-200 bg-rose-50 text-rose-800"
+                            : "border-slate-200 bg-slate-50 text-ink"
+                        }`}
+                      >
                         <div className="prose-sm max-w-none leading-relaxed space-y-0.5 break-words">
                           {renderMarkdown(msg.content)}
                         </div>
@@ -588,17 +777,30 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
                         </div>
                       </div>
                       <button
-                        onClick={() => navigator.clipboard.writeText(msg.content)}
-                        className="absolute -right-8 top-1 rounded p-1 text-slate-300 opacity-0 transition hover:bg-slate-100 hover:text-slate-600 group-hover:opacity-100"
-                        title="复制"
+                        type="button"
+                        onClick={() => void handleCopyMessage(msgKey, msg.content)}
+                        className={`absolute -right-2 top-1 translate-x-full inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-1 text-[11px] transition ${
+                          isCopied
+                            ? "bg-emerald-50 text-emerald-700 opacity-100"
+                            : "text-slate-400 opacity-0 hover:bg-slate-100 hover:text-slate-600 focus-visible:opacity-100 group-hover:opacity-100"
+                        }`}
+                        title={isCopied ? "已复制" : "复制"}
+                        aria-label={isCopied ? "已复制" : "复制回复"}
                       >
-                        <Copy className="h-3.5 w-3.5" />
+                        {isCopied ? (
+                          <>
+                            <Check className="h-3 w-3" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
                       </button>
                     </div>
                   </div>
                 </div>
-              )
-            )}
+              );
+            })}
 
             {/* Thinking indicator */}
             {isWorking && (
@@ -631,6 +833,13 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
                   value={inputMessage}
                   onChange={(e) => setInputMessage(e.target.value)}
                   onKeyDown={(e) => {
+                    if (
+                      e.nativeEvent.isComposing ||
+                      e.key === "Process" ||
+                      (e as unknown as { keyCode?: number }).keyCode === 229
+                    ) {
+                      return;
+                    }
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
                       handleSend();
@@ -641,10 +850,12 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
                 />
               </div>
               <button
-                className={btnPrimary + " shrink-0 px-3"}
+                type="button"
+                className="inline-flex shrink-0 items-center justify-center rounded-xl bg-accent px-3 py-2.5 text-sm font-semibold text-white transition hover:bg-accent/90 disabled:opacity-50"
                 onClick={handleSend}
                 disabled={!inputMessage.trim() || isWorking}
                 title="发送"
+                aria-label="发送消息"
               >
                 {isWorking ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -661,7 +872,7 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
               </label>
               <input
                 type="text"
-                className={inputCls + " max-w-[220px] !py-1.5 text-xs"}
+                className="w-full max-w-[220px] rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs text-ink outline-none transition focus:border-accent focus:ring-1 focus:ring-accent/30 disabled:opacity-50"
                 placeholder="如 1,3,5 (可选)"
                 value={contextChapters}
                 onChange={(e) => setContextChapters(e.target.value)}

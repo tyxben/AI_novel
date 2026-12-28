@@ -25,10 +25,12 @@ export default function TasksPage() {
       <div className="space-y-5 px-6 py-6 md:px-8">
         <Panel title="任务列表">
           {/* Filter tabs */}
-          <div className="mb-4 flex gap-2">
+          <div className="mb-4 flex flex-wrap gap-2" role="group" aria-label="任务分类筛选">
             {FILTER_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
+                type="button"
+                aria-pressed={filterKind === opt.value}
                 onClick={() => setFilterKind(opt.value)}
                 className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
                   filterKind === opt.value

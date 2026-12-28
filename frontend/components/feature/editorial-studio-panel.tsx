@@ -1,8 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { useQueryClient } from "@tanstack/react-query";
-import { api, type ReconcileDebtsResponse } from "@/lib/api-client";
+import {
+  api,
+  API_BASE,
+  getStoredApiKeysHeader,
+  type ReconcileDebtsResponse,
+} from "@/lib/api-client";
 import {
   Activity,
   AlertCircle,
@@ -24,9 +30,6 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 // ---------------------------------------------------------------------------
 // Backend Contract Types (100% aligned with editorial_routes.py)
@@ -232,17 +235,25 @@ const DIMENSION_META: Array<{
   { key: "opening_hook", label: "开篇钩子", shortLabel: "开篇钩子" },
   { key: "conflict_speed", label: "冲突前置", shortLabel: "冲突前置" },
   { key: "protagonist_imprint", label: "主角记忆点", shortLabel: "主角记忆点" },
-  { key: "chapter_end_hook", label: "章末留存钩", shortLabel: "章末留存" },
-  { key: "prose_craft", label: "文风反AI味", shortLabel: "反AI文风" },
+  { key: "chapter_end_hook", label: "章末钩子", shortLabel: "章末钩子" },
+  { key: "prose_craft", label: "文风反AI味", shortLabel: "文风反AI味" },
 ];
 
 const DIMENSION_LABEL_MAP: Record<string, string> = {
   opening_hook: "开篇钩子",
   conflict_speed: "冲突前置",
   protagonist_imprint: "主角记忆点",
-  chapter_end_hook: "章末留存钩",
+  chapter_end_hook: "章末钩子",
   prose_craft: "文风反AI味",
 };
+
+function normalizePriorityText(text: string): string {
+  return text
+    .replace(/开篇抓力/g, "开篇钩子")
+    .replace(/冲突速度/g, "冲突前置")
+    .replace(/章末留存钩/g, "章末钩子")
+    .replace(/文字质感/g, "文风反AI味");
+}
 
 const POLISH_FOCUS_OPTIONS: Array<{ value: PolishFocusKey; label: string }> = [
   { value: "opening_hook", label: "开篇300字强钩子" },
@@ -267,38 +278,6 @@ const btnPrimary = `${btnBase} bg-accent text-white hover:bg-accent/90`;
 const btnSecondary = `${btnBase} border border-slate-200 bg-white text-ink hover:bg-shell`;
 const inputCls =
   "w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-ink outline-none transition focus:border-accent focus:ring-1 focus:ring-accent/30";
-
-function getStoredApiKeysHeader(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = localStorage.getItem("ai-novel-settings");
-    if (!raw) return {};
-    const settings = JSON.parse(raw);
-    const keys: Record<string, string> = {};
-    const envKeys = [
-      "GEMINI_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "OPENAI_API_KEY",
-      "SILICONFLOW_API_KEY",
-      "DASHSCOPE_API_KEY",
-      "MOONSHOT_API_KEY",
-      "MINIMAX_API_KEY",
-      "KIMI_CODING_API_KEY",
-      "ZHIPU_API_KEY",
-    ];
-    for (const envKey of envKeys) {
-      const val = settings?.[envKey];
-      if (typeof val === "string" && val.trim()) {
-        keys[envKey] = val.trim();
-      }
-    }
-    return Object.keys(keys).length > 0
-      ? { "X-Api-Keys": JSON.stringify(keys) }
-      : {};
-  } catch {
-    return {};
-  }
-}
 
 async function extractErrorDetail(res: Response): Promise<string> {
   try {
@@ -822,10 +801,16 @@ export function EditorialStudioPanel({
 
   const [subTab, setSubTab] = useState<StudioSubTab>("volume_audit");
 
+  // --- Local d1-2B availability (probed from /api/settings) ---
+  const [d1Enabled, setD1Enabled] = useState<boolean>(false);
+  const [d1StatusChecked, setD1StatusChecked] = useState<boolean>(false);
+  const d1EnabledRef = useRef<boolean>(false);
+  d1EnabledRef.current = d1Enabled;
+
   // --- Sub-tab 1: Volume Health Audit State ---
   const [startChapter, setStartChapter] = useState<string>("1");
   const [endChapter, setEndChapter] = useState<string>("");
-  const [auditUseDecisionGate, setAuditUseDecisionGate] = useState<boolean>(true);
+  const [auditUseDecisionGate, setAuditUseDecisionGate] = useState<boolean>(false);
   const [auditLoading, setAuditLoading] = useState<boolean>(false);
   const [auditRunning, setAuditRunning] = useState<boolean>(false);
   const [auditExists, setAuditExists] = useState<boolean>(false);
@@ -837,7 +822,7 @@ export function EditorialStudioPanel({
   const [reconcileError, setReconcileError] = useState<string | null>(null);
 
   // --- Sub-tab 2: Golden Three Polish Studio State ---
-  const [goldenUseDecisionGate, setGoldenUseDecisionGate] = useState<boolean>(true);
+  const [goldenUseDecisionGate, setGoldenUseDecisionGate] = useState<boolean>(false);
   const [goldenLoading, setGoldenLoading] = useState<boolean>(false);
   const [goldenDiagnosis, setGoldenDiagnosis] = useState<GoldenThreeDiagnosis | null>(null);
   const [goldenError, setGoldenError] = useState<string | null>(null);
@@ -855,6 +840,7 @@ export function EditorialStudioPanel({
 
   // AbortController refs for unmount / novelId switch cleanup
   const activeNovelIdRef = useRef<string>(novelId);
+  const d1ProbeAbortRef = useRef<AbortController | null>(null);
   const auditGetAbortRef = useRef<AbortController | null>(null);
   const auditPostAbortRef = useRef<AbortController | null>(null);
   const goldenGetAbortRef = useRef<AbortController | null>(null);
@@ -862,11 +848,42 @@ export function EditorialStudioPanel({
   const applyPostAbortRef = useRef<AbortController | null>(null);
 
   const abortAllRequests = useCallback(() => {
+    d1ProbeAbortRef.current?.abort();
     auditGetAbortRef.current?.abort();
     auditPostAbortRef.current?.abort();
     goldenGetAbortRef.current?.abort();
     abPostAbortRef.current?.abort();
     applyPostAbortRef.current?.abort();
+  }, []);
+
+  // Probe actual d1-2B configuration status from /api/settings so checkboxes never contradict reality
+  useEffect(() => {
+    d1ProbeAbortRef.current?.abort();
+    const controller = new AbortController();
+    d1ProbeAbortRef.current = controller;
+
+    fetch(`${API_BASE}/api/settings`, {
+      signal: controller.signal,
+      cache: "no-store",
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const enabled = Boolean(data?.config?.novel?.decision_gate?.enabled);
+        setD1Enabled(enabled);
+        setD1StatusChecked(true);
+        setAuditUseDecisionGate(enabled);
+        setGoldenUseDecisionGate(enabled);
+      })
+      .catch((err) => {
+        if (isAbortError(err)) return;
+        setD1Enabled(false);
+        setD1StatusChecked(true);
+      });
+
+    return () => {
+      controller.abort();
+    };
   }, []);
 
   // Reset state & abort in-flight requests when novelId changes or on unmount
@@ -912,6 +929,11 @@ export function EditorialStudioPanel({
       const data: VolumeAuditGetResponse = await res.json();
       setAuditExists(Boolean(data.exists && data.report));
       setAuditReport(data.report ?? null);
+      if (data.report?.d1_audit?.used === true) {
+        setD1Enabled(true);
+      } else if (data.report && data.report.d1_audit?.used === false && !d1EnabledRef.current) {
+        setAuditUseDecisionGate(false);
+      }
       if (data.report?.pacing_curve?.length) {
         setSelectedCurveChapter(data.report.pacing_curve[0].chapter_number);
       } else {
@@ -978,6 +1000,11 @@ export function EditorialStudioPanel({
       const data: VolumeAuditPostResponse = await res.json();
       setAuditReport(data.report);
       setAuditExists(true);
+      if (data.report?.d1_audit?.used === true) {
+        setD1Enabled(true);
+      } else if (data.report?.d1_audit?.used === false) {
+        setAuditUseDecisionGate(false);
+      }
       if (data.report?.pacing_curve?.length) {
         setSelectedCurveChapter(data.report.pacing_curve[0].chapter_number);
       } else {
@@ -1233,29 +1260,29 @@ export function EditorialStudioPanel({
           </div>
 
           {/* Segmented Sub-Tab Switcher */}
-          <div className="inline-flex rounded-2xl border border-slate-200 bg-shell p-1">
+          <div className="inline-flex shrink-0 rounded-2xl border border-slate-200 bg-shell p-1">
             <button
               type="button"
               onClick={() => setSubTab("volume_audit")}
-              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition cursor-pointer ${
+              className={`inline-flex items-center gap-2 whitespace-nowrap rounded-xl px-4 py-2 text-sm font-semibold transition cursor-pointer ${
                 subTab === "volume_audit"
                   ? "bg-white text-ink shadow-sm"
                   : "text-slate-500 hover:text-ink"
               }`}
             >
-              <Activity className="h-4 w-4 text-accent" />
+              <Activity className="h-4 w-4 shrink-0 text-accent" />
               整卷全局体检（128K）
             </button>
             <button
               type="button"
               onClick={() => setSubTab("golden_three")}
-              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition cursor-pointer ${
+              className={`inline-flex items-center gap-2 whitespace-nowrap rounded-xl px-4 py-2 text-sm font-semibold transition cursor-pointer ${
                 subTab === "golden_three"
                   ? "bg-white text-ink shadow-sm"
                   : "text-slate-500 hover:text-ink"
               }`}
             >
-              <Sparkles className="h-4 w-4 text-amber-500" />
+              <Sparkles className="h-4 w-4 shrink-0 text-amber-500" />
               黄金三章精修台
             </button>
           </div>
@@ -1297,15 +1324,25 @@ export function EditorialStudioPanel({
                     placeholder="留空 = 全部"
                   />
                 </div>
-                <label className="col-span-2 flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-shell/60 px-3.5 py-2 text-sm text-ink sm:col-span-1">
-                  <input
-                    type="checkbox"
-                    checked={auditUseDecisionGate}
-                    onChange={(e) => setAuditUseDecisionGate(e.target.checked)}
-                    className="h-4 w-4 accent-accent"
-                  />
-                  <span>启用本地 d1-2B 128K 全卷审查</span>
-                </label>
+                <div className="col-span-2 flex flex-wrap items-center gap-2 sm:col-span-1">
+                  <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-shell/60 px-3.5 py-2 text-sm text-ink">
+                    <input
+                      type="checkbox"
+                      checked={auditUseDecisionGate}
+                      onChange={(e) => setAuditUseDecisionGate(e.target.checked)}
+                      className="h-4 w-4 accent-accent"
+                    />
+                    <span className="whitespace-nowrap">启用本地 d1-2B 128K 全卷审查</span>
+                  </label>
+                  {d1StatusChecked && !d1Enabled && (
+                    <Link
+                      href="/settings"
+                      className="inline-flex items-center whitespace-nowrap text-xs font-semibold text-accent underline-offset-2 hover:underline"
+                    >
+                      前往设置开启 d1-2B
+                    </Link>
+                  )}
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -1535,9 +1572,17 @@ export function EditorialStudioPanel({
                     <Cpu className="h-3.5 w-3.5 text-slate-500" />
                     规则引擎快速体检模式
                   </span>
-                  <span className="text-slate-500">
-                    在「设置 → System One 决策模型」启用并保存本地 d1-2B 后，即可叠加 128K 全卷语义深度审查
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2.5 text-slate-500">
+                    <span>
+                      在「设置 → System One 决策模型」启用并保存本地 d1-2B 后，即可叠加 128K 全卷语义深度审查
+                    </span>
+                    <Link
+                      href="/settings"
+                      className="whitespace-nowrap font-semibold text-accent underline-offset-2 hover:underline"
+                    >
+                      前往设置开启 d1-2B
+                    </Link>
+                  </div>
                 </div>
               )}
 
@@ -1836,7 +1881,7 @@ export function EditorialStudioPanel({
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
-                <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-shell/60 px-3 py-1.5 text-xs font-medium text-ink">
+                <label className="flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-xl border border-slate-200 bg-shell/60 px-3 py-1.5 text-xs font-medium text-ink">
                   <input
                     type="checkbox"
                     checked={goldenUseDecisionGate}
@@ -1845,6 +1890,14 @@ export function EditorialStudioPanel({
                   />
                   启用 d1-2B 文风校准
                 </label>
+                {d1StatusChecked && !d1Enabled && (
+                  <Link
+                    href="/settings"
+                    className="whitespace-nowrap text-xs font-semibold text-accent underline-offset-2 hover:underline"
+                  >
+                    前往设置开启 d1-2B
+                  </Link>
+                )}
                 <button
                   type="button"
                   onClick={() => void fetchGoldenThree(goldenUseDecisionGate)}
@@ -1881,30 +1934,32 @@ export function EditorialStudioPanel({
             <>
               {/* Overview Bar */}
               <div className="rounded-[20px] border border-slate-200 bg-white p-5 space-y-4">
-                <div className="grid grid-cols-1 gap-5 lg:grid-cols-[220px_minmax(0,1fr)] lg:items-center">
-                  {/* Overall Score */}
-                  <div className="flex items-center gap-4 rounded-2xl border border-slate-200 bg-shell/60 p-4">
-                    <ScoreRing score={goldenDiagnosis.overall_score} size={64} />
-                    <div>
-                      <p className="text-xs font-semibold text-slate-500">
-                        黄金三章综合分
-                      </p>
-                      <p className="mt-0.5 text-2xl font-bold text-ink">
-                        {goldenDiagnosis.overall_score.toFixed(1)}
-                        <span className="ml-1 text-xs font-normal text-slate-400">
-                          / 100
-                        </span>
-                      </p>
-                      <p className="mt-0.5 text-xs text-slate-500">
-                        {goldenDiagnosis.chapters_analyzed.length > 0
-                          ? `已分析第 ${goldenDiagnosis.chapters_analyzed.join("、")} 章`
-                          : "暂无前三章正文"}
-                      </p>
+                <div className="space-y-4">
+                  {/* Overall Score Strip */}
+                  <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-shell/60 px-4 py-3.5">
+                    <div className="flex items-center gap-4">
+                      <ScoreRing score={goldenDiagnosis.overall_score} size={58} />
+                      <div className="min-w-0">
+                        <p className="whitespace-nowrap text-xs font-semibold text-slate-500">
+                          黄金三章综合分
+                        </p>
+                        <p className="mt-0.5 whitespace-nowrap text-2xl font-bold tabular-nums text-ink">
+                          {goldenDiagnosis.overall_score.toFixed(1)}
+                          <span className="ml-1 text-xs font-normal text-slate-400">
+                            / 100
+                          </span>
+                        </p>
+                      </div>
                     </div>
+                    <p className="whitespace-nowrap rounded-full border border-slate-200/80 bg-white px-3 py-1 text-xs font-medium text-slate-600">
+                      {goldenDiagnosis.chapters_analyzed.length > 0
+                        ? `已分析第 ${goldenDiagnosis.chapters_analyzed.join("、")} 章`
+                        : "暂无前三章正文"}
+                    </p>
                   </div>
 
                   {/* 5-Dimension Average Bars */}
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
                     {DIMENSION_META.map((dim) => {
                       const val = goldenDiagnosis.dimensions_avg?.[dim.key] ?? 0;
                       const tone = scoreTone(val);
@@ -1913,11 +1968,11 @@ export function EditorialStudioPanel({
                           key={dim.key}
                           className="rounded-xl border border-slate-200 bg-white p-3"
                         >
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="font-semibold text-slate-600">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="whitespace-nowrap font-semibold text-slate-600">
                               {dim.label}
                             </span>
-                            <span className={`font-bold ${tone.text}`}>
+                            <span className={`whitespace-nowrap font-bold tabular-nums ${tone.text}`}>
                               {val.toFixed(1)}
                             </span>
                           </div>
@@ -1946,7 +2001,7 @@ export function EditorialStudioPanel({
                       {goldenDiagnosis.top_priorities.map((item, idx) => (
                         <li key={idx} className="flex items-start gap-2">
                           <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
-                          <span>{item}</span>
+                          <span>{normalizePriorityText(item)}</span>
                         </li>
                       ))}
                     </ul>

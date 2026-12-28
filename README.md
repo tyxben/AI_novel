@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v4.10-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v4.11-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -37,7 +37,12 @@
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
 
-### 双引擎深度审计与安全/稳定性全面加固（v4.10） `NEW`
+### 前端工作台全站视觉与交互精修（v4.11） `NEW`
+- **全屏抽屉 Portal & 创作总览自适应布局（`app-shell.tsx` + 4 个工坊抽屉 + `novel/[id]/page.tsx` + `overview-section.tsx`）** — 全部 4 个侧边抽屉（编剧室 / 广播剧 / 漫剧分镜 / IP 提案 PPT）升级 `createPortal(..., document.body)` 解除 `backdrop-blur` 视口裁切并补齐滚动锁与脏关闭提示；修复「创作总览」完成度 `progress × 100` 偏差与无任务时右栏 340px 空白，数值防折行且风格名全面中文化
+- **沉浸读写、设定集与主编体检精修（`chapters-section.tsx` + `settings-editor-section.tsx` + `asset-bible-panel.tsx` + `editorial-studio-panel.tsx`）** — 统一目录与编辑态字数统计、1280px 编辑工具栏紧凑单行、替换原生 `window.confirm` 为内联保存/放弃确认条并消除双滚动条；世界观与大纲长文本字段全面升级多行 `<textarea>` 且新增 `isDirty` 防后台刷新覆盖；资产圣经区分「定妆照已生成」与「文本锚点锁定」；黄金三章消除单字孤行折行并同步 `d1-2B` 开关状态
+- **编剧对话、反馈改稿、叙事控制与全站路由/效能看板收口（`agent-chat-section.tsx` + `feedback-edit-sections.tsx` + `narrative-control-section.tsx` + `analytics/page.tsx` + `create/projects/prompts/tasks`）** — 修复 Agent Chat 首条消息清零、多轮乐观消息隐藏与中文拼音输入法 `isComposing` 误发；Feedback 改稿接入 `subscribeTaskProgress` 实时流与 `chapter_number` 对齐；叙事控制补全已核销/总计 KPI、分卷章节区间（消除 `第-章`）、单 `<table>` sticky 对齐与弧线智能刻度；`/analytics` 清零 React 重复 key 报错、补齐 X 轴日期刻度与测试数据一键隐藏；打通首页引导模板 → `/create` 参数回填、修复 `/projects` 404 链接、`/video/[id]` & `/ppt/[id]` 按钮与 `/settings` 保留 Moonshot/Zhipu 密钥
+
+### 双引擎深度审计与安全/稳定性全面加固（v4.10）
 - **数据安全与防丢防线（`novel_routes.py` + `file_manager.py` + `unit_of_work.py` + `settings/page.tsx`）** — 修复 Web 设定页保存误删 `outline.template/acts/volumes` 与 `world_setting.factions`（改为完整回传 + 顶层合并 + `FileManager.update_novel_atomic` 并发锁原子落盘）；修复 React 19 StrictMode 下 `/settings` 初次挂载清空 `localStorage` API Key 的 P0 缺陷；新增章节编辑态切章与关闭页面未保存保护
 - **凭据与路径安全沙箱（`settings_routes.py` + `custom_voice_provider.py` + `audio_drama_routes.py` + `audio_drama.py`）** — 自定义克隆 TTS 绑定 `api_key_origin`，更换 `base_url` 自动清空旧密钥并拒绝跨源携带鉴权头，强制 50 MB 体积上限与音频魔数校验；广播剧 `reference_audio` 严格限制于当前小说项目目录内，杜绝越权读取本机文件；Gemini 验 key 改走 `x-goog-api-key` 请求头
 - **任务取消、I2V 预算熔断与叙事债高精度核销（`task_queue/` + `storyboard_renderer.py` + `debt_reconciler.py` + `inline_rewriter.py` + `generation_runner.py`）** — 排队任务 `claim_pending_task` 原子抢占 + 取消 Future + 终态不可覆盖，渲染回调透传 `TaskCancelled`；I2V 去除运行异常隐式二次重提，提交前预占配额/预算并逐镜即时落盘缓存键；词法核销收紧同分句共现、过滤未来态计划词与角色名误触发，自动核销绝不误删 `long_tail_payoff`；划词精修流式中断或超长截断自动拦截采纳，全站补齐「兑现债务 / 影响分析 / 重写受影响章节 / 生成规划」前后端 422 契约对齐

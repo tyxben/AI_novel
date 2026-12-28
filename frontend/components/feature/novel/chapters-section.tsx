@@ -16,6 +16,7 @@ import {
 } from "@/lib/api-client";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { countChapterChars } from "@/lib/labels";
 import {
   Loader2,
   Pencil,
@@ -40,7 +41,8 @@ import {
 } from "lucide-react";
 import {
   btnPrimary,
-  btnSecondary,
+  btnCompactPrimary,
+  btnCompactSecondary,
   inputCls,
   type StudioNavigateTarget,
 } from "./shared-styles";
@@ -318,12 +320,22 @@ export function EditableTitle({
 
   return (
     <span
-      className={`inline-flex items-center gap-1.5 text-ink cursor-pointer hover:text-accent transition ${className}`}
+      role="button"
+      tabIndex={0}
+      aria-label="编辑章节标题"
+      className={`inline-flex items-center gap-1.5 text-ink cursor-pointer hover:text-accent transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 rounded-md ${className}`}
       onClick={(e) => {
         e.stopPropagation();
         setEditing(true);
       }}
-      title="点击编辑章节标题"
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          e.stopPropagation();
+          setEditing(true);
+        }
+      }}
+      title="点击或按回车编辑章节标题"
     >
       <span>{chapter.title || `第 ${chapter.chapter_number} 章`}</span>
       <Pencil className="h-3.5 w-3.5 shrink-0 text-slate-300" />
@@ -362,13 +374,55 @@ export function ChaptersSection({
     return chapters[0]?.chapter_number ?? null;
   });
 
-  // Sync external navigation jump requests (e.g. from OverviewSection)
+  // Directory search & filter state
+  const [searchQuery, setSearchQuery] = useState("");
+  const [filterStatus, setFilterStatus] = useState<FilterStatus>("all");
+  const [fontSize, setFontSize] = useState<ReaderFontSize>("md");
+  const [isDirtyEdit, setIsDirtyEdit] = useState(false);
+  const [pendingSwitchChapter, setPendingSwitchChapter] = useState<number | null>(null);
+  const [loadedWordCounts, setLoadedWordCounts] = useState<Record<number, number>>({});
+  const isDirtyEditRef = useRef(false);
+  isDirtyEditRef.current = isDirtyEdit;
+  const lastHandledJumpRef = useRef<{ chapterNum: number | null | undefined; nonce: number | undefined }>({
+    chapterNum: initialChapterNum,
+    nonce: initialChapterNonce,
+  });
+
+  // Reset cached char counts & pending switch when switching novels
   useEffect(() => {
+    setLoadedWordCounts({});
+    setPendingSwitchChapter(null);
+  }, [novelId]);
+
+  // Clear pending switch banner if draft is no longer dirty
+  useEffect(() => {
+    if (!isDirtyEdit) {
+      setPendingSwitchChapter(null);
+    }
+  }, [isDirtyEdit]);
+
+  // Sync external navigation jump requests (e.g. from OverviewSection), guarding dirty edits
+  useEffect(() => {
+    const prev = lastHandledJumpRef.current;
+    if (prev.chapterNum === initialChapterNum && prev.nonce === initialChapterNonce) {
+      return;
+    }
+    lastHandledJumpRef.current = { chapterNum: initialChapterNum, nonce: initialChapterNonce };
     if (
       initialChapterNum != null &&
       chapters.some((ch) => ch.chapter_number === initialChapterNum)
     ) {
-      setSelectedChapterNum(initialChapterNum);
+      if (isDirtyEditRef.current) {
+        setSelectedChapterNum((curr) => {
+          if (curr !== initialChapterNum) {
+            setPendingSwitchChapter(initialChapterNum);
+          }
+          return curr;
+        });
+      } else {
+        setPendingSwitchChapter(null);
+        setSelectedChapterNum(initialChapterNum);
+      }
     }
   }, [initialChapterNum, initialChapterNonce, chapters]);
 
@@ -386,11 +440,12 @@ export function ChaptersSection({
     });
   }, [chapters]);
 
-  // Directory search & filter state
-  const [searchQuery, setSearchQuery] = useState("");
-  const [filterStatus, setFilterStatus] = useState<FilterStatus>("all");
-  const [fontSize, setFontSize] = useState<ReaderFontSize>("md");
-  const [isDirtyEdit, setIsDirtyEdit] = useState(false);
+  const handleLoadedWordCount = useCallback((chNum: number, count: number) => {
+    setLoadedWordCounts((prev) => {
+      if (prev[chNum] === count) return prev;
+      return { ...prev, [chNum]: count };
+    });
+  }, []);
 
   // Collapsible batch publish controls
   const [showBatchPublish, setShowBatchPublish] = useState(false);
@@ -436,19 +491,28 @@ export function ChaptersSection({
 
   const handleRequestSelectChapter = useCallback(
     (nextChapterNum: number) => {
-      if (nextChapterNum === selectedChapter?.chapter_number) return;
-      if (
-        isDirtyEdit &&
-        !window.confirm(
-          "当前章节有未保存修改，切换章节将丢失未保存内容，确定切换？"
-        )
-      ) {
+      if (nextChapterNum === selectedChapter?.chapter_number) {
+        setPendingSwitchChapter(null);
         return;
       }
+      if (isDirtyEdit) {
+        setPendingSwitchChapter(nextChapterNum);
+        return;
+      }
+      setPendingSwitchChapter(null);
       setSelectedChapterNum(nextChapterNum);
     },
     [isDirtyEdit, selectedChapter?.chapter_number]
   );
+
+  const handleConfirmSwitchChapter = useCallback((nextChapterNum: number) => {
+    setPendingSwitchChapter(null);
+    setSelectedChapterNum(nextChapterNum);
+  }, []);
+
+  const handleCancelSwitchChapter = useCallback(() => {
+    setPendingSwitchChapter(null);
+  }, []);
 
   const handleTogglePublish = (ch: any) => {
     publishMut.mutate({
@@ -525,6 +589,7 @@ export function ChaptersSection({
               <button
                 type="button"
                 onClick={() => setShowBatchPublish(false)}
+                aria-label="关闭批量发布"
                 className="text-slate-400 hover:text-slate-600"
               >
                 <X className="h-3.5 w-3.5" />
@@ -657,10 +722,12 @@ export function ChaptersSection({
                       {ch.title || `第 ${ch.chapter_number} 章`}
                     </p>
                     <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-400">
-                      <span>
-                        {ch.word_count != null
-                          ? `${Number(ch.word_count).toLocaleString()} 字`
-                          : "待统计"}
+                      <span className="tabular-nums">
+                        {loadedWordCounts[ch.chapter_number] != null
+                          ? `${loadedWordCounts[ch.chapter_number].toLocaleString()} 字`
+                          : ch.word_count != null
+                            ? `${Number(ch.word_count).toLocaleString()} 字`
+                            : "待统计"}
                       </span>
                       <span
                         className="inline-flex items-center gap-1"
@@ -695,12 +762,21 @@ export function ChaptersSection({
           onChangeFontSize={setFontSize}
           onTogglePublish={() => handleTogglePublish(selectedChapter)}
           isPublishing={publishMut.isPending}
+          publishError={
+            publishMut.isError
+              ? ((publishMut.error as Error)?.message ?? "发布状态更新失败")
+              : null
+          }
           onOpenAudioDrama={onOpenAudioDrama}
           onOpenStoryboard={onOpenStoryboard}
           prevChapter={prevChapter}
           nextChapter={nextChapter}
           onSelectChapter={handleRequestSelectChapter}
           onDirtyChange={setIsDirtyEdit}
+          onLoadedWordCount={handleLoadedWordCount}
+          pendingSwitchChapter={pendingSwitchChapter}
+          onConfirmSwitch={handleConfirmSwitchChapter}
+          onCancelSwitch={handleCancelSwitchChapter}
         />
       )}
     </div>
@@ -717,12 +793,17 @@ export function ChapterEditor({
   onChangeFontSize,
   onTogglePublish,
   isPublishing = false,
+  publishError = null,
   onOpenAudioDrama,
   onOpenStoryboard,
   prevChapter,
   nextChapter,
   onSelectChapter,
   onDirtyChange,
+  onLoadedWordCount,
+  pendingSwitchChapter = null,
+  onConfirmSwitch,
+  onCancelSwitch,
 }: {
   novelId: string;
   chapterNum: number;
@@ -732,14 +813,22 @@ export function ChapterEditor({
   onChangeFontSize?: (size: ReaderFontSize) => void;
   onTogglePublish?: () => void;
   isPublishing?: boolean;
+  publishError?: string | null;
   onOpenAudioDrama?: (chapterNum: number, title?: string) => void;
   onOpenStoryboard?: (chapterNum: number, title?: string) => void;
   prevChapter?: any | null;
   nextChapter?: any | null;
   onSelectChapter?: (chapterNum: number) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onLoadedWordCount?: (chapterNum: number, count: number) => void;
+  pendingSwitchChapter?: number | null;
+  onConfirmSwitch?: (chapterNum: number) => void;
+  onCancelSwitch?: () => void;
 }) {
-  const { data, isLoading, isError, error } = useChapter(novelId, chapterNum);
+  const { data, isLoading, isError, error, refetch, isFetching } = useChapter(
+    novelId,
+    chapterNum
+  );
   const saveMut = useSaveChapter(novelId);
   const proofreadMut = useProofreadChapter(novelId);
   const applyFixesMut = useApplyFixes(novelId);
@@ -836,10 +925,13 @@ export function ChapterEditor({
   }, [chapterNum]);
 
   useEffect(() => {
-    if (data?.text && !editing) {
-      setEditText(data.text);
+    if (data?.text != null) {
+      onLoadedWordCount?.(chapterNum, countChapterChars(data.text));
+      if (!editing) {
+        setEditText(data.text);
+      }
     }
-  }, [data?.text, editing]);
+  }, [data?.text, editing, chapterNum, onLoadedWordCount]);
 
   const isDirtyEdit = Boolean(editing && data && editText !== data.text);
 
@@ -877,12 +969,38 @@ export function ChapterEditor({
       {
         onSuccess: () => {
           clearChapterUndoHistory(targetChapterNum);
+          onLoadedWordCount?.(targetChapterNum, countChapterChars(editText));
           if (chapterNumRef.current === targetChapterNum) {
             setEditing(false);
           }
         },
       }
     );
+  };
+
+  const handleSaveAndSwitch = async () => {
+    if (pendingSwitchChapter == null) return;
+    const targetChapterNum = chapterNum;
+    const nextChapterNum = pendingSwitchChapter;
+    try {
+      await saveMut.mutateAsync({ chapterNum: targetChapterNum, text: editText });
+      clearChapterUndoHistory(targetChapterNum);
+      onLoadedWordCount?.(targetChapterNum, countChapterChars(editText));
+      if (chapterNumRef.current === targetChapterNum) {
+        setEditing(false);
+      }
+      onConfirmSwitch?.(nextChapterNum);
+    } catch {
+      // Save error is displayed inline via saveMut.isError
+    }
+  };
+
+  const handleDiscardAndSwitch = () => {
+    if (pendingSwitchChapter == null) return;
+    const nextChapterNum = pendingSwitchChapter;
+    setEditing(false);
+    setEditText(data?.text ?? "");
+    onConfirmSwitch?.(nextChapterNum);
   };
 
   const handleProofread = () => {
@@ -931,10 +1049,11 @@ export function ChapterEditor({
   };
 
   const resolvedTitle = chapterMeta?.title || `第 ${chapterNum} 章`;
-  const resolvedWordCount =
-    (editing ? editText.replace(/\s+/g, "").length : null) ??
-    chapterMeta?.word_count ??
-    (data?.text ? data.text.replace(/\s+/g, "").length : 0);
+  const resolvedWordCount = editing
+    ? countChapterChars(editText)
+    : data?.text != null
+      ? countChapterChars(data.text)
+      : Number(chapterMeta?.word_count ?? 0);
 
   const paragraphItems = useMemo(
     () => extractParagraphsWithRanges(data?.text ?? ""),
@@ -1299,11 +1418,11 @@ export function ChapterEditor({
         </div>
 
         {/* Direct Action Toolbar for THIS chapter */}
-        <div className="mt-3.5 flex flex-wrap items-center gap-2">
+        <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
           {!editing ? (
             <button
               type="button"
-              className={btnPrimary + " py-2 px-3.5 text-xs"}
+              className={btnCompactPrimary}
               onClick={handleStartEdit}
               disabled={!data?.text}
             >
@@ -1314,7 +1433,7 @@ export function ChapterEditor({
             <>
               <button
                 type="button"
-                className={btnPrimary + " py-2 px-3.5 text-xs"}
+                className={btnCompactPrimary}
                 onClick={handleSave}
                 disabled={saveMut.isPending}
               >
@@ -1327,7 +1446,7 @@ export function ChapterEditor({
               </button>
               <button
                 type="button"
-                className={btnSecondary + " py-2 px-3.5 text-xs"}
+                className={btnCompactSecondary}
                 onClick={() => {
                   setEditing(false);
                   setEditText(data?.text ?? "");
@@ -1340,7 +1459,7 @@ export function ChapterEditor({
 
           <button
             type="button"
-            className={btnSecondary + " py-2 px-3.5 text-xs"}
+            className={btnCompactSecondary}
             onClick={handleProofread}
             disabled={proofreadMut.isPending || !data?.text}
           >
@@ -1355,7 +1474,7 @@ export function ChapterEditor({
           {undoHistory.length > 0 && (
             <button
               type="button"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
               onClick={handleUndoInlineRewrite}
               disabled={saveMut.isPending || isDirtyEdit}
               title={
@@ -1378,7 +1497,7 @@ export function ChapterEditor({
               type="button"
               title="打开本章多角色广播剧工坊"
               onClick={() => onOpenAudioDrama(chapterNum, resolvedTitle)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100"
             >
               <Headphones className="h-3.5 w-3.5" />
               广播剧
@@ -1390,7 +1509,7 @@ export function ChapterEditor({
               type="button"
               title="打开本章推文漫剧分镜台"
               onClick={() => onOpenStoryboard(chapterNum, resolvedTitle)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100"
             >
               <Clapperboard className="h-3.5 w-3.5" />
               漫剧分镜
@@ -1402,7 +1521,7 @@ export function ChapterEditor({
               type="button"
               disabled={isPublishing}
               onClick={onTogglePublish}
-              className={`ml-auto inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+              className={`ml-auto inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
                 chapterMeta.published
                   ? "border-slate-200 bg-white text-slate-600 hover:bg-shell"
                   : "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
@@ -1423,7 +1542,7 @@ export function ChapterEditor({
           )}
         </div>
 
-        {/* Save / Proofread Feedback Banners */}
+        {/* Save / Proofread / Publish Feedback Banners */}
         {saveMut.isSuccess && (
           <p className="mt-2.5 text-xs text-emerald-600">
             已保存修改（{(saveMut.data as any)?.char_count} 字，原{" "}
@@ -1438,6 +1557,16 @@ export function ChapterEditor({
         {proofreadMut.isSuccess && issues.length === 0 && (
           <p className="mt-2.5 text-xs text-emerald-600">
             AI 校对完成，未发现明显错漏问题。
+          </p>
+        )}
+        {proofreadMut.isError && (
+          <p className="mt-2.5 text-xs text-rose-600">
+            AI 校对失败：{(proofreadMut.error as Error)?.message ?? "请稍后重试"}
+          </p>
+        )}
+        {publishError && (
+          <p className="mt-2.5 text-xs text-rose-600">
+            发布状态更新失败：{publishError}
           </p>
         )}
         {rewriteToast && (
@@ -1457,6 +1586,50 @@ export function ChapterEditor({
           </div>
         )}
       </div>
+
+      {/* Inline Unsaved Chapter-Switch Confirmation Bar */}
+      {pendingSwitchChapter !== null && isDirtyEdit && (
+        <div
+          role="alert"
+          className="mx-5 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 md:mx-7"
+        >
+          <span className="inline-flex items-center gap-2 font-medium">
+            <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
+            当前章节有未保存修改，确定切换到第 {pendingSwitchChapter} 章？
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={saveMut.isPending}
+              onClick={() => void handleSaveAndSwitch()}
+              className={btnCompactPrimary}
+            >
+              {saveMut.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              保存并切换
+            </button>
+            <button
+              type="button"
+              disabled={saveMut.isPending}
+              onClick={handleDiscardAndSwitch}
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
+            >
+              放弃修改并切换
+            </button>
+            <button
+              type="button"
+              disabled={saveMut.isPending}
+              onClick={() => onCancelSwitch?.()}
+              className={btnCompactSecondary}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Inline AI Proofreading Panel */}
       {issues.length > 0 && (
@@ -1527,7 +1700,7 @@ export function ChapterEditor({
           <div className="mt-3 flex items-center gap-3">
             <button
               type="button"
-              className={btnPrimary + " py-2 px-3.5 text-xs"}
+              className={btnCompactPrimary}
               onClick={handleApplyFixes}
               disabled={selectedIssues.size === 0 || applyFixesMut.isPending}
             >
@@ -1550,7 +1723,11 @@ export function ChapterEditor({
       {/* Main Content Area: Immersive Chinese Reader or Inline Editor */}
       <div
         ref={readerScrollRef}
-        className="min-h-[52vh] max-h-[72vh] flex-1 overflow-y-auto px-5 py-6 md:px-9"
+        className={
+          editing
+            ? "flex-1 px-5 py-6 md:px-9"
+            : "min-h-[52vh] max-h-[72vh] flex-1 overflow-y-auto px-5 py-6 md:px-9"
+        }
       >
         {isLoading && (
           <div className="flex items-center justify-center py-20 text-sm text-slate-400">
@@ -1560,23 +1737,36 @@ export function ChapterEditor({
         )}
 
         {isError && (
-          <div className="mx-auto max-w-[74ch] rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
-            加载失败：{(error as Error)?.message ?? "未知错误"}
+          <div className="mx-auto flex max-w-[74ch] flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
+            <span>加载失败：{(error as Error)?.message ?? "未知错误"}</span>
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              disabled={isFetching}
+              className={btnCompactSecondary}
+            >
+              {isFetching ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RotateCw className="h-3.5 w-3.5" />
+              )}
+              重试
+            </button>
           </div>
         )}
 
         {!isLoading && !isError && data?.text && (
           <div className="mx-auto max-w-[74ch] space-y-4">
             {/* Subtle Inline Rewrite Helper Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200/80 bg-shell/60 px-3.5 py-2 text-xs text-slate-600">
-              <span>
+            <div className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-shell/60 px-3.5 py-2 text-xs text-slate-600">
+              <span className="min-w-0 leading-5">
                 ✨ 鼠标划选任意段落，即可唤出 AI 局部精修（去 AI 味 / 扩写画面 / 加强冲突 / 改为对话）
               </span>
               <button
                 type="button"
                 onClick={handleSelectFirstParagraph}
                 disabled={rewriteStatus === "streaming"}
-                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-accent/25 bg-white px-2.5 py-1 text-xs font-semibold text-accent transition hover:bg-accent/5 disabled:opacity-50"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-accent/25 bg-white px-2.5 py-1 text-xs font-semibold text-accent transition hover:bg-accent/5 disabled:opacity-50"
               >
                 <Wand2 className="h-3 w-3" />
                 精修当前首段
@@ -1805,7 +1995,7 @@ export function ChapterEditor({
                               rewriteTarget
                             )
                           }
-                          className={btnSecondary + " py-1.5 px-3 text-xs"}
+                          className={btnCompactSecondary}
                         >
                           <RotateCw className="h-3.5 w-3.5" />
                           重试
@@ -1814,7 +2004,7 @@ export function ChapterEditor({
                       <button
                         type="button"
                         onClick={handleCancelRewrite}
-                        className={btnSecondary + " py-1.5 px-3 text-xs"}
+                        className={btnCompactSecondary}
                       >
                         取消
                       </button>
@@ -1913,7 +2103,7 @@ export function ChapterEditor({
                             ? "本次生成触发最大长度截断，已禁止一键替换"
                             : undefined
                         }
-                        className={btnPrimary + " py-2 px-4 text-xs disabled:cursor-not-allowed"}
+                        className={btnCompactPrimary + " disabled:cursor-not-allowed"}
                       >
                         {saveMut.isPending ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1934,7 +2124,7 @@ export function ChapterEditor({
                             )
                           }
                           disabled={saveMut.isPending}
-                          className={btnSecondary + " py-2 px-3.5 text-xs"}
+                          className={btnCompactSecondary}
                         >
                           <RotateCw className="h-3.5 w-3.5" />
                           换一版
@@ -1945,7 +2135,7 @@ export function ChapterEditor({
                         type="button"
                         onClick={handleCancelRewrite}
                         disabled={saveMut.isPending}
-                        className={btnSecondary + " py-2 px-3.5 text-xs"}
+                        className={btnCompactSecondary}
                       >
                         取消
                       </button>
@@ -1959,13 +2149,13 @@ export function ChapterEditor({
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs text-slate-400">
                   <span>正在编辑第 {chapterNum} 章正文</span>
-                  <span>
-                    当前 {editText.replace(/\s+/g, "").length.toLocaleString()} 字
+                  <span className="tabular-nums">
+                    当前 {countChapterChars(editText).toLocaleString()} 字
                   </span>
                 </div>
                 <textarea
                   ref={textareaRef}
-                  className={`min-h-[54vh] w-full resize-y rounded-2xl border border-slate-200 bg-shell/30 p-5 text-slate-800 outline-none transition focus:border-accent focus:bg-white ${FONT_SIZE_CLASSES[fontSize]}`}
+                  className={`h-[58vh] min-h-[360px] w-full resize-y rounded-2xl border border-slate-200 bg-shell/30 p-5 text-slate-800 outline-none transition focus:border-accent focus:bg-white ${FONT_SIZE_CLASSES[fontSize]}`}
                   value={editText}
                   onChange={(e) => setEditText(e.target.value)}
                   onSelect={handleTextareaSelect}

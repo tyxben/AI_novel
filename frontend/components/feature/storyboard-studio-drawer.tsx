@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Clapperboard,
   Sparkles,
@@ -31,10 +32,8 @@ import {
   Palette,
   Zap,
 } from "lucide-react";
+import { API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
 import { subscribeTaskProgress } from "@/lib/use-task-stream";
-
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 export interface StoryboardStudioDrawerProps {
   novelId: string;
@@ -391,34 +390,6 @@ function formatFileSize(bytes?: number): string {
 
 const SHOT_COUNT_OPTIONS = [6, 8, 10, 12] as const;
 
-function getStoredApiKeysHeader(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = localStorage.getItem("ai-novel-settings");
-    if (!raw) return {};
-    const settings = JSON.parse(raw);
-    const keys: Record<string, string> = {};
-    const envKeys = [
-      "GEMINI_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "OPENAI_API_KEY",
-      "SILICONFLOW_API_KEY",
-      "DASHSCOPE_API_KEY",
-      "MINIMAX_API_KEY",
-      "KIMI_CODING_API_KEY",
-    ];
-    for (const envKey of envKeys) {
-      const val = settings?.[envKey];
-      if (val) keys[envKey] = val;
-    }
-    return Object.keys(keys).length > 0
-      ? { "x-api-keys": JSON.stringify(keys) }
-      : {};
-  } catch {
-    return {};
-  }
-}
-
 async function extractErrorDetail(res: Response): Promise<string> {
   try {
     const body = await res.json();
@@ -559,6 +530,8 @@ export function StoryboardStudioDrawer({
   open,
   onClose,
 }: StoryboardStudioDrawerProps) {
+  const [mounted, setMounted] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
   const [storyboard, setStoryboard] = useState<StoryboardData | null>(null);
   const [shotCount, setShotCount] = useState<number>(8);
   const [artStyle, setArtStyle] = useState<string>("国风仙侠电影感");
@@ -620,11 +593,34 @@ export function StoryboardStudioDrawer({
   const regenAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const promoteAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const onCloseRef = useRef(onClose);
+  const dirtyRef = useRef(dirty);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
+
+  useEffect(() => {
+    dirtyRef.current = dirty;
+    if (!dirty) {
+      setConfirmClose(false);
+    }
+  }, [dirty]);
+
+  const requestClose = useCallback(() => {
+    if (dirtyRef.current) {
+      setConfirmClose(true);
+      return;
+    }
+    setConfirmClose(false);
+    onCloseRef.current();
+  }, []);
+
+  const handleForceClose = useCallback(() => {
+    setConfirmClose(false);
+    setDirty(false);
+    onCloseRef.current();
+  }, []);
 
   const safeId = useMemo(() => encodeURIComponent(novelId), [novelId]);
   const basePath = useMemo(
@@ -668,6 +664,7 @@ export function StoryboardStudioDrawer({
   }, [stopAutoProducePolling, stopRenderTracking]);
 
   useEffect(() => {
+    setMounted(true);
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -790,18 +787,19 @@ export function StoryboardStudioDrawer({
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current();
+      if (e.key === "Escape") requestClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open]);
+  }, [open, requestClose]);
 
   // Chapter switch / open data loading (only depends on open & basePath)
   useEffect(() => {
     abortAllPending();
+    setConfirmClose(false);
     setStoryboard(null);
     setVideoUrl(null);
     setSubtitleUrl(null);
@@ -1577,7 +1575,7 @@ export function StoryboardStudioDrawer({
     setDirty(true);
   };
 
-  if (!open) return null;
+  if (!open || !mounted || typeof document === "undefined") return null;
 
   const shots = storyboard?.shots ?? [];
   const characterAnchors = normalizeCharacterAnchors(
@@ -1614,13 +1612,13 @@ export function StoryboardStudioDrawer({
   const activeUnitCost = activeVideoBackendMeta?.unit_cost_usd ?? 0.14;
   const estAiVideoUsd = newPaidShots * activeUnitCost;
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/30 backdrop-blur-[1px]"
       role="dialog"
       aria-modal="true"
       aria-label="推文漫剧交互式分镜台"
-      onClick={onClose}
+      onClick={requestClose}
     >
       <div
         className="flex h-full w-full max-w-4xl flex-col bg-white shadow-2xl"
@@ -1662,19 +1660,50 @@ export function StoryboardStudioDrawer({
               disabled={loading || generating || saving || rendering || autoProducing}
               className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink disabled:opacity-50"
               title="重新加载分镜表"
+              aria-label="重新加载分镜表"
             >
               <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={requestClose}
               className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink"
               title="关闭"
+              aria-label="关闭漫剧分镜台"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
+
+        {/* Inline Unsaved-Changes Close Confirmation Bar */}
+        {confirmClose && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-6 py-2.5 text-xs text-amber-900"
+          >
+            <div className="flex items-center gap-2 font-medium">
+              <AlertCircle className="h-4 w-4 shrink-0 text-amber-700" />
+              <span>有未保存的分镜改动，确认放弃并关闭？</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleForceClose}
+                className="rounded-lg border border-rose-200 bg-white px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+              >
+                放弃并关闭
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClose(false)}
+                className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700"
+              >
+                继续编辑
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Sticky Top Toolbar */}
         <div className="border-b border-slate-200 bg-paper/50 px-6 py-3.5">
@@ -2233,11 +2262,7 @@ export function StoryboardStudioDrawer({
                 尚未生成第 {chapterNum} 章推文漫剧分镜表
               </h3>
               <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-slate-500">
-                点击「一键提取漫剧分镜」，系统将自动提取{" "}
-                <code className="rounded bg-white px-1 py-0.5 text-[11px] ring-1 ring-slate-200">
-                  novel.json
-                </code>{" "}
-                角色定妆外貌锚点（确保跨镜头不换脸），并按镜头动态复杂度智能分配「免费静态图 Ken Burns」或「AI 动态视频」。
+                点击「一键提取漫剧分镜」，系统将自动提取当前小说设定中的角色定妆外貌锚点（确保跨镜头不换脸），并按镜头动态复杂度智能分配「免费静态图 Ken Burns」或「AI 动态视频」。
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                 <button
@@ -2303,8 +2328,7 @@ export function StoryboardStudioDrawer({
               </div>
 
               <p className="mt-1 text-[11px] text-slate-500">
-                自动从 <code className="rounded bg-shell px-1 py-0.5">novel.json</code>{" "}
-                提取角色外貌定妆锚点，在每镜重绘与视频合成中统一注入，避免跨镜头人物换脸。
+                自动从当前小说设定中提取角色外貌定妆锚点，在每镜重绘与视频合成中统一注入，避免跨镜头人物换脸。
               </p>
 
               {characterAnchors.length === 0 ? (
@@ -2743,6 +2767,7 @@ export function StoryboardStudioDrawer({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

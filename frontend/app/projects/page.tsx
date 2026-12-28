@@ -15,6 +15,10 @@ import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { useTasks } from "@/lib/hooks";
+import {
+  extractProjectIdFromTask,
+  formatTaskTypeLabel,
+} from "@/lib/labels";
 import type { TaskDetail } from "@/lib/types";
 
 /* ------------------------------------------------------------------ */
@@ -30,10 +34,19 @@ type ProjectKind = "all" | "novel" | "video" | "ppt";
 const KIND_MAP: Record<string, ProjectKind> = {
   novel_create: "novel",
   novel_generate: "novel",
+  novel_plan: "novel",
+  novel_plan_chapters: "novel",
   novel_polish: "novel",
   novel_feedback: "novel",
+  novel_edit: "novel",
+  novel_agent_chat: "novel",
+  novel_resize: "novel",
+  novel_rewrite_affected: "novel",
+  audio_drama_batch: "novel",
   video_generate: "video",
   director_generate: "video",
+  storyboard_render: "video",
+  storyboard_auto_produce: "video",
   ppt_generate: "ppt",
   ppt_outline: "ppt",
   ppt_continue: "ppt",
@@ -64,12 +77,28 @@ const KIND_COLORS: Record<string, string> = {
 /* ------------------------------------------------------------------ */
 
 function getKind(taskType: string): ProjectKind {
-  return KIND_MAP[taskType] ?? "novel";
+  if (KIND_MAP[taskType]) return KIND_MAP[taskType];
+  if (taskType.startsWith("ppt_")) return "ppt";
+  if (
+    taskType.startsWith("video_") ||
+    taskType.startsWith("director_") ||
+    taskType.startsWith("storyboard_")
+  ) {
+    return "video";
+  }
+  return "novel";
 }
 
 function getRoute(task: TaskDetail): string {
   const kind = getKind(task.task_type);
-  return `/${kind}/${task.task_id}`;
+  if (kind === "video") {
+    return `/video/${encodeURIComponent(task.task_id)}`;
+  }
+  const projectId = extractProjectIdFromTask(task);
+  if (projectId) {
+    return `/${kind}/${encodeURIComponent(projectId)}`;
+  }
+  return "/tasks";
 }
 
 function getTitle(task: TaskDetail): string {
@@ -98,23 +127,6 @@ function getTitle(task: TaskDetail): string {
     return `项目 ${(p.project_id as string).slice(0, 8)}`;
   }
   return `任务 ${task.task_id.slice(0, 8)}`;
-}
-
-function getTaskTypeLabel(type: string): string {
-  const labels: Record<string, string> = {
-    novel_create: "创建小说",
-    novel_generate: "生成章节",
-    novel_polish: "润色修改",
-    novel_feedback: "反馈重写",
-    video_generate: "生成视频",
-    director_generate: "导演模式",
-    ppt_generate: "一键生成",
-    ppt_outline: "大纲生成",
-    ppt_continue: "继续生成",
-    ppt_render_html: "HTML 渲染",
-    ppt_export: "PPTX 导出",
-  };
-  return labels[type] ?? type;
 }
 
 function formatTime(iso: string | null | undefined): string {
@@ -179,6 +191,7 @@ export default function ProjectsPage() {
         description="统一管理所有小说、视频和 PPT 项目，快速查看状态和进度。"
         action={
           <button
+            type="button"
             onClick={() => refetch()}
             className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-shell"
           >
@@ -236,6 +249,7 @@ export default function ProjectsPage() {
             ).map((opt) => (
               <button
                 key={opt.value}
+                type="button"
                 onClick={() => setKindFilter(opt.value)}
                 className={`rounded-full px-3 py-1.5 text-xs font-medium transition ${
                   kindFilter === opt.value
@@ -266,7 +280,7 @@ export default function ProjectsPage() {
               <p className="font-medium">无法连接到后端服务</p>
               <p className="mt-1 text-rose-600">{error}</p>
               <p className="mt-2 text-xs text-rose-500">
-                请确认任务队列服务已启动 (python -m src.task_queue.server)
+                请确认后端服务已启动（./start.sh 或 python -m src.api.app）
               </p>
             </div>
           </Panel>
@@ -296,6 +310,7 @@ export default function ProjectsPage() {
               return (
                 <button
                   key={task.task_id}
+                  type="button"
                   onClick={() => router.push(getRoute(task))}
                   className="block w-full rounded-[22px] border border-slate-200 bg-white p-4 text-left transition hover:border-accent/30 hover:bg-shell"
                 >
@@ -315,7 +330,7 @@ export default function ProjectsPage() {
                           {KIND_LABELS[kind] ?? kind}
                         </span>
                         <span className="inline-flex rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-                          {getTaskTypeLabel(task.task_type)}
+                          {formatTaskTypeLabel(task.task_type)}
                         </span>
                         {task.progress_msg && (
                           <span className="text-xs text-slate-500">

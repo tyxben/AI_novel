@@ -178,6 +178,10 @@ function getStoredApiKeys(): string {
       "MINIMAX_API_KEY",
       "KIMI_CODING_API_KEY",
       "ZHIPU_API_KEY",
+      "KLING_API_KEY",
+      "JIMENG_API_KEY",
+      "SEEDANCE_API_KEY",
+      "TOGETHER_API_KEY",
     ];
     for (const envKey of envKeys) {
       const val = settings?.[envKey];

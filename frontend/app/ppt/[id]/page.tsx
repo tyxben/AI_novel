@@ -29,38 +29,9 @@ import {
 import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
+import { formatTaskStatusLabel } from "@/lib/labels";
 import { usePPT, useTask, useContinuePPT, useRenderPPT, useExportPPT } from "@/lib/hooks";
-
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
-
-function getStoredApiKeysHeader(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = localStorage.getItem("ai-novel-settings");
-    if (!raw) return {};
-    const settings = JSON.parse(raw);
-    const keys: Record<string, string> = {};
-    const envKeys = [
-      "GEMINI_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "OPENAI_API_KEY",
-      "SILICONFLOW_API_KEY",
-      "DASHSCOPE_API_KEY",
-      "MINIMAX_API_KEY",
-      "KIMI_CODING_API_KEY",
-    ];
-    for (const envKey of envKeys) {
-      const val = settings?.[envKey];
-      if (val) keys[envKey] = val;
-    }
-    return Object.keys(keys).length > 0
-      ? { "x-api-keys": JSON.stringify(keys) }
-      : {};
-  } catch {
-    return {};
-  }
-}
 
 /* ------------------------------------------------------------------ */
 /*  Local types                                                       */
@@ -573,14 +544,24 @@ export default function PptDetailPage({
     ppt.source === "novel_ip_deck" ||
     Boolean(ppt.novel_id);
   const hasHtml = !!ppt.output_html;
+  const htmlPreviewUrl = ppt.output_html
+    ? /^https?:\/\//i.test(ppt.output_html)
+      ? ppt.output_html
+      : ppt.output_html.startsWith("/api/")
+        ? `${API_BASE}${ppt.output_html}`
+        : `${API_BASE}/api/ppt/${encodeURIComponent(id)}/preview`
+    : `${API_BASE}/api/ppt/${encodeURIComponent(id)}/preview`;
   const hasPptx = Boolean(ppt.pptx_url || ppt.output_pptx);
   const rawPptxUrl =
     ppt.pptx_url || `/api/ppt/${encodeURIComponent(id)}/download`;
   const downloadPptxUrl = /^https?:\/\//i.test(rawPptxUrl)
     ? rawPptxUrl
     : `${API_BASE}${rawPptxUrl}`;
+  const localizedStatus = formatTaskStatusLabel(
+    ppt.status === "unknown" ? "draft" : ppt.status
+  );
   const headerDescription = [
-    `状态: ${ppt.status}`,
+    `状态: ${localizedStatus}`,
     totalPages > 0 ? `${totalPages} 页` : null,
     (ppt.visual_assets_count ?? 0) > 0
       ? `已嵌入 ${ppt.visual_assets_count} 张原画剧照`
@@ -629,6 +610,7 @@ export default function PptDetailPage({
               {qcLoading ? "正在质检..." : "✨ d1-2B 排版质检"}
             </button>
             <button
+              type="button"
               onClick={() => refetch()}
               className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-shell"
             >
@@ -674,6 +656,7 @@ export default function PptDetailPage({
                 onClick={() => setQcPanelOpen(false)}
                 className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink"
                 title="关闭质检报告"
+                aria-label="关闭质检报告"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -869,7 +852,7 @@ export default function PptDetailPage({
                   ? "大纲已就绪，可编辑后生成完整 PPT"
                   : ppt.status === "completed"
                     ? "生成完成"
-                    : ppt.status}
+                    : localizedStatus}
               </span>
               {(ppt.visual_assets_count ?? 0) > 0 && (
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700 ring-1 ring-indigo-200">
@@ -884,6 +867,7 @@ export default function PptDetailPage({
               {isOutlineReady && !isEditing && (
                 <>
                   <button
+                    type="button"
                     onClick={startEditing}
                     className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell"
                   >
@@ -891,6 +875,7 @@ export default function PptDetailPage({
                     编辑大纲
                   </button>
                   <button
+                    type="button"
                     onClick={handleContinueGenerate}
                     disabled={continueMutation.isPending}
                     className="inline-flex items-center gap-2 rounded-full bg-ink px-4 py-2 text-sm font-semibold text-white transition hover:bg-ink/90 disabled:opacity-50"
@@ -921,6 +906,7 @@ export default function PptDetailPage({
                   )}
                   {!hasHtml && !(isIpDeck && hasPptx) && (
                     <button
+                      type="button"
                       onClick={handleRender}
                       disabled={renderMutation.isPending}
                       className="inline-flex items-center gap-2 rounded-full bg-accent px-4 py-2 text-sm font-semibold text-white transition hover:bg-accent/90 disabled:opacity-50"
@@ -935,6 +921,7 @@ export default function PptDetailPage({
                   )}
                   {hasHtml && !hasPptx && (
                     <button
+                      type="button"
                       onClick={handleExport}
                       disabled={exportMutation.isPending}
                       className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell disabled:opacity-50"
@@ -949,6 +936,7 @@ export default function PptDetailPage({
                   )}
                   {hasEditableOutline && !isEditing && (
                     <button
+                      type="button"
                       onClick={startEditing}
                       className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell"
                     >
@@ -991,6 +979,7 @@ export default function PptDetailPage({
               <div className="flex items-center gap-2 text-sm text-emerald-600">
                 <span>任务已完成，点击刷新查看最新结果。</span>
                 <button
+                  type="button"
                   onClick={() => {
                     setActiveTaskId(null);
                     refetch();
@@ -1063,7 +1052,10 @@ export default function PptDetailPage({
                           {item.page_number ?? idx + 1}
                         </span>
                         <button
+                          type="button"
                           onClick={() => deleteOutlineItem(idx)}
+                          title={`删除第 ${item.page_number ?? idx + 1} 页`}
+                          aria-label={`删除第 ${item.page_number ?? idx + 1} 页`}
                           className="rounded-full p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-500"
                         >
                           <Trash2 className="h-4 w-4" />
@@ -1139,6 +1131,7 @@ export default function PptDetailPage({
                 {/* Add / confirm buttons */}
                 <div className="flex flex-wrap gap-3">
                   <button
+                    type="button"
                     onClick={addOutlineItem}
                     className="inline-flex items-center gap-2 rounded-full border border-dashed border-slate-300 px-4 py-2 text-sm font-medium text-slate-600 transition hover:bg-shell"
                   >
@@ -1147,6 +1140,7 @@ export default function PptDetailPage({
                   </button>
                   <div className="flex-1" />
                   <button
+                    type="button"
                     onClick={cancelEditing}
                     className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-shell"
                   >
@@ -1154,6 +1148,7 @@ export default function PptDetailPage({
                     取消
                   </button>
                   <button
+                    type="button"
                     onClick={handleContinueGenerate}
                     disabled={continueMutation.isPending}
                     className="inline-flex items-center gap-2 rounded-full bg-ink px-5 py-2 text-sm font-semibold text-white transition hover:bg-ink/90 disabled:opacity-50"
@@ -1233,8 +1228,8 @@ export default function PptDetailPage({
           {hasHtml && (
             <Panel title="HTML 预览">
               <div className="rounded-[16px] bg-shell p-4">
-                <div className="flex items-center justify-between">
-                  <div>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
                     <p className="text-sm font-medium text-ink">
                       预览文件已生成
                     </p>
@@ -1242,10 +1237,15 @@ export default function PptDetailPage({
                       {ppt.output_html}
                     </p>
                   </div>
-                  <button className="inline-flex items-center gap-2 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-accent/90">
+                  <a
+                    href={htmlPreviewUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex shrink-0 items-center gap-2 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-accent/90"
+                  >
                     <ExternalLink className="h-3 w-3" />
                     打开预览
-                  </button>
+                  </a>
                 </div>
               </div>
             </Panel>

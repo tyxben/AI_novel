@@ -18,13 +18,12 @@ import {
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
+import { API_BASE } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 
 /* ------------------------------------------------------------------ */
 /*  Constants & Types                                                 */
 /* ------------------------------------------------------------------ */
-
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 const DAY_OPTIONS = [
   { value: 7, label: "近 7 天" },
@@ -140,9 +139,25 @@ function formatShortDate(dateStr: string): string {
   if (!dateStr) return "";
   const parts = dateStr.split("-");
   if (parts.length === 3) {
-    return `${parts[1]}/${parts[2]}`;
+    return `${parts[1]}-${parts[2]}`;
   }
   return dateStr.slice(-5);
+}
+
+function isTestRecord(provider?: string | null, model?: string | null): boolean {
+  const p = (provider ?? "").trim().toLowerCase();
+  const m = (model ?? "").trim().toLowerCase();
+  return p === "test" || p === "fake" || m.startsWith("test") || m.startsWith("fake-");
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (typeof err === "object" &&
+      err !== null &&
+      "name" in err &&
+      (err as { name?: string }).name === "AbortError")
+  );
 }
 
 function formatEventTime(iso: string): string {
@@ -236,11 +251,11 @@ function DailyTrendChart({ data }: { data: DailyTrendRow[] }) {
   }, [data]);
 
   const width = 760;
-  const height = 220;
-  const padLeft = 54;
-  const padRight = 18;
+  const height = 240;
+  const padLeft = 56;
+  const padRight = 28;
   const padTop = 18;
-  const padBottom = 34;
+  const padBottom = 44;
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
 
@@ -252,6 +267,21 @@ function DailyTrendChart({ data }: { data: DailyTrendRow[] }) {
     }
     return peak > 0 ? peak * 1.15 : 1;
   }, [data]);
+
+  const xTickIndices = useMemo(() => {
+    const n = data.length;
+    if (n === 0) return new Set<number>();
+    if (n <= 7) {
+      return new Set<number>(Array.from({ length: n }, (_, i) => i));
+    }
+    const targetTicks = 7;
+    const step = (n - 1) / (targetTicks - 1);
+    const set = new Set<number>([0, n - 1]);
+    for (let i = 1; i < targetTicks - 1; i++) {
+      set.add(Math.round(i * step));
+    }
+    return set;
+  }, [data.length]);
 
   if (data.length === 0) {
     return (
@@ -271,8 +301,6 @@ function DailyTrendChart({ data }: { data: DailyTrendRow[] }) {
   const barW = Math.max(2, Math.min(20, (slotW - groupPad - barGap) / 2));
 
   const gridTicks = [0, 0.25, 0.5, 0.75, 1];
-  const maxLabels = 8;
-  const labelStride = Math.max(1, Math.ceil(data.length / maxLabels));
 
   const selectedRow =
     activeIndex !== null && activeIndex >= 0 && activeIndex < data.length
@@ -364,11 +392,12 @@ function DailyTrendChart({ data }: { data: DailyTrendRow[] }) {
             const savedY = padTop + plotH - savedH;
 
             const isSelected = activeIndex === idx;
-            const showXLabel = idx % labelStride === 0 || idx === data.length - 1;
+            const showXLabel = xTickIndices.has(idx);
+            const centerX = slotX + slotW / 2;
 
             return (
               <g
-                key={row.date}
+                key={`${row.date || "day"}-${idx}`}
                 className="cursor-pointer"
                 onMouseEnter={() => setActiveIndex(idx)}
                 onClick={() => setActiveIndex(idx)}
@@ -403,18 +432,28 @@ function DailyTrendChart({ data }: { data: DailyTrendRow[] }) {
                   fill={isSelected ? "#059669" : "#10b981"}
                 />
 
-                {/* X-axis date label */}
+                {/* X-axis tick & MM-DD date label */}
                 {showXLabel && (
-                  <text
-                    x={slotX + slotW / 2}
-                    y={height - 10}
-                    textAnchor="middle"
-                    fontSize="10"
-                    fill={isSelected ? "#0f172a" : "#64748b"}
-                    fontWeight={isSelected ? "600" : "400"}
-                  >
-                    {formatShortDate(row.date)}
-                  </text>
+                  <>
+                    <line
+                      x1={centerX}
+                      y1={padTop + plotH}
+                      x2={centerX}
+                      y2={padTop + plotH + 5}
+                      stroke="#cbd5e1"
+                      strokeWidth={1}
+                    />
+                    <text
+                      x={centerX}
+                      y={padTop + plotH + 22}
+                      textAnchor="middle"
+                      fontSize="11"
+                      fill={isSelected ? "#0f172a" : "#64748b"}
+                      fontWeight={isSelected ? "600" : "400"}
+                    >
+                      {formatShortDate(row.date)}
+                    </text>
+                  </>
                 )}
               </g>
             );
@@ -437,6 +476,8 @@ export default function AnalyticsPage() {
 
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [hideTestRecords, setHideTestRecords] = useState<boolean>(true);
+  const userToggledHideTestRef = useRef<boolean>(false);
 
   // Two-step inline clear confirmation state (no window.confirm)
   const [confirmClear, setConfirmClear] = useState<boolean>(false);
@@ -520,7 +561,7 @@ export default function AnalyticsPage() {
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      if (e instanceof DOMException && e.name === "AbortError") {
+      if (isAbortError(e)) {
         if (timedOut) {
           setError("加载效能统计超时（10s），请确认后端服务正常运行。");
         }
@@ -531,11 +572,12 @@ export default function AnalyticsPage() {
       );
     } finally {
       window.clearTimeout(timeoutId);
-      if (fetchAbortRef.current === controller) {
+      const isCurrentRequest = fetchAbortRef.current === controller;
+      if (isCurrentRequest) {
         fetchAbortRef.current = null;
-      }
-      if (mountedRef.current) {
-        setLoading(false);
+        if (mountedRef.current) {
+          setLoading(false);
+        }
       }
     }
   }, []);
@@ -579,7 +621,7 @@ export default function AnalyticsPage() {
       await fetchSummary(days, "");
     } catch (e) {
       if (!mountedRef.current) return;
-      if (e instanceof DOMException && e.name === "AbortError") {
+      if (isAbortError(e)) {
         if (timedOut) {
           setClearFeedback({ type: "error", text: "清空请求超时，请稍后重试。" });
         }
@@ -630,9 +672,47 @@ export default function AnalyticsPage() {
   const dailyTrend = summary?.daily_trend ?? [];
   const recentEvents = summary?.recent_events ?? [];
 
-  const maxModelCost = useMemo(
-    () => Math.max(0.0001, ...byModel.map((m) => safeNum(m.cost_cny, 0))),
+  const testModelCount = useMemo(
+    () => byModel.filter((m) => isTestRecord(m.provider, m.model)).length,
     [byModel]
+  );
+  const testEventCount = useMemo(
+    () => recentEvents.filter((ev) => isTestRecord(ev.provider, ev.model)).length,
+    [recentEvents]
+  );
+  const hasAnyTestRows = testModelCount > 0 || testEventCount > 0;
+  const hasAnyRealRows = useMemo(
+    () =>
+      byModel.some((m) => !isTestRecord(m.provider, m.model)) ||
+      recentEvents.some((ev) => !isTestRecord(ev.provider, ev.model)),
+    [byModel, recentEvents]
+  );
+
+  // Default to hiding test records when real non-test records exist; if only test records exist, show them by default
+  useEffect(() => {
+    if (!summary || userToggledHideTestRef.current) return;
+    setHideTestRecords(hasAnyRealRows);
+  }, [summary, hasAnyRealRows]);
+
+  const visibleModels = useMemo(
+    () =>
+      hideTestRecords
+        ? byModel.filter((m) => !isTestRecord(m.provider, m.model))
+        : byModel,
+    [byModel, hideTestRecords]
+  );
+
+  const visibleEvents = useMemo(
+    () =>
+      hideTestRecords
+        ? recentEvents.filter((ev) => !isTestRecord(ev.provider, ev.model))
+        : recentEvents,
+    [recentEvents, hideTestRecords]
+  );
+
+  const maxModelCost = useMemo(
+    () => Math.max(0.0001, ...visibleModels.map((m) => safeNum(m.cost_cny, 0))),
+    [visibleModels]
   );
 
   const maxCategoryCalls = useMemo(
@@ -640,10 +720,23 @@ export default function AnalyticsPage() {
     [byCategory]
   );
 
+  const avgD1LatencyMs = safeNum(totals.avg_d1_latency_ms);
+  const avgLlmLatencyMs = safeNum(totals.avg_llm_latency_ms);
   const speedupRatio =
-    safeNum(totals.avg_d1_latency_ms) > 0 && safeNum(totals.avg_llm_latency_ms) > 0
-      ? safeNum(totals.avg_llm_latency_ms) / safeNum(totals.avg_d1_latency_ms)
+    avgD1LatencyMs > 0 && avgLlmLatencyMs > 0
+      ? avgLlmLatencyMs / avgD1LatencyMs
       : null;
+
+  const llmCalls = safeNum(totals.llm_calls);
+  const d1Calls = safeNum(totals.d1_calls);
+  const imageCalls = safeNum(totals.image_calls);
+  const videoCalls = safeNum(totals.video_calls);
+  const ttsCalls = safeNum(totals.tts_calls);
+  const totalCalls = safeNum(totals.total_calls);
+  const otherCalls = Math.max(
+    0,
+    totalCalls - (llmCalls + d1Calls + imageCalls + videoCalls + ttsCalls)
+  );
 
   const savingsPct = Math.round(Math.min(1, Math.max(0, safeNum(totals.net_savings_ratio))) * 100);
 
@@ -695,12 +788,38 @@ export default function AnalyticsPage() {
               className="rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-ink outline-none transition focus:border-accent"
             >
               <option value="">全部项目</option>
-              {knownProjects.map((p) => (
-                <option key={p.id} value={p.id}>
+              {knownProjects.map((p, idx) => (
+                <option key={`${p.id}-${idx}`} value={p.id}>
                   {p.title}
                 </option>
               ))}
             </select>
+
+            {hasAnyTestRows && (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={hideTestRecords}
+                onClick={() => {
+                  userToggledHideTestRef.current = true;
+                  setHideTestRecords((prev) => !prev);
+                }}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition",
+                  hideTestRecords
+                    ? "border-indigo-200 bg-indigo-50 text-indigo-700"
+                    : "border-slate-200 bg-white text-slate-600 hover:bg-shell"
+                )}
+              >
+                <span
+                  className={cn(
+                    "h-2 w-2 rounded-full",
+                    hideTestRecords ? "bg-indigo-600" : "bg-slate-300"
+                  )}
+                />
+                隐藏测试记录
+              </button>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -834,8 +953,10 @@ export default function AnalyticsPage() {
               <p className="text-2xl font-semibold tracking-tight text-ink">
                 {loading && !summary ? (
                   <Loader2 className="h-6 w-6 animate-spin text-slate-400" />
+                ) : avgD1LatencyMs > 0 ? (
+                  `d1 ${Math.round(avgD1LatencyMs).toLocaleString()} ms`
                 ) : (
-                  `d1 ${Math.round(safeNum(totals.avg_d1_latency_ms))} ms`
+                  "d1 —"
                 )}
               </p>
               {speedupRatio !== null && speedupRatio >= 1.2 && (
@@ -845,7 +966,9 @@ export default function AnalyticsPage() {
               )}
             </div>
             <p className="mt-2.5 text-xs text-slate-500">
-              vs 大模型均值 {Math.round(safeNum(totals.avg_llm_latency_ms)).toLocaleString()} ms
+              {avgLlmLatencyMs > 0
+                ? `vs 大模型均值 ${Math.round(avgLlmLatencyMs).toLocaleString()} ms`
+                : "vs 大模型均值 暂无采样"}
             </p>
           </article>
 
@@ -861,29 +984,34 @@ export default function AnalyticsPage() {
               {loading && !summary ? (
                 <Loader2 className="h-6 w-6 animate-spin text-slate-400" />
               ) : (
-                safeNum(totals.total_calls).toLocaleString()
+                totalCalls.toLocaleString()
               )}
             </p>
             <div className="mt-2.5 flex flex-wrap gap-1.5 text-[11px]">
               <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700">
-                LLM {safeNum(totals.llm_calls)}
+                LLM {llmCalls}
               </span>
               <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
-                d1 {safeNum(totals.d1_calls)}
+                d1 {d1Calls}
               </span>
-              {safeNum(totals.image_calls) > 0 && (
+              {imageCalls > 0 && (
                 <span className="rounded-full bg-amber-50 px-2 py-0.5 font-medium text-amber-700">
-                  图 {safeNum(totals.image_calls)}
+                  图 {imageCalls}
                 </span>
               )}
-              {safeNum(totals.video_calls) > 0 && (
+              {videoCalls > 0 && (
                 <span className="rounded-full bg-purple-50 px-2 py-0.5 font-medium text-purple-700">
-                  视 {safeNum(totals.video_calls)}
+                  视 {videoCalls}
                 </span>
               )}
-              {safeNum(totals.tts_calls) > 0 && (
+              {ttsCalls > 0 && (
                 <span className="rounded-full bg-sky-50 px-2 py-0.5 font-medium text-sky-700">
-                  音 {safeNum(totals.tts_calls)}
+                  音 {ttsCalls}
+                </span>
+              )}
+              {otherCalls > 0 && (
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
+                  其他 {otherCalls}
                 </span>
               )}
             </div>
@@ -911,11 +1039,11 @@ export default function AnalyticsPage() {
               </div>
             ) : (
               <div className="space-y-2.5">
-                {byProject.map((p) => {
+                {byProject.map((p, idx) => {
                   const isNovel = p.project_id.startsWith("novel_");
                   return (
                     <div
-                      key={p.project_id || p.project_title}
+                      key={`${p.project_id || p.project_title || "unassigned"}-${idx}`}
                       className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-slate-100 bg-shell/40 px-4 py-3 transition hover:border-slate-200 hover:bg-shell/70"
                     >
                       <div className="min-w-0 flex-1">
@@ -973,24 +1101,38 @@ export default function AnalyticsPage() {
                   模型花费分布
                 </div>
 
-                {byModel.length === 0 ? (
+                {visibleModels.length === 0 ? (
                   <p className="rounded-xl border border-dashed border-slate-200 bg-shell/40 px-4 py-6 text-center text-xs text-slate-500">
-                    暂无模型调用数据。
+                    {byModel.length > 0 && hideTestRecords
+                      ? "测试模型记录已隐藏，可点击上方「隐藏测试记录」切换查看。"
+                      : "暂无模型调用数据。"}
                   </p>
                 ) : (
                   <div className="space-y-3">
-                    {byModel.map((m) => {
+                    {visibleModels.map((m, idx) => {
                       const pct = Math.min(
                         100,
                         Math.max(4, (safeNum(m.cost_cny) / maxModelCost) * 100)
                       );
+                      const isTest = isTestRecord(m.provider, m.model);
+                      const displayModel = m.model?.trim() || "默认模型";
                       return (
-                        <div key={`${m.provider}-${m.model}`} className="space-y-1">
+                        <div
+                          key={`${m.provider || "unknown"}-${m.model || "default"}-${idx}`}
+                          className="space-y-1"
+                        >
                           <div className="flex items-center justify-between gap-2 text-xs">
-                            <div className="min-w-0 truncate">
-                              <span className="font-semibold text-ink">{m.model}</span>
+                            <div className="min-w-0 truncate flex items-center gap-1.5">
+                              <span className="font-semibold text-ink truncate">
+                                {displayModel}
+                              </span>
                               {m.provider && (
-                                <span className="ml-1.5 text-slate-400">{m.provider}</span>
+                                <span className="text-slate-400 shrink-0">{m.provider}</span>
+                              )}
+                              {isTest && (
+                                <span className="inline-flex shrink-0 rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-slate-200">
+                                  测试数据
+                                </span>
                               )}
                             </div>
                             <div className="shrink-0 font-medium text-slate-700">
@@ -1026,14 +1168,15 @@ export default function AnalyticsPage() {
                   </p>
                 ) : (
                   <div className="space-y-2.5">
-                    {byCategory.map((c) => {
+                    {byCategory.map((c, idx) => {
                       const pct = Math.min(
                         100,
                         Math.max(5, (safeNum(c.calls) / maxCategoryCalls) * 100)
                       );
                       const isD1 = c.category === "d1" || c.category === "decision_gate";
+                      const catLatency = safeNum(c.avg_latency_ms);
                       return (
-                        <div key={c.category} className="space-y-1">
+                        <div key={`${c.category || "other"}-${idx}`} className="space-y-1">
                           <div className="flex items-center justify-between gap-2 text-xs">
                             <div className="flex items-center gap-2">
                               <span
@@ -1051,7 +1194,9 @@ export default function AnalyticsPage() {
                             <div className="flex items-center gap-2.5 text-slate-700">
                               <span className="font-semibold">¥{formatCny(c.cost_cny)}</span>
                               <span className="text-[11px] text-slate-400">
-                                均值 {Math.round(safeNum(c.avg_latency_ms))} ms
+                                {catLatency > 0
+                                  ? `均值 ${Math.round(catLatency).toLocaleString()} ms`
+                                  : "暂无采样"}
                               </span>
                             </div>
                           </div>
@@ -1079,9 +1224,11 @@ export default function AnalyticsPage() {
           title="近期调用明细"
           description="实时记录每次模型推理、多模态生成与 d1-2B 拦截事件的耗时与费用。"
         >
-          {recentEvents.length === 0 ? (
+          {visibleEvents.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-slate-200 bg-shell/40 px-4 py-10 text-center text-xs text-slate-500">
-              暂无调用事件记录。
+              {recentEvents.length > 0 && hideTestRecords
+                ? "近期均为测试记录且已隐藏，可点击上方「隐藏测试记录」切换查看。"
+                : "暂无调用事件记录。"}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -1098,59 +1245,72 @@ export default function AnalyticsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {recentEvents.map((ev) => (
-                    <tr key={ev.id} className="transition hover:bg-shell/50">
-                      <td className="whitespace-nowrap py-2.5 pr-3 font-mono text-[11px] text-slate-500">
-                        {formatEventTime(ev.created_at)}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5">
-                        <span
-                          className={cn(
-                            "inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold",
-                            categoryBadgeClass(ev.category)
-                          )}
-                        >
-                          {categoryLabelText(ev.category)}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <div className="font-medium text-ink">
-                          {ev.model || "-"}
-                          {ev.provider ? (
-                            <span className="ml-1.5 text-[11px] font-normal text-slate-400">
-                              ({ev.provider})
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-slate-500">
-                          {ev.stage || "default"}
-                          {ev.project_id ? ` · ${ev.project_id}` : ""}
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-slate-700">
-                        {safeNum(ev.total_tokens).toLocaleString()}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-slate-700">
-                        {Math.round(safeNum(ev.latency_ms)).toLocaleString()} ms
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono font-medium text-ink">
-                        ¥{formatCny(ev.cost_cny, 4)}
-                      </td>
-                      <td className="whitespace-nowrap py-2.5 pl-3 text-right">
-                        {ev.d1_intercepted ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
-                            <Zap className="h-3 w-3" />
-                            d1 拦截省钱
-                            {safeNum(ev.saved_cny) > 0
-                              ? ` ¥${formatCny(ev.saved_cny, 4)}`
-                              : ""}
+                  {visibleEvents.map((ev, idx) => {
+                    const isTest = isTestRecord(ev.provider, ev.model);
+                    return (
+                      <tr
+                        key={`${ev.id ?? "ev"}-${ev.created_at || ""}-${idx}`}
+                        className="transition hover:bg-shell/50"
+                      >
+                        <td className="whitespace-nowrap py-2.5 pr-3 font-mono text-[11px] text-slate-500">
+                          {formatEventTime(ev.created_at)}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5">
+                          <span
+                            className={cn(
+                              "inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold",
+                              categoryBadgeClass(ev.category)
+                            )}
+                          >
+                            {categoryLabelText(ev.category)}
                           </span>
-                        ) : (
-                          <span className="text-slate-300">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="flex flex-wrap items-center gap-1.5 font-medium text-ink">
+                            <span>{ev.model?.trim() || "默认模型"}</span>
+                            {ev.provider ? (
+                              <span className="text-[11px] font-normal text-slate-400">
+                                ({ev.provider})
+                              </span>
+                            ) : null}
+                            {isTest && (
+                              <span className="inline-flex rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-slate-200">
+                                测试数据
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500">
+                            {ev.stage || "default"}
+                            {ev.project_id ? ` · ${ev.project_id}` : ""}
+                          </div>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-slate-700">
+                          {safeNum(ev.total_tokens).toLocaleString()}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-slate-700">
+                          {safeNum(ev.latency_ms) > 0
+                            ? `${Math.round(safeNum(ev.latency_ms)).toLocaleString()} ms`
+                            : "—"}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono font-medium text-ink">
+                          ¥{formatCny(ev.cost_cny, 4)}
+                        </td>
+                        <td className="whitespace-nowrap py-2.5 pl-3 text-right">
+                          {ev.d1_intercepted ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                              <Zap className="h-3 w-3" />
+                              d1 拦截省钱
+                              {safeNum(ev.saved_cny) > 0
+                                ? ` ¥${formatCny(ev.saved_cny, 4)}`
+                                : ""}
+                            </span>
+                          ) : (
+                            <span className="text-slate-300">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
