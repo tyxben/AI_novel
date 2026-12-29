@@ -189,12 +189,16 @@ class TaskDB:
         *,
         result: Optional[str] = None,
         error: Optional[str] = None,
-    ) -> None:
+    ) -> bool:
         """Transition task status and set timestamps / result / error.
 
         Guards against overwriting any terminal state (``completed``,
         ``failed``, ``cancelled``) so a cancelled or finished task can never
         be reverted back to ``running`` or ``completed``.
+
+        Returns:
+            ``True`` if the row was updated, ``False`` if the task did not
+            exist or had already reached a terminal state.
         """
         now = datetime.now()
         sets = ["status = ?"]
@@ -224,12 +228,13 @@ class TaskDB:
         vals.append(task_id)
         conn = self._connect()
         try:
-            conn.execute(
+            cur = conn.execute(
                 f"UPDATE tasks SET {', '.join(sets)} "
                 "WHERE task_id = ? AND status NOT IN ('completed', 'failed', 'cancelled')",
                 vals,
             )
             conn.commit()
+            return cur.rowcount > 0
         finally:
             conn.close()
 

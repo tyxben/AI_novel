@@ -44,7 +44,10 @@ export interface ChatMessage {
 }
 
 interface PendingMessage extends ChatMessage {
+  id: string;
   localId: string;
+  sessionId: string | null;
+  requestGen: number;
   baselineServerCount?: number;
   isLocalOnly?: boolean;
 }
@@ -294,6 +297,12 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const skipNextSessionResetRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const sendGenRef = useRef(0);
+  const activeTaskGenRef = useRef(0);
+  const activeTaskSessionIdRef = useRef<string | null>(null);
   const qc = useQueryClient();
 
   const { data: conversations, isLoading: convsLoading } = useConversations(novelId);
@@ -304,7 +313,9 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
   const { data: taskData } = useTask(activeTaskId);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -312,14 +323,26 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
     };
   }, []);
 
+  // Reset local chat state when switching novels
+  useEffect(() => {
+    skipNextSessionResetRef.current = false;
+    activeSessionIdRef.current = null;
+    activeTaskGenRef.current = 0;
+    activeTaskSessionIdRef.current = null;
+    setActiveSessionId(null);
+    setOptimisticMessages([]);
+    setActiveTaskId(null);
+  }, [novelId]);
+
   const handleCopyMessage = useCallback(async (key: string, text: string) => {
     const ok = await copyTextWithFallback(text);
-    if (!ok) return;
+    if (!ok || !mountedRef.current) return;
     setCopiedKey(key);
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
     }
     copyTimerRef.current = setTimeout(() => {
+      if (!mountedRef.current) return;
       setCopiedKey((prev) => (prev === key ? null : prev));
       copyTimerRef.current = null;
     }, 2000);
@@ -340,6 +363,15 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
     const pendingToShow: Array<ChatMessage & { _key: string; _isLocalOnly?: boolean }> = [];
 
     for (const opt of optimisticMessages) {
+      // Only show optimistic entries belonging to the active session (or pending new session)
+      if (
+        opt.sessionId !== null &&
+        activeSessionId !== null &&
+        opt.sessionId !== activeSessionId
+      ) {
+        continue;
+      }
+
       if (opt.isLocalOnly) {
         pendingToShow.push({
           _key: opt.localId,
@@ -426,11 +458,26 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
     if (taskData.task_id && taskData.task_id !== activeTaskId) return;
 
     if (taskData.status === "completed") {
+      const completedGen = activeTaskGenRef.current;
+      const completedSessionId = activeTaskSessionIdRef.current;
       setActiveTaskId(null);
-      // Refetch server messages first, then clear pending non-local optimistic entries
-      // to avoid any flicker where the user bubble vanishes before server messages arrive
+      // Refetch server messages first, then remove ONLY optimistic messages belonging to
+      // completedSessionId with requestGen <= completedGen so newer in-flight sends are never wiped
       void refetchMessages().finally(() => {
-        setOptimisticMessages((prev) => prev.filter((m) => m.isLocalOnly));
+        if (!mountedRef.current) return;
+        setOptimisticMessages((prev) =>
+          prev.filter((m) => {
+            if (m.isLocalOnly) return true;
+            if (
+              completedSessionId !== null &&
+              m.sessionId !== null &&
+              m.sessionId !== completedSessionId
+            ) {
+              return true;
+            }
+            return m.requestGen > completedGen;
+          })
+        );
       });
       // Invalidate caches — agent may have modified chapters, settings, etc.
       qc.invalidateQueries({ queryKey: ["novel", novelId] });
@@ -444,10 +491,14 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
       const rawErr = taskData.error || "Agent 处理失败，请稍后重试。";
       // Truncate traceback — only show the meaningful first line
       const shortErr = rawErr.split("\n\nTraceback")[0].split("\nTraceback")[0].trim();
+      const errId = `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       setOptimisticMessages((prev) => [
         ...prev,
         {
-          localId: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: errId,
+          localId: errId,
+          sessionId: activeSessionIdRef.current,
+          requestGen: activeTaskGenRef.current,
           role: "agent",
           content: `[错误] ${shortErr}`,
           isLocalOnly: true,
@@ -457,10 +508,14 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
       setActiveTaskId(null);
       qc.invalidateQueries({ queryKey: ["tasks"] });
     } else if (taskData.status === "cancelled") {
+      const cancelId = `cancel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       setOptimisticMessages((prev) => [
         ...prev,
         {
-          localId: `cancel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: cancelId,
+          localId: cancelId,
+          sessionId: activeSessionIdRef.current,
+          requestGen: activeTaskGenRef.current,
           role: "agent",
           content: "本次对话任务已取消",
           isLocalOnly: true,
@@ -513,20 +568,29 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
       .map((s) => parseInt(s.trim(), 10))
       .filter((n) => !isNaN(n) && n > 0);
 
+    const targetSessionId = activeSessionId;
+    const requestGen = ++sendGenRef.current;
     const baselineCount = serverMessages?.length ?? 0;
     const localId = `opt-user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    // Optimistically add user message
+    // Clear stale local error/cancel notices and optimistically append tagged user message
     setOptimisticMessages((prev) => [
-      ...prev,
-      { localId, role: "user", content: msg, baselineServerCount: baselineCount },
+      ...prev.filter((m) => !m.isLocalOnly),
+      {
+        id: localId,
+        localId,
+        sessionId: targetSessionId,
+        requestGen,
+        role: "user",
+        content: msg,
+        baselineServerCount: baselineCount,
+      },
     ]);
     setInputMessage("");
 
-    // Build conversation history for multi-turn context (excluding local-only notices)
-    const persistedHistory = displayMessages.filter((m) => !m._isLocalOnly);
-    const allMsgs = [...persistedHistory, { role: "user" as const, content: msg }];
-    const history = allMsgs.map((m) => ({
+    // Build history strictly from previous server turns — do NOT append the current message
+    // since `message` is already sent in its own request field.
+    const history = (serverMessages ?? []).map((m) => ({
       role: m.role === "agent" ? "assistant" : "user",
       content: m.content,
     }));
@@ -536,23 +600,64 @@ export function AgentChatSection({ novelId }: { novelId: string }) {
         message: msg,
         contextChapters: chapters.length > 0 ? chapters : undefined,
         history: history.length > 0 ? history : undefined,
-        sessionId: activeSessionId ?? undefined,
+        sessionId: targetSessionId ?? undefined,
       },
       {
         onSuccess: (data) => {
+          if (!mountedRef.current) return;
+          // Ignore setting activeTaskId if user already switched to a DIFFERENT existing session
+          if (
+            targetSessionId !== null &&
+            activeSessionIdRef.current !== targetSessionId
+          ) {
+            return;
+          }
+          if (
+            targetSessionId === null &&
+            activeSessionIdRef.current !== null &&
+            activeSessionIdRef.current !== data.session_id
+          ) {
+            qc.invalidateQueries({ queryKey: ["conversations", novelId] });
+            return;
+          }
+
+          const resolvedSessionId = data.session_id ?? targetSessionId;
+          activeTaskGenRef.current = requestGen;
+          activeTaskSessionIdRef.current = resolvedSessionId;
           setActiveTaskId(data.task_id);
+
           // If backend created a new session, track it WITHOUT wiping activeTaskId / optimisticMessages
-          if (data.session_id && !activeSessionId) {
+          const createdSessionId = data.session_id;
+          if (createdSessionId && !targetSessionId) {
+            setOptimisticMessages((prev) =>
+              prev.map((m) =>
+                m.requestGen === requestGen && m.sessionId === null
+                  ? { ...m, sessionId: createdSessionId }
+                  : m
+              )
+            );
             skipNextSessionResetRef.current = true;
-            setActiveSessionId(data.session_id);
+            activeSessionIdRef.current = createdSessionId;
+            setActiveSessionId(createdSessionId);
             qc.invalidateQueries({ queryKey: ["conversations", novelId] });
           }
         },
         onError: (err) => {
+          if (!mountedRef.current) return;
+          if (
+            targetSessionId !== null &&
+            activeSessionIdRef.current !== targetSessionId
+          ) {
+            return;
+          }
+          const errId = `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
           setOptimisticMessages((prev) => [
             ...prev,
             {
-              localId: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              id: errId,
+              localId: errId,
+              sessionId: activeSessionIdRef.current,
+              requestGen,
               role: "agent",
               content: `[错误] ${(err as Error)?.message ?? "发送失败"}`,
               isLocalOnly: true,

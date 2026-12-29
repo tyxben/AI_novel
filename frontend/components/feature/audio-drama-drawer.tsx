@@ -21,6 +21,7 @@ import {
   Save,
 } from "lucide-react";
 import { API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
+import { useBodyScrollLock, useTopModalEscape } from "@/lib/modal-stack";
 
 export interface AudioDramaDrawerProps {
   novelId: string;
@@ -333,24 +334,38 @@ export function AudioDramaDrawer({
 
   const [loading, setLoading] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [savingScript, setSavingScript] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [syncingAssetBible, setSyncingAssetBible] = useState(false);
   const [syncToAssetBible, setSyncToAssetBible] = useState(true);
   const [assetBibleVoiceCount, setAssetBibleVoiceCount] = useState<number>(0);
   const [inheritedFromAssetBible, setInheritedFromAssetBible] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [pendingGuardAction, setPendingGuardAction] = useState<
+    "close" | "refresh" | "analyze" | null
+  >(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const analyzeAbortRef = useRef<AbortController | null>(null);
+  const saveAbortRef = useRef<AbortController | null>(null);
   const renderAbortRef = useRef<AbortController | null>(null);
   const syncAbortRef = useRef<AbortController | null>(null);
   const onCloseRef = useRef(onClose);
+  const dirtyRef = useRef(dirty);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
+
+  useEffect(() => {
+    dirtyRef.current = dirty;
+    if (!dirty) {
+      setPendingGuardAction(null);
+    }
+  }, [dirty]);
 
   const basePath = useMemo(
     () =>
@@ -365,6 +380,8 @@ export function AudioDramaDrawer({
     abortRef.current = null;
     analyzeAbortRef.current?.abort();
     analyzeAbortRef.current = null;
+    saveAbortRef.current?.abort();
+    saveAbortRef.current = null;
     renderAbortRef.current?.abort();
     renderAbortRef.current = null;
     syncAbortRef.current?.abort();
@@ -488,6 +505,8 @@ export function AudioDramaDrawer({
         setCastList([]);
         setAudioUrl(null);
         setDurationSec(null);
+        setDirty(false);
+        setPendingGuardAction(null);
         return;
       }
       if (!res.ok) {
@@ -500,6 +519,8 @@ export function AudioDramaDrawer({
         activeBasePathRef.current === reqBasePath
       ) {
         applyResponseData(json);
+        setDirty(false);
+        setPendingGuardAction(null);
       }
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
@@ -521,20 +542,38 @@ export function AudioDramaDrawer({
     }
   }, [basePath, applyResponseData]);
 
-  // ESC key + background body scroll lock (decoupled from data loading & onClose identity)
-  useEffect(() => {
-    if (!open) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current();
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
+  const handleRequestClose = useCallback(() => {
+    if (dirtyRef.current) {
+      setPendingGuardAction("close");
+      return;
+    }
+    setPendingGuardAction(null);
+    onCloseRef.current();
+  }, []);
+
+  const handleForceClose = useCallback(() => {
+    setPendingGuardAction(null);
+    setDirty(false);
+    onCloseRef.current();
+  }, []);
+
+  const handleRequestRefresh = useCallback(() => {
+    if (dirtyRef.current) {
+      setPendingGuardAction("refresh");
+      return;
+    }
+    setPendingGuardAction(null);
+    void loadAudioDrama();
+  }, [loadAudioDrama]);
+
+  const handleConfirmRefresh = useCallback(() => {
+    setPendingGuardAction(null);
+    setDirty(false);
+    void loadAudioDrama();
+  }, [loadAudioDrama]);
+
+  useBodyScrollLock(open);
+  useTopModalEscape(open, handleRequestClose);
 
   // Chapter switch / open data loading (only depends on open & basePath)
   useEffect(() => {
@@ -543,9 +582,12 @@ export function AudioDramaDrawer({
     setCastList([]);
     setAudioUrl(null);
     setDurationSec(null);
+    setDirty(false);
+    setPendingGuardAction(null);
     setError(null);
     setNotice(null);
     setAnalyzing(false);
+    setSavingScript(false);
     setRendering(false);
     setSyncingAssetBible(false);
     setAssetBibleVoiceCount(0);
@@ -587,6 +629,82 @@ export function AudioDramaDrawer({
     };
   }, [script, castList, castFormat]);
 
+  const handleSaveScript = async (): Promise<boolean> => {
+    const payloadScript = buildPayloadScript();
+    if (!payloadScript) return false;
+    const reqBasePath = basePath;
+    saveAbortRef.current?.abort();
+    const controller = new AbortController();
+    saveAbortRef.current = controller;
+
+    setSavingScript(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch(`${reqBasePath}/script`, {
+        method: "PUT",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          ...getStoredApiKeysHeader(),
+        },
+        body: JSON.stringify({ script: payloadScript }),
+      });
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res));
+      }
+      const json = (await res.json()) as AudioDramaResponse;
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeBasePathRef.current !== reqBasePath
+      ) {
+        return false;
+      }
+      applyResponseData(json);
+      setDirty(false);
+      setPendingGuardAction(null);
+      setNotice("广播剧台本与配音修改已保存。");
+      return true;
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return false;
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setError(e instanceof Error ? e.message : "保存广播剧台本失败");
+      }
+      return false;
+    } finally {
+      if (saveAbortRef.current === controller) {
+        saveAbortRef.current = null;
+      }
+      if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
+        setSavingScript(false);
+      }
+    }
+  };
+
+  const handleSaveAndClose = async () => {
+    const ok = await handleSaveScript();
+    if (ok) {
+      setPendingGuardAction(null);
+      onCloseRef.current();
+    }
+  };
+
+  const handleRequestAnalyze = () => {
+    if (dirtyRef.current) {
+      setPendingGuardAction("analyze");
+      return;
+    }
+    setPendingGuardAction(null);
+    void handleAnalyzeScript();
+  };
+
+  const handleConfirmAnalyze = () => {
+    setPendingGuardAction(null);
+    setDirty(false);
+    void handleAnalyzeScript();
+  };
+
   const handleAnalyzeScript = async () => {
     const reqBasePath = basePath;
     analyzeAbortRef.current?.abort();
@@ -621,6 +739,8 @@ export function AudioDramaDrawer({
         return;
       }
       applyResponseData(json);
+      setDirty(false);
+      setPendingGuardAction(null);
       const count = json.script?.lines?.length ?? 0;
       setNotice(`台本分析完成，已切分 ${count} 句台词并分配角色音色。`);
     } catch (e) {
@@ -645,6 +765,7 @@ export function AudioDramaDrawer({
       return;
     }
     const reqBasePath = basePath;
+    const shouldSyncBible = syncToAssetBible;
     renderAbortRef.current?.abort();
     const controller = new AbortController();
     renderAbortRef.current = controller;
@@ -668,7 +789,7 @@ export function AudioDramaDrawer({
         body: JSON.stringify({
           script: payloadScript,
           custom_cast: customCastMap,
-          sync_to_asset_bible: syncToAssetBible,
+          sync_to_asset_bible: shouldSyncBible,
         }),
       });
       if (!res.ok) {
@@ -683,9 +804,16 @@ export function AudioDramaDrawer({
         return;
       }
       applyResponseData(json);
+      setDirty(false);
+      setPendingGuardAction(null);
       setCacheBust(Date.now());
+      if (shouldSyncBible) {
+        window.dispatchEvent(
+          new CustomEvent("ai-novel:asset-bible-updated", { detail: { novelId } })
+        );
+      }
       setNotice(
-        syncToAssetBible
+        shouldSyncBible
           ? "多角色广播剧 MP3 合成成功，角色音色已同步写回全局资产圣经。"
           : "多角色广播剧 MP3 合成成功，可直接试听或下载。"
       );
@@ -764,6 +892,9 @@ export function AudioDramaDrawer({
       if (typeof json.stats?.voice_assigned_count === "number") {
         setAssetBibleVoiceCount(json.stats.voice_assigned_count);
       }
+      window.dispatchEvent(
+        new CustomEvent("ai-novel:asset-bible-updated", { detail: { novelId } })
+      );
       setNotice(
         updated > 0
           ? `已将本章 ${updated} 个角色音色保存到全局资产圣经。`
@@ -803,6 +934,7 @@ export function AudioDramaDrawer({
         lines: nextLines,
       };
     });
+    setDirty(true);
   };
 
   const handleLineSpeakerChange = (lineIdx: number, newSpeaker: string) => {
@@ -826,6 +958,7 @@ export function AudioDramaDrawer({
       );
       return { ...prev, lines: nextLines };
     });
+    setDirty(true);
   };
 
   const handleLineEmotionChange = (lineIdx: number, emotion: EmotionKey) => {
@@ -839,6 +972,7 @@ export function AudioDramaDrawer({
       );
       return { ...prev, lines: nextLines };
     });
+    setDirty(true);
   };
 
   const handleLineTextChange = (lineIdx: number, text: string) => {
@@ -849,6 +983,7 @@ export function AudioDramaDrawer({
       );
       return { ...prev, lines: nextLines };
     });
+    setDirty(true);
   };
 
   if (!open || !mounted || typeof document === "undefined") return null;
@@ -873,7 +1008,7 @@ export function AudioDramaDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="多角色广播剧工坊"
-      onClick={onClose}
+      onClick={handleRequestClose}
     >
       <div
         className="flex h-full w-full max-w-3xl flex-col bg-white shadow-2xl"
@@ -897,6 +1032,11 @@ export function AudioDramaDrawer({
                       已联动资产圣经全局音色
                     </span>
                   )}
+                  {dirty && (
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                      有未保存修改
+                    </span>
+                  )}
                 </div>
                 <p className="truncate text-xs text-slate-500">
                   第 {chapterNum} 章{chapterTitle ? ` · ${chapterTitle}` : ""}
@@ -908,8 +1048,8 @@ export function AudioDramaDrawer({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={loadAudioDrama}
-              disabled={loading || analyzing || rendering}
+              onClick={handleRequestRefresh}
+              disabled={loading || analyzing || savingScript || rendering}
               className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink disabled:opacity-50"
               title="刷新台本与音频状态"
               aria-label="刷新台本与音频状态"
@@ -918,7 +1058,7 @@ export function AudioDramaDrawer({
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleRequestClose}
               className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink"
               title="关闭"
               aria-label="关闭广播剧工坊"
@@ -928,13 +1068,99 @@ export function AudioDramaDrawer({
           </div>
         </div>
 
+        {/* Inline Unsaved-Changes Confirmation Bar */}
+        {pendingGuardAction && dirty && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-6 py-2.5 text-xs text-amber-900"
+          >
+            <div className="flex items-center gap-2 font-medium">
+              <AlertCircle className="h-4 w-4 shrink-0 text-amber-700" />
+              <span>
+                {pendingGuardAction === "close"
+                  ? "有未保存的广播剧台本/配音修改，确认放弃？"
+                  : pendingGuardAction === "refresh"
+                  ? "有未保存的广播剧台本/配音修改，刷新将丢弃当前改动？"
+                  : "有未保存的广播剧台本/配音修改，重新分析将覆盖当前改动？"}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {pendingGuardAction === "close" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveAndClose()}
+                    disabled={savingScript}
+                    className="inline-flex items-center gap-1 rounded-lg bg-accent px-3 py-1 text-xs font-semibold text-white transition hover:bg-accent/90 disabled:opacity-50"
+                  >
+                    {savingScript && <Loader2 className="h-3 w-3 animate-spin" />}
+                    保存并关闭
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleForceClose}
+                    disabled={savingScript}
+                    className="rounded-lg border border-rose-200 bg-white px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-50 disabled:opacity-50"
+                  >
+                    放弃并关闭
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingGuardAction(null)}
+                    disabled={savingScript}
+                    className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    继续编辑
+                  </button>
+                </>
+              )}
+              {pendingGuardAction === "refresh" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleConfirmRefresh}
+                    className="rounded-lg border border-rose-200 bg-white px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+                  >
+                    放弃修改并刷新
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingGuardAction(null)}
+                    className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700"
+                  >
+                    取消
+                  </button>
+                </>
+              )}
+              {pendingGuardAction === "analyze" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleConfirmAnalyze}
+                    className="rounded-lg border border-rose-200 bg-white px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+                  >
+                    放弃修改并重新分析
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingGuardAction(null)}
+                    className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700"
+                  >
+                    取消
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Sticky Top Action Bar */}
         <div className="border-b border-slate-200 bg-paper/50 px-6 py-3.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={handleAnalyzeScript}
-              disabled={analyzing || rendering}
+              onClick={handleRequestAnalyze}
+              disabled={analyzing || savingScript || rendering}
               className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-ink shadow-sm transition hover:bg-shell disabled:cursor-not-allowed disabled:opacity-50"
             >
               {analyzing ? (
@@ -945,10 +1171,26 @@ export function AudioDramaDrawer({
               {analyzing ? "正在切分台本与判别情绪..." : "分析台本与分配音色"}
             </button>
 
+            {script && (
+              <button
+                type="button"
+                onClick={() => void handleSaveScript()}
+                disabled={!dirty || savingScript || analyzing || rendering}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-ink shadow-sm transition hover:bg-shell disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {savingScript ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                ) : (
+                  <Save className="h-4 w-4 text-accent" />
+                )}
+                {savingScript ? "保存中..." : "保存台本"}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleRenderAudio}
-              disabled={rendering || analyzing || lines.length === 0}
+              disabled={rendering || analyzing || savingScript || lines.length === 0}
               className="inline-flex items-center gap-2 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {rendering ? (

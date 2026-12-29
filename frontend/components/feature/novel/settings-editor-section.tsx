@@ -72,6 +72,49 @@ export function renderChangeDetails(oldVal: any, newVal: any): React.ReactNode {
   return changes.length > 0 ? changes : <p className="text-xs text-slate-500">无可见变更</p>;
 }
 
+type SettingsSectionKey = "world" | "characters" | "outline";
+
+// Strictly aligned with src/novel/models/character.py CharacterProfile.status
+const CHARACTER_STATUS_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "active", label: "活跃" },
+  { value: "retired", label: "退隐" },
+  { value: "absent", label: "暂离" },
+  { value: "deceased", label: "已故" },
+];
+
+// Strictly aligned with src/novel/models/novel.py ChapterOutline.mood
+const CHAPTER_MOOD_OPTIONS: ReadonlyArray<string> = [
+  "蓄力",
+  "小爽",
+  "大爽",
+  "过渡",
+  "虐心",
+  "反转",
+  "日常",
+];
+
+function splitCommaList(raw: string): string[] {
+  return raw
+    .split(/[,，]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function splitLineList(raw: string): string[] {
+  return raw
+    .split("\n")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function getCharKey(char: any, idx: number): string {
+  return String(char?.character_id ?? `char-idx-${idx}`);
+}
+
+function getOutlineChapterKey(ch: any, idx: number): string {
+  return String(ch?.chapter_number ?? `ch-idx-${idx}`);
+}
+
 // ─── Settings Editor Section ──────────────────────────────────────────
 export function SettingsEditorSection({ novelId }: { novelId: string }) {
   const qc = useQueryClient();
@@ -97,15 +140,21 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
     errors: string[];
   } | null>(null);
   const [rewriteError, setRewriteError] = useState<string | null>(null);
-  const [isDirty, setIsDirty] = useState(false);
+  const [dirtySections, setDirtySections] = useState<Set<SettingsSectionKey>>(
+    () => new Set()
+  );
   const [hasRemoteUpdate, setHasRemoteUpdate] = useState(false);
   const [confirmDeleteChar, setConfirmDeleteChar] = useState(false);
+  const [rawListInputs, setRawListInputs] = useState<Record<string, string>>({});
+
+  const isDirty = dirtySections.size > 0;
 
   const rewriteUnsubRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
   const activeNovelIdRef = useRef(novelId);
   const hydratedNovelIdRef = useRef<string | null>(null);
   const lastHydratedJsonRef = useRef<string>("");
+  const draftRevisionRef = useRef(0);
   const isDirtyRef = useRef(false);
   isDirtyRef.current = isDirty;
 
@@ -122,6 +171,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
     activeNovelIdRef.current = novelId;
     hydratedNovelIdRef.current = null;
     lastHydratedJsonRef.current = "";
+    draftRevisionRef.current += 1;
     rewriteUnsubRef.current?.();
     rewriteUnsubRef.current = null;
     setImpactResult(null);
@@ -130,9 +180,10 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
     setRewriteProgressMsg("");
     setRewriteSummary(null);
     setRewriteError(null);
-    setIsDirty(false);
+    setDirtySections(new Set());
     setHasRemoteUpdate(false);
     setConfirmDeleteChar(false);
+    setRawListInputs({});
   }, [novelId]);
 
   // World setting state
@@ -194,7 +245,9 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
       } catch {
         lastHydratedJsonRef.current = "";
       }
-      setIsDirty(false);
+      draftRevisionRef.current += 1;
+      setDirtySections(new Set());
+      setRawListInputs({});
       setHasRemoteUpdate(false);
       setConfirmDeleteChar(false);
     },
@@ -228,48 +281,153 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
     }
   }, [settings, novelId, hydrateFromSettings]);
 
-  const markDirty = () => {
-    setIsDirty(true);
-  };
+  const markDirty = useCallback((section: SettingsSectionKey) => {
+    draftRevisionRef.current += 1;
+    setDirtySections((prev) => {
+      if (prev.has(section)) return prev;
+      const next = new Set(prev);
+      next.add(section);
+      return next;
+    });
+  }, []);
 
-  const handleSave = () => {
-    // Build settings object from form state
-    const newSettings: any = {
-      world_setting: {
-        era,
-        location,
-        power_system: {
-          name: powerName,
-          levels: powerLevels
-            .filter((l) => l.name.trim())
-            .map((l, i) => ({
-              rank: i + 1,
-              name: l.name,
-              description: l.description || l.name,
-              typical_abilities: l.abilities
-                .split(",")
-                .map((a) => a.trim())
-                .filter(Boolean),
-            })),
-        },
-        rules: rules
-          .split("\n")
-          .map((r) => r.trim())
-          .filter(Boolean),
-        terms: Object.fromEntries(
-          terms.filter((t) => t.term.trim()).map((t) => [t.term.trim(), t.desc.trim()])
-        ),
-      },
-      characters,
-      outline: {
-        main_storyline: mainStoryline,
-        chapters: outlineChapters,
-      },
+  const buildWorldSettingPayload = useCallback(() => {
+    const trimmedPowerName = powerName.trim();
+    const normalizedLevels = powerLevels
+      .filter((l) => l.name.trim())
+      .map((l, i) => ({
+        rank: i + 1,
+        name: l.name.trim(),
+        description: l.description.trim() || l.name.trim(),
+        typical_abilities: splitCommaList(l.abilities),
+      }));
+    const powerSystemPayload =
+      !trimmedPowerName && normalizedLevels.length === 0
+        ? null
+        : {
+            name: trimmedPowerName || "力量体系",
+            levels: normalizedLevels,
+          };
+
+    return {
+      era,
+      location,
+      power_system: powerSystemPayload,
+      rules: splitLineList(rules),
+      terms: Object.fromEntries(
+        terms
+          .filter((t) => t.term.trim())
+          .map((t) => [t.term.trim(), t.desc.trim()])
+      ),
     };
-    saveMut.mutate(newSettings, {
+  }, [era, location, powerName, powerLevels, rules, terms]);
+
+  const buildCharactersPayload = useCallback(() => {
+    return characters.map((char, idx) => {
+      const key = getCharKey(char, idx);
+      const aliasKey = `char:${key}:alias`;
+      const featuresKey = `char:${key}:distinctive_features`;
+      const traitsKey = `char:${key}:traits`;
+      const catchphrasesKey = `char:${key}:catchphrases`;
+
+      const nextAppearance = {
+        ...(char.appearance ?? {}),
+        ...(featuresKey in rawListInputs
+          ? { distinctive_features: splitCommaList(rawListInputs[featuresKey]) }
+          : {}),
+      };
+      const nextPersonality = {
+        ...(char.personality ?? {}),
+        ...(traitsKey in rawListInputs
+          ? { traits: splitCommaList(rawListInputs[traitsKey]) }
+          : {}),
+        ...(catchphrasesKey in rawListInputs
+          ? { catchphrases: splitCommaList(rawListInputs[catchphrasesKey]) }
+          : {}),
+      };
+
+      // Avoid serializing an empty character_arc object that fails Pydantic min_length=1
+      let nextArc = char.character_arc ?? null;
+      if (nextArc && typeof nextArc === "object") {
+        const initState = String(nextArc.initial_state ?? "").trim();
+        const finalState = String(nextArc.final_state ?? "").trim();
+        const tp = Array.isArray(nextArc.turning_points)
+          ? nextArc.turning_points
+          : [];
+        if (!initState && !finalState && tp.length === 0) {
+          nextArc = null;
+        }
+      }
+
+      return {
+        ...char,
+        ...(aliasKey in rawListInputs
+          ? { alias: splitCommaList(rawListInputs[aliasKey]) }
+          : {}),
+        appearance: nextAppearance,
+        personality: nextPersonality,
+        character_arc: nextArc,
+      };
+    });
+  }, [characters, rawListInputs]);
+
+  const buildOutlinePayload = useCallback(() => {
+    const resolvedChapters = outlineChapters.map((ch, idx) => {
+      const key = getOutlineChapterKey(ch, idx);
+      const eventsKey = `outline:${key}:key_events`;
+      if (eventsKey in rawListInputs) {
+        return {
+          ...ch,
+          key_events: splitLineList(rawListInputs[eventsKey]),
+        };
+      }
+      return ch;
+    });
+    return {
+      main_storyline: mainStoryline,
+      chapters: resolvedChapters,
+    };
+  }, [mainStoryline, outlineChapters, rawListInputs]);
+
+  const handleSave = (allowRemoteOverwrite = false) => {
+    if (saveMut.isPending) return;
+    if (hasRemoteUpdate && !allowRemoteOverwrite) return;
+    if (dirtySections.size === 0) return;
+
+    // Partial payload: include ONLY sections touched by the user so untouched sections
+    // cannot silently overwrite AI edits or background task updates.
+    const partialSettings: Record<string, any> = {};
+    if (dirtySections.has("world")) {
+      partialSettings.world_setting = buildWorldSettingPayload();
+    }
+    if (dirtySections.has("characters")) {
+      partialSettings.characters = buildCharactersPayload();
+    }
+    if (dirtySections.has("outline")) {
+      partialSettings.outline = buildOutlinePayload();
+    }
+
+    const targetNovelId = novelId;
+    const submittedRevision = draftRevisionRef.current;
+
+    saveMut.mutate(partialSettings, {
       onSuccess: () => {
-        setIsDirty(false);
-        setHasRemoteUpdate(false);
+        if (!mountedRef.current || activeNovelIdRef.current !== targetNovelId) {
+          return;
+        }
+        // Only clear dirty state if no newer local edits happened while save was in flight
+        if (draftRevisionRef.current === submittedRevision) {
+          if (partialSettings.characters) {
+            setCharacters(partialSettings.characters);
+          }
+          if (partialSettings.outline?.chapters) {
+            setOutlineChapters(partialSettings.outline.chapters);
+          }
+          isDirtyRef.current = false;
+          setRawListInputs({});
+          setDirtySections(new Set());
+          setHasRemoteUpdate(false);
+        }
       },
     });
   };
@@ -280,31 +438,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
     impactMut.mutate(
       {
         modified_field: "world_setting",
-        new_value: {
-          era,
-          location,
-          power_system: {
-            name: powerName,
-            levels: powerLevels
-              .filter((l) => l.name.trim())
-              .map((l, i) => ({
-                rank: i + 1,
-                name: l.name,
-                description: l.description || l.name,
-                typical_abilities: l.abilities
-                  .split(",")
-                  .map((a) => a.trim())
-                  .filter(Boolean),
-              })),
-          },
-          rules: rules
-            .split("\n")
-            .map((r) => r.trim())
-            .filter(Boolean),
-          terms: Object.fromEntries(
-            terms.filter((t) => t.term.trim()).map((t) => [t.term.trim(), t.desc.trim()])
-          ),
-        },
+        new_value: buildWorldSettingPayload(),
       },
       {
         onSuccess: (data) => setImpactResult(data),
@@ -403,9 +537,10 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
   };
 
   const currentChar = characters[selectedCharIdx] ?? {};
+  const currentCharKey = getCharKey(currentChar, selectedCharIdx);
 
   const updateChar = (field: string, value: any) => {
-    markDirty();
+    markDirty("characters");
     setCharacters((prev) => {
       const copy = [...prev];
       copy[selectedCharIdx] = { ...copy[selectedCharIdx], [field]: value };
@@ -414,7 +549,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
   };
 
   const updateCharNested = (parent: string, field: string, value: any) => {
-    markDirty();
+    markDirty("characters");
     setCharacters((prev) => {
       const copy = [...prev];
       const existing = copy[selectedCharIdx]?.[parent] ?? {};
@@ -426,6 +561,87 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
     });
   };
 
+  const getRawListValue = (
+    key: string,
+    arr: unknown,
+    joiner: string
+  ): string => {
+    if (key in rawListInputs) return rawListInputs[key];
+    return Array.isArray(arr) ? arr.join(joiner) : "";
+  };
+
+  const handleRawListChange = (
+    section: SettingsSectionKey,
+    key: string,
+    rawValue: string
+  ) => {
+    markDirty(section);
+    setRawListInputs((prev) => ({ ...prev, [key]: rawValue }));
+  };
+
+  const commitCharListField = (
+    field: string,
+    key: string,
+    parser: (raw: string) => string[]
+  ) => {
+    if (!(key in rawListInputs)) return;
+    const parsed = parser(rawListInputs[key]);
+    setCharacters((prev) => {
+      const copy = [...prev];
+      if (!copy[selectedCharIdx]) return prev;
+      copy[selectedCharIdx] = { ...copy[selectedCharIdx], [field]: parsed };
+      return copy;
+    });
+    setRawListInputs((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const commitCharNestedListField = (
+    parent: string,
+    field: string,
+    key: string,
+    parser: (raw: string) => string[]
+  ) => {
+    if (!(key in rawListInputs)) return;
+    const parsed = parser(rawListInputs[key]);
+    setCharacters((prev) => {
+      const copy = [...prev];
+      if (!copy[selectedCharIdx]) return prev;
+      const existing = copy[selectedCharIdx]?.[parent] ?? {};
+      copy[selectedCharIdx] = {
+        ...copy[selectedCharIdx],
+        [parent]: { ...existing, [field]: parsed },
+      };
+      return copy;
+    });
+    setRawListInputs((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const commitRawListInput = (
+    key: string,
+    parser: (raw: string) => string[],
+    onCommit: (parsed: string[]) => void
+  ) => {
+    if (!(key in rawListInputs)) return;
+    const parsed = parser(rawListInputs[key]);
+    onCommit(parsed);
+    setRawListInputs((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
   const addCharacter = () => {
     const newChar = {
       character_id: `new_${Date.now()}`,
@@ -433,13 +649,29 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
       gender: "男",
       age: 20,
       occupation: "待设定",
+      role: "配角",
       status: "active",
       alias: [],
-      appearance: { height: "", build: "", hair: "", eyes: "", clothing_style: "", distinctive_features: [] },
-      personality: { traits: [], core_belief: "", motivation: "", flaw: "", speech_style: "", catchphrases: [] },
-      character_arc: { initial_state: "", final_state: "", turning_points: [] },
+      appearance: {
+        height: "中等身高",
+        build: "匀称",
+        hair: "黑色短发",
+        eyes: "深邃黑眸",
+        clothing_style: "简约常服",
+        distinctive_features: [],
+      },
+      personality: {
+        traits: ["冷静", "谨慎", "重情义"],
+        core_belief: "待补充核心信念",
+        motivation: "待补充核心动机",
+        flaw: "待补充性格缺陷",
+        speech_style: "平实自然",
+        catchphrases: [],
+      },
+      relationships: [],
+      character_arc: null,
     };
-    markDirty();
+    markDirty("characters");
     setCharacters([...characters, newChar]);
     setSelectedCharIdx(characters.length);
     setConfirmDeleteChar(false);
@@ -447,7 +679,16 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
 
   const deleteCharacter = () => {
     if (characters.length <= 1) return;
-    markDirty();
+    const deletedKey = getCharKey(characters[selectedCharIdx], selectedCharIdx);
+    markDirty("characters");
+    setRawListInputs((prev) => {
+      const prefix = `char:${deletedKey}:`;
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) next[k] = v;
+      }
+      return next;
+    });
     setCharacters((prev) => prev.filter((_, i) => i !== selectedCharIdx));
     setSelectedCharIdx(Math.max(0, selectedCharIdx - 1));
     setConfirmDeleteChar(false);
@@ -546,16 +787,32 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
         >
           <span className="inline-flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
-            后台设定已更新，当前有未保存修改
+            后台设定已更新，当前有未保存修改；请先处理冲突后再保存
           </span>
-          <button
-            type="button"
-            onClick={() => settings && hydrateFromSettings(settings, novelId, false)}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            放弃修改并加载最新
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={saveMut.isPending}
+              onClick={() => settings && hydrateFromSettings(settings, novelId, false)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              放弃本地修改并加载最新
+            </button>
+            <button
+              type="button"
+              disabled={saveMut.isPending}
+              onClick={() => handleSave(true)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
+            >
+              {saveMut.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              确认以本地内容覆盖远程
+            </button>
+          </div>
         </div>
       )}
 
@@ -571,7 +828,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                   className={inputCls + " resize-y leading-6"}
                   value={era}
                   onChange={(e) => {
-                    markDirty();
+                    markDirty("world");
                     setEra(e.target.value);
                   }}
                   placeholder="如: 仙侠世界"
@@ -584,7 +841,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                   className={inputCls + " resize-y leading-6"}
                   value={location}
                   onChange={(e) => {
-                    markDirty();
+                    markDirty("world");
                     setLocation(e.target.value);
                   }}
                   placeholder="如: 天元大陆"
@@ -598,7 +855,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                 className={inputCls}
                 value={powerName}
                 onChange={(e) => {
-                  markDirty();
+                  markDirty("world");
                   setPowerName(e.target.value);
                 }}
                 placeholder="如: 灵气修炼"
@@ -621,7 +878,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                       className={inputCls}
                       value={level.name}
                       onChange={(e) => {
-                        markDirty();
+                        markDirty("world");
                         const copy = [...powerLevels];
                         copy[i] = { ...copy[i], name: e.target.value };
                         setPowerLevels(copy);
@@ -633,7 +890,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                       className={inputCls + " resize-y leading-6"}
                       value={level.description}
                       onChange={(e) => {
-                        markDirty();
+                        markDirty("world");
                         const copy = [...powerLevels];
                         copy[i] = { ...copy[i], description: e.target.value };
                         setPowerLevels(copy);
@@ -645,7 +902,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                       className={inputCls + " resize-y leading-6"}
                       value={level.abilities}
                       onChange={(e) => {
-                        markDirty();
+                        markDirty("world");
                         const copy = [...powerLevels];
                         copy[i] = { ...copy[i], abilities: e.target.value };
                         setPowerLevels(copy);
@@ -657,7 +914,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                       aria-label={`删除第 ${i + 1} 个等级`}
                       className="mt-2 text-slate-400 hover:text-rose-500"
                       onClick={() => {
-                        markDirty();
+                        markDirty("world");
                         setPowerLevels(powerLevels.filter((_, j) => j !== i));
                       }}
                     >
@@ -669,7 +926,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                   type="button"
                   className="text-xs font-semibold text-accent hover:underline"
                   onClick={() => {
-                    markDirty();
+                    markDirty("world");
                     setPowerLevels([
                       ...powerLevels,
                       { name: "", description: "", abilities: "" },
@@ -688,7 +945,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                 className={inputCls + " min-h-[80px] resize-y leading-6"}
                 value={rules}
                 onChange={(e) => {
-                  markDirty();
+                  markDirty("world");
                   setRules(e.target.value);
                 }}
                 placeholder="每行一条世界规则..."
@@ -709,7 +966,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                       className={inputCls}
                       value={t.term}
                       onChange={(e) => {
-                        markDirty();
+                        markDirty("world");
                         const copy = [...terms];
                         copy[i] = { ...copy[i], term: e.target.value };
                         setTerms(copy);
@@ -721,7 +978,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                       className={inputCls + " resize-y leading-6"}
                       value={t.desc}
                       onChange={(e) => {
-                        markDirty();
+                        markDirty("world");
                         const copy = [...terms];
                         copy[i] = { ...copy[i], desc: e.target.value };
                         setTerms(copy);
@@ -733,7 +990,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                       aria-label={`删除专有名词 ${t.term || i + 1}`}
                       className="mt-2 text-slate-400 hover:text-rose-500"
                       onClick={() => {
-                        markDirty();
+                        markDirty("world");
                         setTerms(terms.filter((_, j) => j !== i));
                       }}
                     >
@@ -745,7 +1002,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                   type="button"
                   className="text-xs font-semibold text-accent hover:underline"
                   onClick={() => {
-                    markDirty();
+                    markDirty("world");
                     setTerms([...terms, { term: "", desc: "" }]);
                   }}
                 >
@@ -757,7 +1014,17 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
 
             {/* Action buttons */}
             <div className="flex flex-wrap gap-3 border-t border-slate-100 pt-4">
-              <button type="button" className={btnPrimary} onClick={handleSave} disabled={saveMut.isPending}>
+              <button
+                type="button"
+                className={btnPrimary}
+                onClick={() => handleSave(false)}
+                disabled={saveMut.isPending || hasRemoteUpdate || !isDirty}
+                title={
+                  hasRemoteUpdate
+                    ? "后台设定已更新，请先在顶部冲突提示中选择加载最新或确认覆盖"
+                    : undefined
+                }
+              >
                 {saveMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                 保存设定
               </button>
@@ -920,7 +1187,22 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                   </div>
                   <div>
                     <label className={labelCls}>年龄</label>
-                    <input type="number" className={inputCls} value={currentChar.age ?? 18} onChange={(e) => updateChar("age", Number(e.target.value))} />
+                    <input
+                      type="number"
+                      min={0}
+                      max={1000000}
+                      className={inputCls}
+                      value={currentChar.age ?? 18}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        updateChar(
+                          "age",
+                          Number.isFinite(n)
+                            ? Math.max(0, Math.min(1_000_000, Math.trunc(n)))
+                            : 0
+                        );
+                      }}
+                    />
                   </div>
                   <div>
                     <label className={labelCls}>职业</label>
@@ -931,19 +1213,50 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className={labelCls}>状态</label>
-                    <select className={inputCls} value={currentChar.status ?? "active"} onChange={(e) => updateChar("status", e.target.value)}>
-                      <option value="active">活跃</option>
-                      <option value="inactive">不活跃</option>
-                      <option value="deceased">死亡</option>
-                    </select>
+                    {(() => {
+                      const currentStatus = String(currentChar.status ?? "active");
+                      const hasUnknownStatus =
+                        Boolean(currentStatus) &&
+                        !CHARACTER_STATUS_OPTIONS.some(
+                          (opt) => opt.value === currentStatus
+                        );
+                      return (
+                        <select
+                          className={inputCls}
+                          value={currentStatus}
+                          onChange={(e) => updateChar("status", e.target.value)}
+                        >
+                          {CHARACTER_STATUS_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                          {hasUnknownStatus && (
+                            <option value={currentStatus}>
+                              {currentStatus}（旧值）
+                            </option>
+                          )}
+                        </select>
+                      );
+                    })()}
                   </div>
                   <div>
                     <label className={labelCls}>别名（逗号分隔）</label>
-                    <input
-                      className={inputCls}
-                      value={(currentChar.alias ?? []).join(", ")}
-                      onChange={(e) => updateChar("alias", e.target.value.split(",").map((a: string) => a.trim()).filter(Boolean))}
-                    />
+                    {(() => {
+                      const fieldKey = `char:${currentCharKey}:alias`;
+                      return (
+                        <input
+                          className={inputCls}
+                          value={getRawListValue(fieldKey, currentChar.alias, ", ")}
+                          onChange={(e) =>
+                            handleRawListChange("characters", fieldKey, e.target.value)
+                          }
+                          onBlur={() =>
+                            commitCharListField("alias", fieldKey, splitCommaList)
+                          }
+                        />
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -969,17 +1282,30 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                     ))}
                     <div>
                       <label className={labelCls}>特征（逗号分隔）</label>
-                      <input
-                        className={inputCls}
-                        value={(currentChar.appearance?.distinctive_features ?? []).join(", ")}
-                        onChange={(e) =>
-                          updateCharNested(
-                            "appearance",
-                            "distinctive_features",
-                            e.target.value.split(",").map((f: string) => f.trim()).filter(Boolean)
-                          )
-                        }
-                      />
+                      {(() => {
+                        const fieldKey = `char:${currentCharKey}:distinctive_features`;
+                        return (
+                          <input
+                            className={inputCls}
+                            value={getRawListValue(
+                              fieldKey,
+                              currentChar.appearance?.distinctive_features,
+                              ", "
+                            )}
+                            onChange={(e) =>
+                              handleRawListChange("characters", fieldKey, e.target.value)
+                            }
+                            onBlur={() =>
+                              commitCharNestedListField(
+                                "appearance",
+                                "distinctive_features",
+                                fieldKey,
+                                splitCommaList
+                              )
+                            }
+                          />
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -989,14 +1315,31 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                   <p className="mb-2 text-xs font-semibold uppercase tracking-[0.15em] text-accent">性格</p>
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className={labelCls}>性格特质（逗号分隔）</label>
-                      <input
-                        className={inputCls}
-                        value={(currentChar.personality?.traits ?? []).join(", ")}
-                        onChange={(e) =>
-                          updateCharNested("personality", "traits", e.target.value.split(",").map((t: string) => t.trim()).filter(Boolean))
-                        }
-                      />
+                      <label className={labelCls}>性格特质（逗号分隔，3–7 项）</label>
+                      {(() => {
+                        const fieldKey = `char:${currentCharKey}:traits`;
+                        return (
+                          <input
+                            className={inputCls}
+                            value={getRawListValue(
+                              fieldKey,
+                              currentChar.personality?.traits,
+                              ", "
+                            )}
+                            onChange={(e) =>
+                              handleRawListChange("characters", fieldKey, e.target.value)
+                            }
+                            onBlur={() =>
+                              commitCharNestedListField(
+                                "personality",
+                                "traits",
+                                fieldKey,
+                                splitCommaList
+                              )
+                            }
+                          />
+                        );
+                      })()}
                     </div>
                     <div>
                       <label className={labelCls}>说话风格</label>
@@ -1032,13 +1375,30 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                     </div>
                     <div>
                       <label className={labelCls}>口头禅（逗号分隔）</label>
-                      <input
-                        className={inputCls}
-                        value={(currentChar.personality?.catchphrases ?? []).join(", ")}
-                        onChange={(e) =>
-                          updateCharNested("personality", "catchphrases", e.target.value.split(",").map((p: string) => p.trim()).filter(Boolean))
-                        }
-                      />
+                      {(() => {
+                        const fieldKey = `char:${currentCharKey}:catchphrases`;
+                        return (
+                          <input
+                            className={inputCls}
+                            value={getRawListValue(
+                              fieldKey,
+                              currentChar.personality?.catchphrases,
+                              ", "
+                            )}
+                            onChange={(e) =>
+                              handleRawListChange("characters", fieldKey, e.target.value)
+                            }
+                            onBlur={() =>
+                              commitCharNestedListField(
+                                "personality",
+                                "catchphrases",
+                                fieldKey,
+                                splitCommaList
+                              )
+                            }
+                          />
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -1071,9 +1431,19 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
             )}
 
             {/* Save button */}
-            <button type="button" className={btnPrimary} onClick={handleSave} disabled={saveMut.isPending}>
+            <button
+              type="button"
+              className={btnPrimary}
+              onClick={() => handleSave(false)}
+              disabled={saveMut.isPending || hasRemoteUpdate || !isDirty}
+              title={
+                hasRemoteUpdate
+                  ? "后台设定已更新，请先在顶部冲突提示中选择加载最新或确认覆盖"
+                  : undefined
+              }
+            >
               {saveMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-              保存全部设定
+              保存设定
             </button>
             {saveMut.isSuccess && <p className="text-xs text-emerald-600">设定已保存</p>}
             {saveMut.isError && <p className="text-xs text-rose-600">保存失败：{(saveMut.error as Error)?.message}</p>}
@@ -1096,7 +1466,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                     className={inputCls + " resize-y leading-6"}
                     value={mainStoryline.protagonist_goal ?? ""}
                     onChange={(e) => {
-                      markDirty();
+                      markDirty("outline");
                       setMainStoryline({ ...mainStoryline, protagonist_goal: e.target.value });
                     }}
                   />
@@ -1108,7 +1478,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                     className={inputCls + " resize-y leading-6"}
                     value={mainStoryline.core_conflict ?? ""}
                     onChange={(e) => {
-                      markDirty();
+                      markDirty("outline");
                       setMainStoryline({ ...mainStoryline, core_conflict: e.target.value });
                     }}
                   />
@@ -1120,7 +1490,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                     className={inputCls + " resize-y leading-6"}
                     value={mainStoryline.stakes ?? ""}
                     onChange={(e) => {
-                      markDirty();
+                      markDirty("outline");
                       setMainStoryline({ ...mainStoryline, stakes: e.target.value });
                     }}
                   />
@@ -1132,7 +1502,7 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                     className={inputCls + " resize-y leading-6"}
                     value={mainStoryline.character_arc ?? ""}
                     onChange={(e) => {
-                      markDirty();
+                      markDirty("outline");
                       setMainStoryline({ ...mainStoryline, character_arc: e.target.value });
                     }}
                   />
@@ -1158,94 +1528,131 @@ export function SettingsEditorSection({ novelId }: { novelId: string }) {
                   </select>
                 </div>
 
-                {outlineChapters[selectedChIdx] && (
-                  <div className="space-y-3 rounded-[20px] border border-slate-100 p-4">
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {outlineChapters[selectedChIdx] && (() => {
+                  const selectedOutlineCh = outlineChapters[selectedChIdx];
+                  const selectedOutlineKey = getOutlineChapterKey(
+                    selectedOutlineCh,
+                    selectedChIdx
+                  );
+                  const currentMood = String(selectedOutlineCh?.mood ?? "蓄力");
+                  const hasUnknownMood =
+                    Boolean(currentMood) &&
+                    !CHAPTER_MOOD_OPTIONS.includes(currentMood);
+                  const keyEventsFieldKey = `outline:${selectedOutlineKey}:key_events`;
+
+                  return (
+                    <div className="space-y-3 rounded-[20px] border border-slate-100 p-4">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div>
+                          <label className={labelCls}>章节标题</label>
+                          <input
+                            className={inputCls}
+                            value={selectedOutlineCh?.title ?? ""}
+                            onChange={(e) => {
+                              markDirty("outline");
+                              const copy = [...outlineChapters];
+                              copy[selectedChIdx] = { ...copy[selectedChIdx], title: e.target.value };
+                              setOutlineChapters(copy);
+                            }}
+                          />
+                        </div>
+                        <div>
+                          <label className={labelCls}>基调</label>
+                          <select
+                            className={inputCls}
+                            value={currentMood}
+                            onChange={(e) => {
+                              markDirty("outline");
+                              const copy = [...outlineChapters];
+                              copy[selectedChIdx] = { ...copy[selectedChIdx], mood: e.target.value };
+                              setOutlineChapters(copy);
+                            }}
+                          >
+                            {CHAPTER_MOOD_OPTIONS.map((m) => (
+                              <option key={m} value={m}>{m}</option>
+                            ))}
+                            {hasUnknownMood && (
+                              <option value={currentMood}>{currentMood}（旧值）</option>
+                            )}
+                          </select>
+                        </div>
+                      </div>
                       <div>
-                        <label className={labelCls}>章节标题</label>
-                        <input
-                          className={inputCls}
-                          value={outlineChapters[selectedChIdx]?.title ?? ""}
+                        <label className={labelCls}>章节目标</label>
+                        <textarea
+                          rows={2}
+                          className={inputCls + " resize-y leading-6"}
+                          value={selectedOutlineCh?.goal ?? ""}
                           onChange={(e) => {
-                            markDirty();
+                            markDirty("outline");
                             const copy = [...outlineChapters];
-                            copy[selectedChIdx] = { ...copy[selectedChIdx], title: e.target.value };
+                            copy[selectedChIdx] = { ...copy[selectedChIdx], goal: e.target.value };
                             setOutlineChapters(copy);
                           }}
                         />
                       </div>
                       <div>
-                        <label className={labelCls}>基调</label>
-                        <select
-                          className={inputCls}
-                          value={outlineChapters[selectedChIdx]?.mood ?? "蓄力"}
+                        <label className={labelCls}>关键事件（每行一条）</label>
+                        <textarea
+                          className={inputCls + " min-h-[80px] resize-y leading-6"}
+                          value={getRawListValue(
+                            keyEventsFieldKey,
+                            selectedOutlineCh?.key_events,
+                            "\n"
+                          )}
+                          onChange={(e) =>
+                            handleRawListChange("outline", keyEventsFieldKey, e.target.value)
+                          }
+                          onBlur={() =>
+                            commitRawListInput(keyEventsFieldKey, splitLineList, (parsed) => {
+                              setOutlineChapters((prev) => {
+                                const copy = [...prev];
+                                if (!copy[selectedChIdx]) return prev;
+                                copy[selectedChIdx] = {
+                                  ...copy[selectedChIdx],
+                                  key_events: parsed,
+                                };
+                                return copy;
+                              });
+                            })
+                          }
+                          rows={3}
+                        />
+                      </div>
+                      <div>
+                        <label className={labelCls}>章节摘要</label>
+                        <textarea
+                          className={inputCls + " min-h-[76px] resize-y leading-6"}
+                          value={selectedOutlineCh?.chapter_summary ?? ""}
                           onChange={(e) => {
-                            markDirty();
+                            markDirty("outline");
                             const copy = [...outlineChapters];
-                            copy[selectedChIdx] = { ...copy[selectedChIdx], mood: e.target.value };
+                            copy[selectedChIdx] = { ...copy[selectedChIdx], chapter_summary: e.target.value };
                             setOutlineChapters(copy);
                           }}
-                        >
-                          {["蓄力", "爆发", "过渡", "高潮", "低谷", "转折", "平稳"].map((m) => (
-                            <option key={m} value={m}>{m}</option>
-                          ))}
-                        </select>
+                          rows={3}
+                        />
                       </div>
                     </div>
-                    <div>
-                      <label className={labelCls}>章节目标</label>
-                      <textarea
-                        rows={2}
-                        className={inputCls + " resize-y leading-6"}
-                        value={outlineChapters[selectedChIdx]?.goal ?? ""}
-                        onChange={(e) => {
-                          markDirty();
-                          const copy = [...outlineChapters];
-                          copy[selectedChIdx] = { ...copy[selectedChIdx], goal: e.target.value };
-                          setOutlineChapters(copy);
-                        }}
-                      />
-                    </div>
-                    <div>
-                      <label className={labelCls}>关键事件（每行一条）</label>
-                      <textarea
-                        className={inputCls + " min-h-[80px] resize-y leading-6"}
-                        value={(outlineChapters[selectedChIdx]?.key_events ?? []).join("\n")}
-                        onChange={(e) => {
-                          markDirty();
-                          const copy = [...outlineChapters];
-                          copy[selectedChIdx] = {
-                            ...copy[selectedChIdx],
-                            key_events: e.target.value.split("\n").filter((l: string) => l.trim()),
-                          };
-                          setOutlineChapters(copy);
-                        }}
-                        rows={3}
-                      />
-                    </div>
-                    <div>
-                      <label className={labelCls}>章节摘要</label>
-                      <textarea
-                        className={inputCls + " min-h-[76px] resize-y leading-6"}
-                        value={outlineChapters[selectedChIdx]?.chapter_summary ?? ""}
-                        onChange={(e) => {
-                          markDirty();
-                          const copy = [...outlineChapters];
-                          copy[selectedChIdx] = { ...copy[selectedChIdx], chapter_summary: e.target.value };
-                          setOutlineChapters(copy);
-                        }}
-                        rows={3}
-                      />
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
               </>
             )}
 
             {/* Save button */}
-            <button type="button" className={btnPrimary} onClick={handleSave} disabled={saveMut.isPending}>
+            <button
+              type="button"
+              className={btnPrimary}
+              onClick={() => handleSave(false)}
+              disabled={saveMut.isPending || hasRemoteUpdate || !isDirty}
+              title={
+                hasRemoteUpdate
+                  ? "后台设定已更新，请先在顶部冲突提示中选择加载最新或确认覆盖"
+                  : undefined
+              }
+            >
               {saveMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-              保存全部设定
+              保存设定
             </button>
             {saveMut.isSuccess && <p className="text-xs text-emerald-600">设定已保存</p>}
             {saveMut.isError && <p className="text-xs text-rose-600">保存失败：{(saveMut.error as Error)?.message}</p>}

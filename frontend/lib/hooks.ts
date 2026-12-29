@@ -154,6 +154,8 @@ export function useEditNovel(novelId: string) {
     mutationFn: (params: any) => api.editNovel(novelId, params),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["novel", novelId] });
+      qc.invalidateQueries({ queryKey: ["novel-settings", novelId] });
+      qc.invalidateQueries({ queryKey: ["narrative-overview", novelId] });
     },
   });
 }

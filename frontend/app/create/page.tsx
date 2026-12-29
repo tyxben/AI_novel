@@ -162,19 +162,30 @@ function NovelCreateForm({
 }) {
   const router = useRouter();
   const createMut = useCreateNovel();
-  const [genre, setGenre] = useState(preset.genre || "玄幻");
-  const [theme, setTheme] = useState(
-    preset.type === null || preset.type === "novel" ? preset.theme : ""
+  const isNovelPreset = preset.type === "novel";
+  const [genre, setGenre] = useState(
+    isNovelPreset && preset.genre ? preset.genre : "玄幻"
   );
-  const [targetWords, setTargetWords] = useState(preset.targetWords ?? 100000);
-  const [style, setStyle] = useState(preset.style || "webnovel.shuangwen");
-  const [template, setTemplate] = useState(preset.template || "cyclic_upgrade");
+  const [theme, setTheme] = useState(isNovelPreset ? preset.theme : "");
+  const [targetWords, setTargetWords] = useState(
+    isNovelPreset && preset.targetWords ? preset.targetWords : 100000
+  );
+  const [style, setStyle] = useState(
+    isNovelPreset && preset.style ? preset.style : "webnovel.shuangwen"
+  );
+  const [template, setTemplate] = useState(
+    isNovelPreset &&
+      preset.template &&
+      TEMPLATES.some((t) => t.value === preset.template)
+      ? preset.template
+      : "cyclic_upgrade"
+  );
   const [customIdeas, setCustomIdeas] = useState("");
   const [authorName, setAuthorName] = useState("");
   const [audience, setAudience] = useState("通用");
 
   useEffect(() => {
-    if (preset.type && preset.type !== "novel") return;
+    if (preset.type !== "novel") return;
     if (preset.genre) setGenre(preset.genre);
     if (preset.theme) setTheme(preset.theme);
     if (preset.style) setStyle(preset.style);

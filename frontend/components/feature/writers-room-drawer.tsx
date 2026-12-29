@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { BookOpen, AlertTriangle, Sparkles, RefreshCw, X, Loader2 } from "lucide-react";
 import { API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
 import { formatSeverityLabel, formatStyleLabel } from "@/lib/labels";
+import { useBodyScrollLock, useTopModalEscape } from "@/lib/modal-stack";
 
 const ISSUE_TYPE_LABELS: Record<string, string> = {
   outline: "大纲级冲突",
@@ -153,7 +154,6 @@ export function WritersRoomDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const onCloseRef = useRef(onClose);
 
   useEffect(() => {
     setMounted(true);
@@ -161,10 +161,6 @@ export function WritersRoomDrawer({
       abortRef.current?.abort();
     };
   }, []);
-
-  useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
 
   const loadTelemetry = useCallback(async () => {
     abortRef.current?.abort();
@@ -198,19 +194,8 @@ export function WritersRoomDrawer({
     }
   }, [novelId]);
 
-  useEffect(() => {
-    if (!open) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current();
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
+  useBodyScrollLock(open);
+  useTopModalEscape(open, onClose);
 
   useEffect(() => {
     if (!open) {

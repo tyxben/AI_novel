@@ -175,6 +175,7 @@ function formatEventTime(iso: string): string {
 function categoryBadgeClass(category: string): string {
   switch (category) {
     case "d1":
+    case "d1_gate":
     case "decision_gate":
       return "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200";
     case "llm":
@@ -195,8 +196,9 @@ function categoryLabelText(category: string): string {
     case "llm":
       return "LLM";
     case "d1":
+    case "d1_gate":
     case "decision_gate":
-      return "d1-2B";
+      return "d1-2B 本地决策";
     case "image":
       return "生图";
     case "video":
@@ -477,7 +479,6 @@ export default function AnalyticsPage() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [hideTestRecords, setHideTestRecords] = useState<boolean>(true);
-  const userToggledHideTestRef = useRef<boolean>(false);
 
   // Two-step inline clear confirmation state (no window.confirm)
   const [confirmClear, setConfirmClear] = useState<boolean>(false);
@@ -500,30 +501,38 @@ export default function AnalyticsPage() {
     };
   }, []);
 
-  const fetchSummary = useCallback(async (targetDays: number, targetProjectId: string) => {
-    fetchAbortRef.current?.abort();
-    const controller = new AbortController();
-    fetchAbortRef.current = controller;
-    let timedOut = false;
-    const timeoutId = window.setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, 10_000);
+  const fetchSummary = useCallback(
+    async (
+      targetDays: number,
+      targetProjectId: string,
+      excludeTest: boolean
+    ) => {
+      fetchAbortRef.current?.abort();
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 10_000);
 
-    setLoading(true);
-    setError(null);
+      setLoading(true);
+      setError(null);
 
-    try {
-      const qs = new URLSearchParams({ days: String(targetDays) });
-      if (targetProjectId) {
-        qs.set("project_id", targetProjectId);
-      }
+      try {
+        const qs = new URLSearchParams({
+          days: String(targetDays),
+          exclude_test: excludeTest ? "true" : "false",
+        });
+        if (targetProjectId) {
+          qs.set("project_id", targetProjectId);
+        }
 
-      const res = await fetch(`${API_BASE}/api/analytics/summary?${qs.toString()}`, {
-        method: "GET",
-        cache: "no-store",
-        signal: controller.signal,
-      });
+        const res = await fetch(`${API_BASE}/api/analytics/summary?${qs.toString()}`, {
+          method: "GET",
+          cache: "no-store",
+          signal: controller.signal,
+        });
 
       if (!res.ok) {
         throw new Error(await extractHttpError(res));
@@ -580,11 +589,13 @@ export default function AnalyticsPage() {
         }
       }
     }
-  }, []);
+  },
+  []
+  );
 
   useEffect(() => {
-    fetchSummary(days, projectId);
-  }, [days, projectId, fetchSummary]);
+    fetchSummary(days, projectId, hideTestRecords);
+  }, [days, projectId, hideTestRecords, fetchSummary]);
 
   const handleClearEvents = async () => {
     clearAbortRef.current?.abort();
@@ -618,7 +629,7 @@ export default function AnalyticsPage() {
         type: "ok",
         text: `已清空 ${deletedCount} 条统计事件记录。`,
       });
-      await fetchSummary(days, "");
+      await fetchSummary(days, "", hideTestRecords);
     } catch (e) {
       if (!mountedRef.current) return;
       if (isAbortError(e)) {
@@ -672,47 +683,9 @@ export default function AnalyticsPage() {
   const dailyTrend = summary?.daily_trend ?? [];
   const recentEvents = summary?.recent_events ?? [];
 
-  const testModelCount = useMemo(
-    () => byModel.filter((m) => isTestRecord(m.provider, m.model)).length,
-    [byModel]
-  );
-  const testEventCount = useMemo(
-    () => recentEvents.filter((ev) => isTestRecord(ev.provider, ev.model)).length,
-    [recentEvents]
-  );
-  const hasAnyTestRows = testModelCount > 0 || testEventCount > 0;
-  const hasAnyRealRows = useMemo(
-    () =>
-      byModel.some((m) => !isTestRecord(m.provider, m.model)) ||
-      recentEvents.some((ev) => !isTestRecord(ev.provider, ev.model)),
-    [byModel, recentEvents]
-  );
-
-  // Default to hiding test records when real non-test records exist; if only test records exist, show them by default
-  useEffect(() => {
-    if (!summary || userToggledHideTestRef.current) return;
-    setHideTestRecords(hasAnyRealRows);
-  }, [summary, hasAnyRealRows]);
-
-  const visibleModels = useMemo(
-    () =>
-      hideTestRecords
-        ? byModel.filter((m) => !isTestRecord(m.provider, m.model))
-        : byModel,
-    [byModel, hideTestRecords]
-  );
-
-  const visibleEvents = useMemo(
-    () =>
-      hideTestRecords
-        ? recentEvents.filter((ev) => !isTestRecord(ev.provider, ev.model))
-        : recentEvents,
-    [recentEvents, hideTestRecords]
-  );
-
   const maxModelCost = useMemo(
-    () => Math.max(0.0001, ...visibleModels.map((m) => safeNum(m.cost_cny, 0))),
-    [visibleModels]
+    () => Math.max(0.0001, ...byModel.map((m) => safeNum(m.cost_cny, 0))),
+    [byModel]
   );
 
   const maxCategoryCalls = useMemo(
@@ -795,37 +768,32 @@ export default function AnalyticsPage() {
               ))}
             </select>
 
-            {hasAnyTestRows && (
-              <button
-                type="button"
-                role="switch"
-                aria-checked={hideTestRecords}
-                onClick={() => {
-                  userToggledHideTestRef.current = true;
-                  setHideTestRecords((prev) => !prev);
-                }}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={hideTestRecords}
+              onClick={() => setHideTestRecords((prev) => !prev)}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition",
+                hideTestRecords
+                  ? "border-indigo-200 bg-indigo-50 text-indigo-700"
+                  : "border-slate-200 bg-white text-slate-600 hover:bg-shell"
+              )}
+            >
+              <span
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition",
-                  hideTestRecords
-                    ? "border-indigo-200 bg-indigo-50 text-indigo-700"
-                    : "border-slate-200 bg-white text-slate-600 hover:bg-shell"
+                  "h-2 w-2 rounded-full",
+                  hideTestRecords ? "bg-indigo-600" : "bg-slate-300"
                 )}
-              >
-                <span
-                  className={cn(
-                    "h-2 w-2 rounded-full",
-                    hideTestRecords ? "bg-indigo-600" : "bg-slate-300"
-                  )}
-                />
-                隐藏测试记录
-              </button>
-            )}
+              />
+              {hideTestRecords ? "已隐藏测试记录" : "显示测试记录"}
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => fetchSummary(days, projectId)}
+              onClick={() => fetchSummary(days, projectId, hideTestRecords)}
               disabled={loading}
               className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-shell disabled:opacity-50"
             >
@@ -889,11 +857,26 @@ export default function AnalyticsPage() {
             <span>无法加载统计数据：{error}</span>
             <button
               type="button"
-              onClick={() => fetchSummary(days, projectId)}
+              onClick={() => fetchSummary(days, projectId, hideTestRecords)}
               className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-white px-3 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-50"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               重试
+            </button>
+          </div>
+        )}
+
+        {!loading && !error && summary && hideTestRecords && totalCalls === 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[20px] border border-amber-200 bg-amber-50/70 px-5 py-3.5 text-xs text-amber-900">
+            <span>
+              当前已隐藏测试记录，近 {days} 天暂无正式调用统计。如仅运行过测试或联调任务，可切换包含测试数据查看。
+            </span>
+            <button
+              type="button"
+              onClick={() => setHideTestRecords(false)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-700"
+            >
+              显示测试记录
             </button>
           </div>
         )}
@@ -1101,15 +1084,15 @@ export default function AnalyticsPage() {
                   模型花费分布
                 </div>
 
-                {visibleModels.length === 0 ? (
+                {byModel.length === 0 ? (
                   <p className="rounded-xl border border-dashed border-slate-200 bg-shell/40 px-4 py-6 text-center text-xs text-slate-500">
-                    {byModel.length > 0 && hideTestRecords
-                      ? "测试模型记录已隐藏，可点击上方「隐藏测试记录」切换查看。"
+                    {hideTestRecords
+                      ? "暂无正式模型调用数据，可点击上方「已隐藏测试记录」切换查看测试数据。"
                       : "暂无模型调用数据。"}
                   </p>
                 ) : (
                   <div className="space-y-3">
-                    {visibleModels.map((m, idx) => {
+                    {byModel.map((m, idx) => {
                       const pct = Math.min(
                         100,
                         Math.max(4, (safeNum(m.cost_cny) / maxModelCost) * 100)
@@ -1173,7 +1156,10 @@ export default function AnalyticsPage() {
                         100,
                         Math.max(5, (safeNum(c.calls) / maxCategoryCalls) * 100)
                       );
-                      const isD1 = c.category === "d1" || c.category === "decision_gate";
+                      const isD1 =
+                        c.category === "d1" ||
+                        c.category === "d1_gate" ||
+                        c.category === "decision_gate";
                       const catLatency = safeNum(c.avg_latency_ms);
                       return (
                         <div key={`${c.category || "other"}-${idx}`} className="space-y-1">
@@ -1224,10 +1210,10 @@ export default function AnalyticsPage() {
           title="近期调用明细"
           description="实时记录每次模型推理、多模态生成与 d1-2B 拦截事件的耗时与费用。"
         >
-          {visibleEvents.length === 0 ? (
+          {recentEvents.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-slate-200 bg-shell/40 px-4 py-10 text-center text-xs text-slate-500">
-              {recentEvents.length > 0 && hideTestRecords
-                ? "近期均为测试记录且已隐藏，可点击上方「隐藏测试记录」切换查看。"
+              {hideTestRecords
+                ? "当前暂无正式调用事件记录，可点击上方「已隐藏测试记录」切换查看测试数据。"
                 : "暂无调用事件记录。"}
             </div>
           ) : (
@@ -1245,7 +1231,7 @@ export default function AnalyticsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {visibleEvents.map((ev, idx) => {
+                  {recentEvents.map((ev, idx) => {
                     const isTest = isTestRecord(ev.provider, ev.model);
                     return (
                       <tr

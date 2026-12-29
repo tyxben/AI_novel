@@ -47,6 +47,7 @@ import {
   ArrowUpRight,
   RotateCw,
   ArrowLeft,
+  AlertTriangle,
 } from "lucide-react";
 
 function TabLoadingFallback() {
@@ -377,6 +378,22 @@ export default function NovelDetailPage({
           qc.invalidateQueries({ queryKey: ["novel", id] });
           qc.removeQueries({ queryKey: ["chapter", id] });
           qc.invalidateQueries({ queryKey: ["novel-settings", id] });
+          // Invalidate narrative control queries (both actual hook keys & canonical aliases)
+          qc.invalidateQueries({ queryKey: ["narrative-overview", id] });
+          qc.invalidateQueries({ queryKey: ["narrative-debts", id] });
+          qc.invalidateQueries({ queryKey: ["volumes-summary", id] });
+          qc.invalidateQueries({ queryKey: ["narrative-volumes", id] });
+          qc.invalidateQueries({ queryKey: ["story-arcs", id] });
+          qc.invalidateQueries({ queryKey: ["narrative-arcs", id] });
+          qc.invalidateQueries({ queryKey: ["knowledge-graph", id] });
+          qc.invalidateQueries({ queryKey: ["narrative-graph", id] });
+          qc.invalidateQueries({ queryKey: ["chapter-brief", id] });
+
+          if (finalTask.status === "completed" && typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent("ai-novel:novel-updated", { detail: { novelId: id } })
+            );
+          }
         },
         onError: () => {
           streams.delete(taskId);
@@ -397,7 +414,7 @@ export default function NovelDetailPage({
     };
   }, [id]);
 
-  if (isLoading) {
+  if (isLoading && !novel) {
     return (
       <div className="flex items-center justify-center py-24 text-slate-500">
         <Loader2 className="mr-2 h-5 w-5 animate-spin" />
@@ -406,7 +423,7 @@ export default function NovelDetailPage({
     );
   }
 
-  if (isError) {
+  if (isError && !novel) {
     return (
       <>
         <PageHeader
@@ -531,6 +548,37 @@ export default function NovelDetailPage({
           open={ipDeckOpen}
           onClose={handleCloseIpDeck}
         />
+      )}
+
+      {/* Non-destructive warning banner when background refetch fails while cached novel exists */}
+      {isError && novel && (
+        <div className="px-6 pt-4 md:px-8">
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+          >
+            <span className="inline-flex items-center gap-2 font-medium">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+              <span>
+                后台刷新项目数据失败，当前未保存内容已保留
+                {(error as Error)?.message ? `（${(error as Error).message}）` : ""}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              disabled={isFetching}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
+            >
+              {isFetching ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RotateCw className="h-3.5 w-3.5" />
+              )}
+              重试
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Main Workspace Area */}

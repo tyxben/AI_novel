@@ -165,12 +165,14 @@ def _format_device_label(hw: dict[str, Any]) -> str:
 def analytics_summary(
     days: int = Query(30, ge=1, le=365),
     project_id: str | None = None,
+    exclude_test: bool = Query(False),
 ) -> dict[str, Any]:
     """Return aggregated cost, token, latency, and d1-2B savings analytics."""
     summary = get_analytics_summary(
         days=days,
         project_id=project_id,
         workspace=Path(get_workspace()),
+        exclude_test=exclude_test,
     )
     return {"status": "ok", **summary}
 

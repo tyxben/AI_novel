@@ -379,20 +379,32 @@ export function ChaptersSection({
   const [filterStatus, setFilterStatus] = useState<FilterStatus>("all");
   const [fontSize, setFontSize] = useState<ReaderFontSize>("md");
   const [isDirtyEdit, setIsDirtyEdit] = useState(false);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [pendingSwitchChapter, setPendingSwitchChapter] = useState<number | null>(null);
   const [loadedWordCounts, setLoadedWordCounts] = useState<Record<number, number>>({});
   const isDirtyEditRef = useRef(false);
   isDirtyEditRef.current = isDirtyEdit;
-  const lastHandledJumpRef = useRef<{ chapterNum: number | null | undefined; nonce: number | undefined }>({
-    chapterNum: initialChapterNum,
-    nonce: initialChapterNonce,
-  });
+  const selectedChapterNumRef = useRef<number | null>(selectedChapterNum);
+  selectedChapterNumRef.current = selectedChapterNum;
+  const lastHandledJumpNonceRef = useRef<{
+    chapterNum: number | null | undefined;
+    nonce: number | undefined;
+  }>(
+    initialChapterNum != null &&
+      chapters.some((ch) => ch.chapter_number === initialChapterNum)
+      ? { chapterNum: initialChapterNum, nonce: initialChapterNonce }
+      : { chapterNum: undefined, nonce: undefined }
+  );
 
-  // Reset cached char counts & pending switch when switching novels
+  // Reset pending switch when switching novels
   useEffect(() => {
-    setLoadedWordCounts({});
     setPendingSwitchChapter(null);
   }, [novelId]);
+
+  // Clear cached chapter char counts whenever novelId or server chapters array updates
+  useEffect(() => {
+    setLoadedWordCounts({});
+  }, [novelId, chapters]);
 
   // Clear pending switch banner if draft is no longer dirty
   useEffect(() => {
@@ -403,26 +415,29 @@ export function ChaptersSection({
 
   // Sync external navigation jump requests (e.g. from OverviewSection), guarding dirty edits
   useEffect(() => {
-    const prev = lastHandledJumpRef.current;
+    if (initialChapterNum == null) return;
+    const prev = lastHandledJumpNonceRef.current;
     if (prev.chapterNum === initialChapterNum && prev.nonce === initialChapterNonce) {
       return;
     }
-    lastHandledJumpRef.current = { chapterNum: initialChapterNum, nonce: initialChapterNonce };
-    if (
-      initialChapterNum != null &&
-      chapters.some((ch) => ch.chapter_number === initialChapterNum)
-    ) {
-      if (isDirtyEditRef.current) {
-        setSelectedChapterNum((curr) => {
-          if (curr !== initialChapterNum) {
-            setPendingSwitchChapter(initialChapterNum);
-          }
-          return curr;
-        });
-      } else {
+    // Validate target chapter exists BEFORE consuming the jump nonce
+    if (!chapters.some((ch) => ch.chapter_number === initialChapterNum)) {
+      return;
+    }
+    lastHandledJumpNonceRef.current = {
+      chapterNum: initialChapterNum,
+      nonce: initialChapterNonce,
+    };
+
+    if (isDirtyEditRef.current) {
+      if (selectedChapterNumRef.current === initialChapterNum) {
         setPendingSwitchChapter(null);
-        setSelectedChapterNum(initialChapterNum);
+      } else {
+        setPendingSwitchChapter(initialChapterNum);
       }
+    } else {
+      setPendingSwitchChapter(null);
+      setSelectedChapterNum(initialChapterNum);
     }
   }, [initialChapterNum, initialChapterNonce, chapters]);
 
@@ -491,6 +506,7 @@ export function ChaptersSection({
 
   const handleRequestSelectChapter = useCallback(
     (nextChapterNum: number) => {
+      if (isSavingEdit) return;
       if (nextChapterNum === selectedChapter?.chapter_number) {
         setPendingSwitchChapter(null);
         return;
@@ -502,7 +518,7 @@ export function ChaptersSection({
       setPendingSwitchChapter(null);
       setSelectedChapterNum(nextChapterNum);
     },
-    [isDirtyEdit, selectedChapter?.chapter_number]
+    [isDirtyEdit, isSavingEdit, selectedChapter?.chapter_number]
   );
 
   const handleConfirmSwitchChapter = useCallback((nextChapterNum: number) => {
@@ -674,13 +690,14 @@ export function ChaptersSection({
               key={pill.key}
               type="button"
               onClick={() => setFilterStatus(pill.key)}
-              className={`rounded-lg py-1 text-[11px] font-semibold transition ${
+              title={pill.label}
+              className={`truncate rounded-lg px-1 py-1 text-[11px] font-semibold transition ${
                 filterStatus === pill.key
                   ? "bg-white text-accent shadow-sm"
                   : "text-slate-500 hover:text-ink"
               }`}
             >
-              {pill.label.split(" ")[0]}
+              {pill.label}
             </button>
           ))}
         </div>
@@ -699,8 +716,9 @@ export function ChaptersSection({
                 <button
                   key={ch.chapter_number}
                   type="button"
+                  disabled={isSavingEdit}
                   onClick={() => handleRequestSelectChapter(ch.chapter_number)}
-                  className={`group flex w-full items-start gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition ${
+                  className={`group flex w-full items-start gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition disabled:cursor-not-allowed disabled:opacity-60 ${
                     isSelected
                       ? "bg-accent/10 border-accent/30 text-accent"
                       : "border-transparent hover:bg-shell text-ink"
@@ -773,6 +791,7 @@ export function ChaptersSection({
           nextChapter={nextChapter}
           onSelectChapter={handleRequestSelectChapter}
           onDirtyChange={setIsDirtyEdit}
+          onSavingChange={setIsSavingEdit}
           onLoadedWordCount={handleLoadedWordCount}
           pendingSwitchChapter={pendingSwitchChapter}
           onConfirmSwitch={handleConfirmSwitchChapter}
@@ -800,6 +819,7 @@ export function ChapterEditor({
   nextChapter,
   onSelectChapter,
   onDirtyChange,
+  onSavingChange,
   onLoadedWordCount,
   pendingSwitchChapter = null,
   onConfirmSwitch,
@@ -820,6 +840,7 @@ export function ChapterEditor({
   nextChapter?: any | null;
   onSelectChapter?: (chapterNum: number) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onSavingChange?: (saving: boolean) => void;
   onLoadedWordCount?: (chapterNum: number, count: number) => void;
   pendingSwitchChapter?: number | null;
   onConfirmSwitch?: (chapterNum: number) => void;
@@ -865,12 +886,28 @@ export function ChapterEditor({
   >({});
   const rewriteAbortRef = useRef<AbortController | null>(null);
   const chapterNumRef = useRef<number>(chapterNum);
+  const draftRevisionRef = useRef<number>(0);
+  const navRequestIdRef = useRef<number>(0);
 
   const undoHistory = undoHistoryByChapter[chapterNum] ?? [];
 
   useEffect(() => {
     chapterNumRef.current = chapterNum;
   }, [chapterNum]);
+
+  useEffect(() => {
+    navRequestIdRef.current += 1;
+  }, [chapterNum, pendingSwitchChapter]);
+
+  useEffect(() => {
+    onSavingChange?.(saveMut.isPending);
+  }, [saveMut.isPending, onSavingChange]);
+
+  useEffect(() => {
+    return () => {
+      onSavingChange?.(false);
+    };
+  }, [onSavingChange]);
 
   const clearChapterUndoHistory = useCallback((targetChapterNum: number) => {
     setUndoHistoryByChapter((prev) => {
@@ -897,6 +934,7 @@ export function ChapterEditor({
 
   // Reset per-chapter transient editor/proofread/rewrite state when switching chapters
   useEffect(() => {
+    draftRevisionRef.current += 1;
     rewriteAbortRef.current?.abort();
     rewriteAbortRef.current = null;
     setEditing(false);
@@ -958,19 +996,28 @@ export function ChapterEditor({
   }, [isDirtyEdit]);
 
   const handleStartEdit = () => {
+    draftRevisionRef.current += 1;
     setEditText(data?.text ?? "");
     setEditing(true);
   };
 
   const handleSave = () => {
+    if (saveMut.isPending) return;
     const targetChapterNum = chapterNum;
+    const submittedText = editText;
+    const submittedRevision = draftRevisionRef.current;
+    const submittedNavId = navRequestIdRef.current;
     saveMut.mutate(
-      { chapterNum: targetChapterNum, text: editText },
+      { chapterNum: targetChapterNum, text: submittedText },
       {
         onSuccess: () => {
           clearChapterUndoHistory(targetChapterNum);
-          onLoadedWordCount?.(targetChapterNum, countChapterChars(editText));
-          if (chapterNumRef.current === targetChapterNum) {
+          onLoadedWordCount?.(targetChapterNum, countChapterChars(submittedText));
+          if (
+            chapterNumRef.current === targetChapterNum &&
+            draftRevisionRef.current === submittedRevision &&
+            navRequestIdRef.current === submittedNavId
+          ) {
             setEditing(false);
           }
         },
@@ -979,25 +1026,34 @@ export function ChapterEditor({
   };
 
   const handleSaveAndSwitch = async () => {
-    if (pendingSwitchChapter == null) return;
+    if (pendingSwitchChapter == null || saveMut.isPending) return;
     const targetChapterNum = chapterNum;
     const nextChapterNum = pendingSwitchChapter;
+    const submittedText = editText;
+    const submittedRevision = draftRevisionRef.current;
+    const submittedNavId = navRequestIdRef.current;
     try {
-      await saveMut.mutateAsync({ chapterNum: targetChapterNum, text: editText });
+      await saveMut.mutateAsync({ chapterNum: targetChapterNum, text: submittedText });
       clearChapterUndoHistory(targetChapterNum);
-      onLoadedWordCount?.(targetChapterNum, countChapterChars(editText));
-      if (chapterNumRef.current === targetChapterNum) {
+      onLoadedWordCount?.(targetChapterNum, countChapterChars(submittedText));
+      if (
+        chapterNumRef.current === targetChapterNum &&
+        draftRevisionRef.current === submittedRevision &&
+        navRequestIdRef.current === submittedNavId
+      ) {
         setEditing(false);
+        onConfirmSwitch?.(nextChapterNum);
       }
-      onConfirmSwitch?.(nextChapterNum);
     } catch {
       // Save error is displayed inline via saveMut.isError
     }
   };
 
   const handleDiscardAndSwitch = () => {
-    if (pendingSwitchChapter == null) return;
+    if (pendingSwitchChapter == null || saveMut.isPending) return;
     const nextChapterNum = pendingSwitchChapter;
+    draftRevisionRef.current += 1;
+    navRequestIdRef.current += 1;
     setEditing(false);
     setEditText(data?.text ?? "");
     onConfirmSwitch?.(nextChapterNum);
@@ -1029,6 +1085,7 @@ export function ChapterEditor({
           clearChapterUndoHistory(targetChapterNum);
           if (chapterNumRef.current !== targetChapterNum) return;
           if (result?.text) {
+            draftRevisionRef.current += 1;
             setEditText(result.text);
             setEditing(true);
           }
@@ -1281,6 +1338,7 @@ export function ChapterEditor({
       baseText.slice(endIdx);
 
     const targetChapterNum = chapterNum;
+    const submittedRevision = draftRevisionRef.current;
     saveMut.mutate(
       { chapterNum: targetChapterNum, text: newText },
       {
@@ -1292,7 +1350,13 @@ export function ChapterEditor({
               baseText,
             ],
           }));
-          if (chapterNumRef.current !== targetChapterNum) return;
+          if (
+            chapterNumRef.current !== targetChapterNum ||
+            draftRevisionRef.current !== submittedRevision
+          ) {
+            return;
+          }
+          draftRevisionRef.current += 1;
           setEditText(newText);
           setRewriteStatus("idle");
           setRewriteResult(null);
@@ -1340,6 +1404,7 @@ export function ChapterEditor({
             };
           });
           if (chapterNumRef.current !== targetChapterNum) return;
+          draftRevisionRef.current += 1;
           setEditText(previousText);
           setSelection(null);
           setRewriteToast("已撤销上次局部精修并恢复原文。");
@@ -1447,7 +1512,9 @@ export function ChapterEditor({
               <button
                 type="button"
                 className={btnCompactSecondary}
+                disabled={saveMut.isPending}
                 onClick={() => {
+                  draftRevisionRef.current += 1;
                   setEditing(false);
                   setEditText(data?.text ?? "");
                 }}
@@ -2155,9 +2222,13 @@ export function ChapterEditor({
                 </div>
                 <textarea
                   ref={textareaRef}
-                  className={`h-[58vh] min-h-[360px] w-full resize-y rounded-2xl border border-slate-200 bg-shell/30 p-5 text-slate-800 outline-none transition focus:border-accent focus:bg-white ${FONT_SIZE_CLASSES[fontSize]}`}
+                  disabled={saveMut.isPending}
+                  className={`h-[58vh] min-h-[360px] w-full resize-y rounded-2xl border border-slate-200 bg-shell/30 p-5 text-slate-800 outline-none transition focus:border-accent focus:bg-white disabled:cursor-not-allowed disabled:opacity-60 ${FONT_SIZE_CLASSES[fontSize]}`}
                   value={editText}
-                  onChange={(e) => setEditText(e.target.value)}
+                  onChange={(e) => {
+                    draftRevisionRef.current += 1;
+                    setEditText(e.target.value);
+                  }}
                   onSelect={handleTextareaSelect}
                   onMouseUp={handleTextareaSelect}
                 />
@@ -2194,7 +2265,7 @@ export function ChapterEditor({
         <div className="flex items-center justify-between gap-3 border-t border-slate-100 px-5 py-3.5 md:px-7">
           <button
             type="button"
-            disabled={!prevChapter}
+            disabled={!prevChapter || saveMut.isPending}
             onClick={() => prevChapter && onSelectChapter(prevChapter.chapter_number)}
             className="inline-flex max-w-[42%] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-ink transition hover:bg-shell disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -2213,7 +2284,7 @@ export function ChapterEditor({
 
           <button
             type="button"
-            disabled={!nextChapter}
+            disabled={!nextChapter || saveMut.isPending}
             onClick={() => nextChapter && onSelectChapter(nextChapter.chapter_number)}
             className="inline-flex max-w-[42%] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-ink transition hover:bg-shell disabled:cursor-not-allowed disabled:opacity-40"
           >

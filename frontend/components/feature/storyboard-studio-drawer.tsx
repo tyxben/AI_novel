@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import { API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
 import { subscribeTaskProgress } from "@/lib/use-task-stream";
+import { useBodyScrollLock, useTopModalEscape } from "@/lib/modal-stack";
 
 export interface StoryboardStudioDrawerProps {
   novelId: string;
@@ -531,7 +532,9 @@ export function StoryboardStudioDrawer({
   onClose,
 }: StoryboardStudioDrawerProps) {
   const [mounted, setMounted] = useState(false);
-  const [confirmClose, setConfirmClose] = useState(false);
+  const [pendingDirtyAction, setPendingDirtyAction] = useState<
+    "close" | "refresh" | null
+  >(null);
   const [storyboard, setStoryboard] = useState<StoryboardData | null>(null);
   const [shotCount, setShotCount] = useState<number>(8);
   const [artStyle, setArtStyle] = useState<string>("国风仙侠电影感");
@@ -603,21 +606,21 @@ export function StoryboardStudioDrawer({
   useEffect(() => {
     dirtyRef.current = dirty;
     if (!dirty) {
-      setConfirmClose(false);
+      setPendingDirtyAction(null);
     }
   }, [dirty]);
 
   const requestClose = useCallback(() => {
     if (dirtyRef.current) {
-      setConfirmClose(true);
+      setPendingDirtyAction("close");
       return;
     }
-    setConfirmClose(false);
+    setPendingDirtyAction(null);
     onCloseRef.current();
   }, []);
 
   const handleForceClose = useCallback(() => {
-    setConfirmClose(false);
+    setPendingDirtyAction(null);
     setDirty(false);
     onCloseRef.current();
   }, []);
@@ -781,25 +784,28 @@ export function StoryboardStudioDrawer({
     }
   }, [basePath]);
 
-  // ESC key + background body scroll lock (decoupled from data loading and onClose identity)
-  useEffect(() => {
-    if (!open) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") requestClose();
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open, requestClose]);
+  const requestRefresh = useCallback(() => {
+    if (dirtyRef.current) {
+      setPendingDirtyAction("refresh");
+      return;
+    }
+    setPendingDirtyAction(null);
+    void loadStoryboard();
+  }, [loadStoryboard]);
+
+  const handleConfirmRefresh = useCallback(() => {
+    setPendingDirtyAction(null);
+    setDirty(false);
+    void loadStoryboard();
+  }, [loadStoryboard]);
+
+  useBodyScrollLock(open);
+  useTopModalEscape(open, requestClose);
 
   // Chapter switch / open data loading (only depends on open & basePath)
   useEffect(() => {
     abortAllPending();
-    setConfirmClose(false);
+    setPendingDirtyAction(null);
     setStoryboard(null);
     setVideoUrl(null);
     setSubtitleUrl(null);
@@ -1172,6 +1178,7 @@ export function StoryboardStudioDrawer({
 
   const handleAutoProduce = async () => {
     const reqBasePath = basePath;
+    const shouldSyncAssetBible = autoSyncAssetBible;
     stopAutoProducePolling();
     const runSeq = autoRunSeqRef.current;
 
@@ -1221,7 +1228,7 @@ export function StoryboardStudioDrawer({
           video_backend: videoBackend === "auto" ? undefined : videoBackend,
           max_ai_video_shots: Math.max(1, Math.min(10, maxAiVideoShots)),
           reuse_cached_i2v: reuseCachedI2v,
-          sync_to_asset_bible: autoSyncAssetBible,
+          sync_to_asset_bible: shouldSyncAssetBible,
           async_mode: true,
         }),
       });
@@ -1293,6 +1300,13 @@ export function StoryboardStudioDrawer({
               }
               if (syncedStills > 0) {
                 extras.push(`回填资产圣经 ${syncedStills} 槽位`);
+              }
+              if (shouldSyncAssetBible || syncedStills > 0) {
+                window.dispatchEvent(
+                  new CustomEvent("ai-novel:asset-bible-updated", {
+                    detail: { novelId },
+                  })
+                );
               }
               const aiTelemetry = formatAiVideoTelemetry(result);
               const aiSuffix = aiTelemetry ? ` · ${aiTelemetry}` : "";
@@ -1548,6 +1562,9 @@ export function StoryboardStudioDrawer({
         ...prev,
         [shotKey]: confirmMap[target],
       }));
+      window.dispatchEvent(
+        new CustomEvent("ai-novel:asset-bible-updated", { detail: { novelId } })
+      );
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
       if (mountedRef.current && activeBasePathRef.current === reqBasePath) {
@@ -1656,7 +1673,7 @@ export function StoryboardStudioDrawer({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={loadStoryboard}
+              onClick={requestRefresh}
               disabled={loading || generating || saving || rendering || autoProducing}
               className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink disabled:opacity-50"
               title="重新加载分镜表"
@@ -1676,31 +1693,56 @@ export function StoryboardStudioDrawer({
           </div>
         </div>
 
-        {/* Inline Unsaved-Changes Close Confirmation Bar */}
-        {confirmClose && (
+        {/* Inline Unsaved-Changes Confirmation Bar */}
+        {pendingDirtyAction && dirty && (
           <div
             role="alert"
             className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-6 py-2.5 text-xs text-amber-900"
           >
             <div className="flex items-center gap-2 font-medium">
               <AlertCircle className="h-4 w-4 shrink-0 text-amber-700" />
-              <span>有未保存的分镜改动，确认放弃并关闭？</span>
+              <span>
+                {pendingDirtyAction === "close"
+                  ? "有未保存的分镜改动，确认放弃并关闭？"
+                  : "有未保存的分镜改动，重新加载将丢弃当前编辑，确认刷新？"}
+              </span>
             </div>
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleForceClose}
-                className="rounded-lg border border-rose-200 bg-white px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
-              >
-                放弃并关闭
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmClose(false)}
-                className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700"
-              >
-                继续编辑
-              </button>
+              {pendingDirtyAction === "close" ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleForceClose}
+                    className="rounded-lg border border-rose-200 bg-white px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+                  >
+                    放弃并关闭
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingDirtyAction(null)}
+                    className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700"
+                  >
+                    继续编辑
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleConfirmRefresh}
+                    className="rounded-lg border border-rose-200 bg-white px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+                  >
+                    放弃修改并刷新
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingDirtyAction(null)}
+                    className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700"
+                  >
+                    取消
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}

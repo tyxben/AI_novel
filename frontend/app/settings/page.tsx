@@ -146,6 +146,20 @@ const API_KEYS: KeyConfig[] = [
     icon: Brain,
   },
   {
+    name: "moonshot",
+    envKey: "MOONSHOT_API_KEY",
+    label: "Moonshot / Kimi API Key",
+    placeholder: "sk-...",
+    icon: Brain,
+  },
+  {
+    name: "zhipu",
+    envKey: "ZHIPU_API_KEY",
+    label: "智谱 GLM API Key",
+    placeholder: "your-key...",
+    icon: Brain,
+  },
+  {
     name: "siliconflow",
     envKey: "SILICONFLOW_API_KEY",
     label: "SiliconFlow API Key",
@@ -291,6 +305,16 @@ function ApiKeyRow({
           )}
           测试连接
         </button>
+        {value.trim() && (
+          <button
+            type="button"
+            onClick={() => onChange("")}
+            className="inline-flex items-center rounded-[12px] border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-500 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+            title={`删除已保存的 ${config.envKey}`}
+          >
+            删除
+          </button>
+        )}
       </div>
 
       {testResult.message && (
@@ -411,7 +435,7 @@ export default function SettingsPage() {
 
   // Save keys whenever they change (guarded until localStorage hydration completes)
   // Merge with existing localStorage to preserve keys managed outside this list
-  // (e.g. MOONSHOT_API_KEY, ZHIPU_API_KEY, video provider keys, etc.)
+  // (e.g. video provider keys or custom env keys)
   const persistSettings = useCallback(() => {
     const existing = loadSettings();
     const toSave: Record<string, string> = {
@@ -443,6 +467,9 @@ export default function SettingsPage() {
   const handleKeyChange = (name: string, value: string) => {
     editedKeysRef.current.add(name);
     setKeys((prev) => ({ ...prev, [name]: value }));
+    if (!value.trim()) {
+      setTestResults((prev) => ({ ...prev, [name]: { status: "idle" } }));
+    }
   };
 
   const handleSyncBackendSettings = async () => {
@@ -533,11 +560,13 @@ export default function SettingsPage() {
       }
 
       // 调用后端真实连通性校验接口，后端离线时优雅降级为格式检查
+      const backendProvider =
+        keyConfig.name === "moonshot" ? "kimi" : keyConfig.name;
       try {
         const res = await fetch(`${API_BASE}/api/settings/test-key`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ provider: keyConfig.name, api_key: value }),
+          body: JSON.stringify({ provider: backendProvider, api_key: value }),
           signal: AbortSignal.timeout(12000),
         });
         if (res.ok) {

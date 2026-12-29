@@ -37,10 +37,10 @@
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
 
-### 前端工作台全站视觉与交互精修（v4.11） `NEW`
-- **全屏抽屉 Portal & 创作总览自适应布局（`app-shell.tsx` + 4 个工坊抽屉 + `novel/[id]/page.tsx` + `overview-section.tsx`）** — 全部 4 个侧边抽屉（编剧室 / 广播剧 / 漫剧分镜 / IP 提案 PPT）升级 `createPortal(..., document.body)` 解除 `backdrop-blur` 视口裁切并补齐滚动锁与脏关闭提示；修复「创作总览」完成度 `progress × 100` 偏差与无任务时右栏 340px 空白，数值防折行且风格名全面中文化
-- **沉浸读写、设定集与主编体检精修（`chapters-section.tsx` + `settings-editor-section.tsx` + `asset-bible-panel.tsx` + `editorial-studio-panel.tsx`）** — 统一目录与编辑态字数统计、1280px 编辑工具栏紧凑单行、替换原生 `window.confirm` 为内联保存/放弃确认条并消除双滚动条；世界观与大纲长文本字段全面升级多行 `<textarea>` 且新增 `isDirty` 防后台刷新覆盖；资产圣经区分「定妆照已生成」与「文本锚点锁定」；黄金三章消除单字孤行折行并同步 `d1-2B` 开关状态
-- **编剧对话、反馈改稿、叙事控制与全站路由/效能看板收口（`agent-chat-section.tsx` + `feedback-edit-sections.tsx` + `narrative-control-section.tsx` + `analytics/page.tsx` + `create/projects/prompts/tasks`）** — 修复 Agent Chat 首条消息清零、多轮乐观消息隐藏与中文拼音输入法 `isComposing` 误发；Feedback 改稿接入 `subscribeTaskProgress` 实时流与 `chapter_number` 对齐；叙事控制补全已核销/总计 KPI、分卷章节区间（消除 `第-章`）、单 `<table>` sticky 对齐与弧线智能刻度；`/analytics` 清零 React 重复 key 报错、补齐 X 轴日期刻度与测试数据一键隐藏；打通首页引导模板 → `/create` 参数回填、修复 `/projects` 404 链接、`/video/[id]` & `/ppt/[id]` 按钮与 `/settings` 保留 Moonshot/Zhipu 密钥
+### 前端工作台全站视觉与交互精修（v4.11 / v4.11.1） `NEW`
+- **全屏抽屉 Portal、共享模态栈 & 创作总览自适应布局（`app-shell.tsx` + `modal-stack.ts` + 4 个工坊抽屉 + `novel/[id]/page.tsx` + `overview-section.tsx`）** — 全部 4 个侧边抽屉升级 `createPortal(..., document.body)` 与引用计数滚动锁/顶层 `Escape` 栈，补全广播剧/分镜脏修改保护与 IP PPT 生成中关闭确认；修复「创作总览」完成度（含超额进度 `>1.0`）与无任务时右栏 340px 空白，后台静默刷新失败不再卸载已打开草稿
+- **并发防丢、Pydantic 契约对齐与核心核销精度（`settings-editor-section.tsx` + `chapters-section.tsx` + `outline_ops.py` + `debt_reconciler.py` + `ppt_routes.py` + `custom_voice_provider.py`）** — 设定集改为按脏分区局部提交、保存中保留新输入、远程更新需确认覆盖、列表框失焦拆词不吃逗号回车并全量对齐后端 Pydantic 枚举；统一前后端字数口径并锁定保存切换态防丢字；修复 `resize_novel` 原子扩缩容、补齐沙箱 `GET /api/ppt/{id}/preview`、加固叙事债同分句/疑问/条件/误以为拦截与长线伏笔保护、服务端托管自定义 TTS `api_key_origin` 与 `api_key_env` 白名单
+- **编剧对话、反馈改稿、叙事控制与效能看板闭环（`agent-chat-section.tsx` + `feedback-edit-sections.tsx` + `narrative-control-section.tsx` + `analytics/page.tsx` + `usage_tracker.py`）** — Agent Chat 按会话与请求代际隔离、去除重复当前句入模；Feedback 接入 `subscribeTaskProgress` 并细化分章失败回报；分卷统计纳入已兑现债务、500 章弧线条封顶不溢出；`/analytics` 服务端 `exclude_test` 保证 KPI/趋势图与列表 100% 一致并识别 `d1_gate`；`/prompts` 恢复 `universal` 过滤、`/settings` 补齐 Moonshot/Zhipu 管理、`/video/[id]` 适配导演成片字段
 
 ### 双引擎深度审计与安全/稳定性全面加固（v4.10）
 - **数据安全与防丢防线（`novel_routes.py` + `file_manager.py` + `unit_of_work.py` + `settings/page.tsx`）** — 修复 Web 设定页保存误删 `outline.template/acts/volumes` 与 `world_setting.factions`（改为完整回传 + 顶层合并 + `FileManager.update_novel_atomic` 并发锁原子落盘）；修复 React 19 StrictMode 下 `/settings` 初次挂载清空 `localStorage` API Key 的 P0 缺陷；新增章节编辑态切章与关闭页面未保存保护

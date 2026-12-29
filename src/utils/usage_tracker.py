@@ -425,33 +425,41 @@ def get_analytics_summary(
     days: int = 30,
     project_id: str | None = None,
     workspace: Path | None = None,
+    exclude_test: bool = False,
 ) -> dict[str, Any]:
-    """Aggregate usage metrics, costs, d1 savings, trends, and recent events."""
+    """Aggregate usage metrics, costs, d1 savings, trends, and recent events.
+
+    When *exclude_test* is ``True``, synthetic/test rows (``provider`` in
+    ``('test', 'fake')`` or ``model`` matching ``test%`` / ``fake-%``) are
+    excluded in SQL before computing every aggregate metric so totals,
+    daily trends, breakdowns, and recent events stay consistent.
+    """
     cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat()
     ws_path = Path(workspace) if workspace is not None else None
+
+    where_clauses: list[str] = ["created_at >= ?"]
+    params: list[Any] = [cutoff_iso]
+    if project_id:
+        where_clauses.append("project_id = ?")
+        params.append(project_id)
+    if exclude_test:
+        where_clauses.append(
+            "NOT ("
+            "LOWER(COALESCE(provider, '')) IN ('test', 'fake') "
+            "OR LOWER(COALESCE(model, '')) LIKE 'test%' "
+            "OR LOWER(COALESCE(model, '')) LIKE 'fake-%'"
+            ")"
+        )
+    where_sql = " AND ".join(where_clauses)
 
     rows: list[sqlite3.Row] = []
     with _DB_LOCK:
         conn = _connect()
         try:
-            if project_id:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM usage_events
-                    WHERE created_at >= ? AND project_id = ?
-                    ORDER BY id ASC
-                    """,
-                    (cutoff_iso, project_id),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM usage_events
-                    WHERE created_at >= ?
-                    ORDER BY id ASC
-                    """,
-                    (cutoff_iso,),
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM usage_events WHERE {where_sql} ORDER BY id ASC",
+                params,
+            ).fetchall()
         finally:
             conn.close()
 
@@ -723,6 +731,7 @@ def get_analytics_summary(
     return {
         "days": int(days),
         "project_id": project_id,
+        "exclude_test": bool(exclude_test),
         "usd_to_cny": USD_TO_CNY,
         "totals": totals,
         "by_project": by_project,

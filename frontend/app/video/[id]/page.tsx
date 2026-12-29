@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -36,12 +36,16 @@ type ParsedResult = {
   output?: string;
   output_path?: string;
   final_video?: string;
+  video_path?: string;
   video_url?: string;
   download_url?: string;
   segments?: Array<{
     text?: string;
+    voiceover?: string;
     prompt?: string;
+    visual?: string;
     image_path?: string;
+    asset_path?: string;
   }>;
   concept?: {
     title?: string;
@@ -156,6 +160,16 @@ export default function VideoDetailPage({
   const { data: task, isLoading, isError, error, refetch } = useTask(id);
   const createVideoMut = useCreateVideo();
   const [copiedOutput, setCopiedOutput] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   if (isLoading && !task) {
     return (
@@ -198,11 +212,15 @@ export default function VideoDetailPage({
 
   const parsed = parseResult(task.result);
   const outputPath =
-    parsed?.final_video ?? parsed?.output ?? parsed?.output_path;
+    parsed?.final_video ??
+    parsed?.video_path ??
+    parsed?.output ??
+    parsed?.output_path;
   const mediaUrl =
     resolveHttpMediaUrl(parsed?.video_url) ??
     resolveHttpMediaUrl(parsed?.download_url) ??
     resolveHttpMediaUrl(parsed?.final_video) ??
+    resolveHttpMediaUrl(parsed?.video_path) ??
     resolveHttpMediaUrl(outputPath);
 
   const handleCopyOutputPath = async () => {
@@ -210,7 +228,13 @@ export default function VideoDetailPage({
     try {
       await navigator.clipboard.writeText(outputPath);
       setCopiedOutput(true);
-      window.setTimeout(() => setCopiedOutput(false), 1800);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedOutput(false);
+        copyTimerRef.current = null;
+      }, 1800);
     } catch {
       // ignore clipboard errors
     }
@@ -436,30 +460,34 @@ export default function VideoDetailPage({
               description={`共 ${parsed.segments.length} 个片段`}
             >
               <div className="space-y-3">
-                {parsed.segments.map((seg, idx) => (
-                  <div
-                    key={idx}
-                    className="rounded-[16px] border border-slate-100 p-3"
-                  >
-                    <div className="flex items-start gap-2">
-                      <span className="mt-0.5 inline-flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full bg-accent/10 text-xs font-medium text-accent">
-                        {idx + 1}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        {seg.text && (
-                          <p className="text-sm leading-6 text-slate-700">
-                            {seg.text}
-                          </p>
-                        )}
-                        {seg.prompt && (
-                          <p className="mt-1 text-xs leading-5 text-slate-400">
-                            Prompt: {seg.prompt}
-                          </p>
-                        )}
+                {parsed.segments.map((seg, idx) => {
+                  const narrationText = seg.text || seg.voiceover;
+                  const visualText = seg.prompt || seg.visual;
+                  return (
+                    <div
+                      key={idx}
+                      className="rounded-[16px] border border-slate-100 p-3"
+                    >
+                      <div className="flex items-start gap-2">
+                        <span className="mt-0.5 inline-flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full bg-accent/10 text-xs font-medium text-accent">
+                          {idx + 1}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          {narrationText && (
+                            <p className="text-sm leading-6 text-slate-700">
+                              {narrationText}
+                            </p>
+                          )}
+                          {visualText && (
+                            <p className="mt-1 text-xs leading-5 text-slate-400">
+                              {seg.prompt ? `Prompt: ${seg.prompt}` : `画面描述: ${seg.visual}`}
+                            </p>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </Panel>
           )}

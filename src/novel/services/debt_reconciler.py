@@ -61,6 +61,21 @@ _NEGATION_PREFIXES: tuple[str, ...] = (
 _STRONG_CLAUSE_NEGATIONS: tuple[str, ...] = (
     "暂未", "未能", "无法", "尚未", "还没", "还未",
     "没能", "仍未", "并未", "未曾", "不曾", "绝不", "没有", "毫无",
+    "没查清", "未查清",
+)
+_CONDITIONAL_MARKERS: tuple[str, ...] = (
+    "如果", "假如", "倘若", "若是", "要是", "一旦",
+)
+_QUESTION_MARKERS: tuple[str, ...] = (
+    "谁能", "能否", "是否", "何曾", "岂能", "了吗",
+)
+_BELIEF_MARKERS: tuple[str, ...] = (
+    "以为", "误以为", "自以为", "原以为",
+)
+_NON_FACTUAL_BLOCKERS: tuple[str, ...] = (
+    *_CONDITIONAL_MARKERS,
+    *_QUESTION_MARKERS,
+    *_BELIEF_MARKERS,
 )
 _FUTURE_INTENT_MARKERS: tuple[str, ...] = (
     "将要", "即将", "必须", "须在", "准备", "打算", "计划",
@@ -72,8 +87,18 @@ _COMPLETED_ASPECT_MARKERS: tuple[str, ...] = (
     "已", "已经", "终于", "彻底", "全部", "顺利", "当场", "果然", "正式",
 )
 _CLAUSE_BREAK_RE = re.compile(r"[。！？；，\n]")
-_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?；;\n]+")
+_SENTENCE_WITH_PUNCT_RE = re.compile(r"[^。！？!?\n]+[。！？!?]*")
+_HARD_CLAUSE_SPLIT_RE = re.compile(r"(?:[；;]|——)+")
+_SOFT_CLAUSE_SPLIT_RE = re.compile(r"[，,]+")
 _CONTRASTIVE_BREAK_RE = re.compile(r"(?:但是|不过|然而|可是|但)")
+_CONTRASTIVE_OR_SHIFT_RE = re.compile(
+    r"(?:但是|不过|然而|可是|但|却|只是|反而|反倒|虽然|尽管|固然|另外|此外|与此同时|另一边)"
+)
+_SEQUENTIAL_CONTINUATION_PREFIXES: tuple[str, ...] = (
+    "随后", "随即", "接着", "紧接着", "最终", "终于",
+    "此事", "此案", "案件终于", "真相终于", "事情终于",
+    "一切终于", "问题终于", "风波终于", "纠纷终于",
+)
 
 _D1_FULFILL_THRESHOLD = 0.72
 _MUST_PAY_EXPIRE_GAP = 5
@@ -240,8 +265,42 @@ def _has_future_intent(sentence: str, sig_pos: int) -> bool:
     return True
 
 
+def _is_interrogative_sentence(sentence: str) -> bool:
+    """Return True if *sentence* contains question punctuation (``？`` or ``?``)."""
+    return bool(sentence) and ("？" in sentence or "?" in sentence)
+
+
+def _has_non_factual_blocker(text: str) -> bool:
+    """Return True if *text* contains conditional, question, or mistaken-belief markers."""
+    if not text:
+        return False
+    return any(marker in text for marker in _NON_FACTUAL_BLOCKERS)
+
+
+def _has_clause_blocker(clause: str) -> bool:
+    """Return True if *clause* contains any negation, non-factual, or future-intent blocker."""
+    if not clause:
+        return False
+    if _has_non_factual_blocker(clause):
+        return True
+    if any(neg in clause for neg in _STRONG_CLAUSE_NEGATIONS):
+        return True
+    matched_future = [m for m in _FUTURE_INTENT_MARKERS if m in clause]
+    if matched_future:
+        if matched_future == ["次日"]:
+            after_next_day = clause.rsplit("次日", 1)[-1]
+            if any(cm in after_next_day for cm in _COMPLETED_ASPECT_MARKERS):
+                return False
+        return True
+    return False
+
+
 def _is_signal_blocked_in_sentence(sentence: str, sig_pos: int) -> bool:
-    """Return True if a resolution signal at *sig_pos* is negated or future-intended."""
+    """Return True if a resolution signal at *sig_pos* is negated, future-intended, or non-factual."""
+    if _is_interrogative_sentence(sentence):
+        return True
+    if _has_non_factual_blocker(sentence):
+        return True
     if _is_negated(sentence, sig_pos):
         return True
     if _has_future_intent(sentence, sig_pos):
@@ -251,34 +310,42 @@ def _is_signal_blocked_in_sentence(sentence: str, sig_pos: int) -> bool:
     return any(neg in clause_prefix for neg in _STRONG_CLAUSE_NEGATIONS)
 
 
-def _find_valid_signal_in_sentence(sentence: str) -> str:
-    """Return the first un-negated, non-future resolution signal in *sentence*."""
-    if not sentence:
+def _find_valid_signal_in_clause(clause: str, preceding_context: str = "") -> str:
+    """Return the first un-negated, non-future, factual resolution signal in *clause*."""
+    if not clause or _is_interrogative_sentence(clause) or _has_non_factual_blocker(clause):
         return ""
+    if preceding_context:
+        clause_starts_contrastive = bool(
+            _CONTRASTIVE_BREAK_RE.match(clause.lstrip())
+        )
+        if not clause_starts_contrastive:
+            active_preceding = _CONTRASTIVE_BREAK_RE.split(preceding_context)[-1]
+            if _has_non_factual_blocker(active_preceding):
+                return ""
     for sig in _RESOLUTION_SIGNALS:
         search_from = 0
-        while search_from < len(sentence):
-            sig_pos = sentence.find(sig, search_from)
+        while search_from < len(clause):
+            sig_pos = clause.find(sig, search_from)
             if sig_pos == -1:
                 break
-            if not _is_signal_blocked_in_sentence(sentence, sig_pos):
+            if not _is_signal_blocked_in_sentence(clause, sig_pos):
                 return sig
             search_from = sig_pos + 1
     return ""
 
 
-def _match_debt_in_sentence(
+def _find_valid_signal_in_sentence(sentence: str) -> str:
+    """Return the first un-negated, non-future, factual resolution signal in *sentence*."""
+    return _find_valid_signal_in_clause(sentence)
+
+
+def _extract_matched_tokens_in_text(
     segments: list[str],
-    total_slots: int,
-    sentence: str,
+    text: str,
     stop_set: set[str],
     signal_set: set[str],
-) -> tuple[bool, list[str], str]:
-    """Check whether *sentence* contains BOTH sufficient event tokens AND a valid signal."""
-    sig = _find_valid_signal_in_sentence(sentence)
-    if not sig:
-        return False, [], ""
-
+) -> list[str]:
+    """Return distinct matched debt event tokens found inside *text*."""
     matched_tokens: list[str] = []
     seen_matched: set[str] = set()
 
@@ -287,7 +354,7 @@ def _match_debt_in_sentence(
         if seg_len < 2:
             continue
 
-        # Greedy non-overlapping scan across the segment inside this single sentence
+        # Greedy non-overlapping scan across the segment inside this clause/sentence
         i = 0
         while i <= seg_len - 2:
             matched_here = False
@@ -297,7 +364,7 @@ def _match_debt_in_sentence(
                 cand = seg[i : i + span]
                 if cand in stop_set or cand in signal_set:
                     continue
-                if cand in sentence:
+                if cand in text:
                     if span == 4:
                         left, right = cand[:2], cand[2:]
                         for part in (left, right):
@@ -318,21 +385,92 @@ def _match_debt_in_sentence(
             if not matched_here:
                 i += 1
 
-    if not matched_tokens:
-        return False, [], ""
+    return matched_tokens
 
-    # Token threshold:
-    # - >= 2 distinct non-signal event tokens in the SAME sentence, OR
-    # - >= 45% overlap when the debt description is very short (total_slots <= 2)
+
+def _tokens_sufficient(matched_tokens: list[str], total_slots: int) -> bool:
+    """Check whether *matched_tokens* satisfies minimum debt token coverage."""
+    if not matched_tokens:
+        return False
     overlap_ratio = len(matched_tokens) / max(1, total_slots)
     is_short_desc = total_slots <= 2
-    tokens_sufficient = len(matched_tokens) >= 2 or (
-        is_short_desc and overlap_ratio >= 0.45
-    )
-    if not tokens_sufficient:
-        return False, matched_tokens, ""
+    return len(matched_tokens) >= 2 or (is_short_desc and overlap_ratio >= 0.45)
 
-    return True, matched_tokens, sig
+
+def _match_debt_in_sentence(
+    segments: list[str],
+    total_slots: int,
+    sentence: str,
+    stop_set: set[str],
+    signal_set: set[str],
+) -> tuple[bool, list[str], str]:
+    """Check whether *sentence* contains BOTH sufficient event tokens AND a valid signal
+    within the same affirmative clause (or an uninterrupted affirmative comma continuation)."""
+    if not sentence or _is_interrogative_sentence(sentence):
+        return False, [], ""
+
+    hard_segments = [
+        seg.strip() for seg in _HARD_CLAUSE_SPLIT_RE.split(sentence) if seg.strip()
+    ]
+    hard_prefix_parts: list[str] = []
+
+    for hard_seg in hard_segments:
+        clauses = [c.strip() for c in _SOFT_CLAUSE_SPLIT_RE.split(hard_seg) if c.strip()]
+        if not clauses:
+            continue
+
+        # Pass 1: Strict same-clause co-occurrence of debt event tokens + affirmative signal
+        for idx, clause in enumerate(clauses):
+            preceding = "，".join([*hard_prefix_parts, *clauses[:idx]])
+            sig = _find_valid_signal_in_clause(clause, preceding_context=preceding)
+            if not sig:
+                continue
+            tokens = _extract_matched_tokens_in_text(segments, clause, stop_set, signal_set)
+            if _tokens_sufficient(tokens, total_slots):
+                return True, tokens, sig
+
+        # Pass 2: Uninterrupted affirmative sequential comma-chain within the same hard segment
+        # (never crosses semicolons/em-dashes, contrastives like "但/却", or any blocked clause)
+        preceding_hard = "；".join(hard_prefix_parts)
+        hard_prefix_blocked = bool(
+            preceding_hard
+            and _has_non_factual_blocker(_CONTRASTIVE_BREAK_RE.split(preceding_hard)[-1])
+        )
+        if (
+            len(clauses) >= 2
+            and not hard_prefix_blocked
+            and not any(_CONTRASTIVE_OR_SHIFT_RE.search(c) for c in clauses)
+            and not any(_has_clause_blocker(c) for c in clauses)
+        ):
+            for idx in range(1, len(clauses)):
+                clause = clauses[idx]
+                sig = _find_valid_signal_in_clause(clause)
+                if not sig:
+                    continue
+                clause_tokens = _extract_matched_tokens_in_text(
+                    segments, clause, stop_set, signal_set
+                )
+                starts_with_cont = clause.startswith(_SEQUENTIAL_CONTINUATION_PREFIXES)
+                has_cont_marker = starts_with_cont or any(
+                    m in clause for m in _COMPLETED_ASPECT_MARKERS
+                )
+                if not ((clause_tokens and has_cont_marker) or starts_with_cont):
+                    continue
+                combined_tokens: list[str] = []
+                seen_toks: set[str] = set()
+                for prev_c in clauses[: idx + 1]:
+                    for tok in _extract_matched_tokens_in_text(
+                        segments, prev_c, stop_set, signal_set
+                    ):
+                        if tok not in seen_toks:
+                            seen_toks.add(tok)
+                            combined_tokens.append(tok)
+                if _tokens_sufficient(combined_tokens, total_slots):
+                    return True, combined_tokens, sig
+
+        hard_prefix_parts.append(hard_seg)
+
+    return False, [], ""
 
 
 def _match_debt_in_text(
@@ -344,9 +482,10 @@ def _match_debt_in_text(
 ) -> tuple[bool, list[str], str]:
     """Determine if a debt description is lexically resolved in *haystack*.
 
-    Splits *chapter_summary* and *haystack* into sentences and requires
-    sufficient matched non-character, non-signal event content token(s) AND an
-    un-negated, non-future resolution signal to co-occur in the **same sentence**.
+    Splits *chapter_summary* and *haystack* into sentences while preserving
+    terminal punctuation (``。！？!?``), rejects interrogative/conditional/
+    belief/negated statements, and requires matched non-character event tokens
+    AND an affirmative resolution signal within the same affirmative clause.
 
     Returns:
         ``(matched, matched_tokens, matched_signal)``
@@ -375,7 +514,7 @@ def _match_debt_in_text(
     for block in (chapter_summary, haystack):
         if not block:
             continue
-        for raw_sent in _SENTENCE_SPLIT_RE.split(block):
+        for raw_sent in _SENTENCE_WITH_PUNCT_RE.findall(block):
             sent = raw_sent.strip()
             if sent:
                 candidate_sentences.append(sent)
@@ -395,9 +534,13 @@ def _dedup_open_debts(
     chapter_number: int,
     open_debts: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Step A: deduplicate open debts by normalized description key.
+    """Step A: deduplicate open debts by ``(tier, normalized_description)``.
 
-    Keeps the earliest debt (lowest ``source_chapter``, then earliest timestamp/order)
+    Partitions ``long_tail_payoff`` debts into their own dedup tier separate
+    from short-term debts (``must_pay_next`` / ``pay_within_3``) so a
+    ``long_tail_payoff`` debt is NEVER deduplicated/abandoned against a
+    short-term debt sharing the same description. Within each tier, keeps the
+    earliest debt (lowest ``source_chapter``, then earliest timestamp/order)
     and marks exact normalized duplicates as ``abandoned``.
 
     Returns:
@@ -407,7 +550,7 @@ def _dedup_open_debts(
         return list(open_debts), []
 
     indexed = list(enumerate(open_debts))
-    # Sort chronologically to guarantee the earliest debt is always kept
+    # Sort chronologically to guarantee the earliest debt in each tier is always kept
     chronological = sorted(
         indexed,
         key=lambda pair: (
@@ -417,7 +560,7 @@ def _dedup_open_debts(
         ),
     )
 
-    seen_keys: dict[str, str] = {}
+    seen_keys: dict[tuple[str, str], str] = {}
     duplicate_ids: set[str] = set()
     abandoned_items: list[dict[str, Any]] = []
     dedup_note = "重复叙事债自动去重归档"
@@ -425,9 +568,12 @@ def _dedup_open_debts(
     for _orig_idx, debt in chronological:
         debt_id = str(debt.get("debt_id") or "")
         desc = str(debt.get("description") or "")
-        key = _normalize_debt_key(desc)
-        if not key:
+        norm_key = _normalize_debt_key(desc)
+        if not norm_key:
             continue
+        debt_type = str(debt.get("type") or "")
+        tier = "long_tail_payoff" if debt_type == "long_tail_payoff" else "short_term"
+        key = (tier, norm_key)
         if key in seen_keys:
             _mark_debt_abandoned(
                 obligation_tracker,

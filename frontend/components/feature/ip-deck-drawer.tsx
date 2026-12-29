@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Presentation,
@@ -21,6 +21,7 @@ import {
   Image as ImageIcon,
 } from "lucide-react";
 import { API_BASE, getStoredApiKeysHeader } from "@/lib/api-client";
+import { useBodyScrollLock, useTopModalEscape } from "@/lib/modal-stack";
 
 export interface IpDeckDrawerProps {
   novelId: string;
@@ -194,11 +195,13 @@ export function IpDeckDrawer({
   const [theme, setTheme] = useState<string>(THEME_OPTIONS[0].value);
   const [useAssetBibleStills, setUseAssetBibleStills] = useState<boolean>(true);
   const [generating, setGenerating] = useState(false);
+  const [confirmCloseWhileGenerating, setConfirmCloseWhileGenerating] = useState(false);
   const [result, setResult] = useState<IpDeckResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const onCloseRef = useRef(onClose);
+  const generatingRef = useRef(generating);
 
   useEffect(() => {
     setMounted(true);
@@ -212,23 +215,40 @@ export function IpDeckDrawer({
     onCloseRef.current = onClose;
   }, [onClose]);
 
-  // ESC key + background body scroll lock + AbortController cleanup on close
+  useEffect(() => {
+    generatingRef.current = generating;
+    if (!generating) {
+      setConfirmCloseWhileGenerating(false);
+    }
+  }, [generating]);
+
+  const handleRequestClose = useCallback(() => {
+    if (generatingRef.current) {
+      setConfirmCloseWhileGenerating(true);
+      return;
+    }
+    setConfirmCloseWhileGenerating(false);
+    onCloseRef.current();
+  }, []);
+
+  const handleConfirmClose = useCallback(() => {
+    setConfirmCloseWhileGenerating(false);
+    onCloseRef.current();
+  }, []);
+
+  useBodyScrollLock(open);
+  useTopModalEscape(open, handleRequestClose);
+
+  // AbortController cleanup on close
   useEffect(() => {
     if (!open) {
       abortRef.current?.abort();
       abortRef.current = null;
       setGenerating(false);
+      setConfirmCloseWhileGenerating(false);
       return;
     }
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current();
-    };
-    window.addEventListener("keydown", handleKeyDown);
     return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener("keydown", handleKeyDown);
       abortRef.current?.abort();
       abortRef.current = null;
     };
@@ -239,6 +259,7 @@ export function IpDeckDrawer({
     abortRef.current?.abort();
     abortRef.current = null;
     setGenerating(false);
+    setConfirmCloseWhileGenerating(false);
     setResult(null);
     setError(null);
     return () => {
@@ -312,7 +333,7 @@ export function IpDeckDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="小说 IP 路演提案 PPT"
-      onClick={onClose}
+      onClick={handleRequestClose}
     >
       <div
         className="flex h-full w-full max-w-3xl flex-col bg-white shadow-2xl"
@@ -337,7 +358,7 @@ export function IpDeckDrawer({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-shell hover:text-ink"
             title="关闭"
             aria-label="关闭 IP 路演提案抽屉"
@@ -345,6 +366,35 @@ export function IpDeckDrawer({
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {/* Inline Close Confirmation While Generating */}
+        {confirmCloseWhileGenerating && generating && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-6 py-2.5 text-xs text-amber-900"
+          >
+            <div className="flex items-center gap-2 font-medium">
+              <AlertCircle className="h-4 w-4 shrink-0 text-amber-700" />
+              <span>路演 PPT 正在生成中，关闭后后台仍将继续生成，确认关闭？</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleConfirmClose}
+                className="rounded-lg border border-amber-300 bg-white px-3 py-1 text-xs font-semibold text-amber-900 transition hover:bg-amber-100/70"
+              >
+                确认关闭
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmCloseWhileGenerating(false)}
+                className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700"
+              >
+                继续等待
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Sticky Config Section */}
         <div className="border-b border-slate-200 bg-paper/50 px-6 py-4 space-y-3.5">

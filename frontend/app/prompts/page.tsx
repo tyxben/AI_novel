@@ -10,6 +10,7 @@ import {
   Sparkles,
   Eye,
   Database,
+  AlertTriangle,
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { Panel } from "@/components/ui/panel";
@@ -36,7 +37,7 @@ const AGENT_OPTIONS = [
   { value: "writer", label: "Writer · 正文执笔" },
   { value: "line_editor", label: "LineEditor · 文字精修" },
   { value: "reviewer", label: "Reviewer · 审稿质检" },
-  { value: "global", label: "全局通用 (Global)" },
+  { value: "universal", label: "全局通用 (Universal)" },
 ];
 
 const AGENT_LABELS: Record<string, string> = {
@@ -113,6 +114,7 @@ export default function PromptsPage() {
 
   // Selection
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const [pendingSelectBlockId, setPendingSelectBlockId] = useState<string | null>(null);
 
   // Edit state
   const [editContent, setEditContent] = useState("");
@@ -147,7 +149,23 @@ export default function PromptsPage() {
   const detail = blockDetail.data;
 
   function handleSelectBlock(baseId: string) {
+    if (baseId === selectedBlockId) return;
+    if (editDirty) {
+      setPendingSelectBlockId(baseId);
+      return;
+    }
+    setPendingSelectBlockId(null);
     setSelectedBlockId(baseId);
+    setEditContent("");
+    setEditDirty(false);
+    setPreviewResult(null);
+  }
+
+  function handleConfirmSwitchBlock() {
+    if (!pendingSelectBlockId) return;
+    const nextId = pendingSelectBlockId;
+    setPendingSelectBlockId(null);
+    setSelectedBlockId(nextId);
     setEditContent("");
     setEditDirty(false);
     setPreviewResult(null);
@@ -171,6 +189,7 @@ export default function PromptsPage() {
       {
         onSuccess: () => {
           setEditDirty(false);
+          setPendingSelectBlockId(null);
         },
       }
     );
@@ -183,6 +202,7 @@ export default function PromptsPage() {
       {
         onSuccess: () => {
           setEditDirty(false);
+          setPendingSelectBlockId(null);
         },
       }
     );
@@ -395,6 +415,37 @@ export default function PromptsPage() {
 
                   {detail && (
                     <div className="space-y-4">
+                      {/* Unsaved switch confirmation banner */}
+                      {pendingSelectBlockId && (
+                        <div
+                          role="alert"
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
+                        >
+                          <div className="flex items-center gap-2 font-medium">
+                            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                            <span>
+                              当前 Prompt 有未保存修改，确认切换至「{pendingSelectBlockId}」并放弃修改？
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handleConfirmSwitchBlock}
+                              className="rounded-lg border border-rose-200 bg-white px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+                            >
+                              放弃并切换
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPendingSelectBlockId(null)}
+                              className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       {/* Stats row */}
                       <div className="flex flex-wrap items-center gap-3">
                         {detail.agent && (

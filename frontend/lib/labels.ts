@@ -172,8 +172,8 @@ export function extractProjectIdFromTask(task: any): string | null {
 }
 
 /**
- * Normalize backend novel.progress (may be 0..1 fraction or 0..100 integer)
- * into an integer percentage 0..100.
+ * Normalize backend novel.progress (0..1+ fraction such as chapters_written / total_chapters,
+ * or legacy 0..100 integer percentage) into an integer percentage 0..100.
  */
 export function normalizeProgressPct(
   progress?: number | null,
@@ -181,22 +181,37 @@ export function normalizeProgressPct(
   totalChapters?: number | null
 ): number {
   const num = Number(progress);
-  if (Number.isFinite(num) && num > 0) {
-    const pct = num <= 1 ? num * 100 : num;
-    return Math.min(100, Math.max(0, Math.round(pct)));
-  }
   const cur = Number(currentChapter);
   const tot = Number(totalChapters);
-  if (Number.isFinite(cur) && Number.isFinite(tot) && tot > 0 && cur > 0) {
+  const hasValidTotal = Number.isFinite(tot) && tot > 0;
+  const hasChapterRatio =
+    hasValidTotal && Number.isFinite(cur) && cur > 0;
+
+  if (Number.isFinite(num) && num > 0) {
+    // Backend novel.progress is a fraction (chapters_written / total_chapters), which can
+    // exceed 1.0 when written chapters exceed planned total (e.g. 6/5 = 1.2).
+    if (
+      hasChapterRatio &&
+      ((num > 1 && num <= 2.5) || (num <= 10 && cur > tot))
+    ) {
+      return Math.min(100, Math.max(0, Math.round((cur / tot) * 100)));
+    }
+    const isAlreadyPercent =
+      num > 10 && (!hasValidTotal || (Number.isFinite(cur) && cur <= tot));
+    const pct = isAlreadyPercent ? num : num * 100;
+    return Math.min(100, Math.max(0, Math.round(pct)));
+  }
+  if (hasChapterRatio) {
     return Math.min(100, Math.max(0, Math.round((cur / tot) * 100)));
   }
   return 0;
 }
 
 /**
- * Unified Chinese-friendly non-whitespace character count matching backend chapter word_count.
+ * Character count matching backend FileManager's Python `len(full_text)`
+ * (Unicode code points, without stripping whitespace).
  */
 export function countChapterChars(text?: string | null): number {
   if (!text) return 0;
-  return text.replace(/\s+/g, "").length;
+  return Array.from(text).length;
 }

@@ -17,6 +17,7 @@ import base64
 import ipaddress
 import logging
 import os
+import re
 import socket
 import tempfile
 import time
@@ -36,6 +37,26 @@ SUPPORTED_CUSTOM_TTS_PROVIDERS: tuple[str, ...] = (
     "fish_speech",
     "cosyvoice",
 )
+
+ALLOWED_CUSTOM_TTS_API_KEY_ENVS: frozenset[str] = frozenset(
+    {
+        "CUSTOM_TTS_API_KEY",
+        "TTS_API_KEY",
+        "OPENAI_API_KEY",
+        "SILICONFLOW_API_KEY",
+        "FISH_SPEECH_API_KEY",
+        "COSYVOICE_API_KEY",
+        "MINIMAX_API_KEY",
+        "DASHSCOPE_API_KEY",
+    }
+)
+
+ALLOWED_CUSTOM_TTS_API_KEY_ENV_PREFIXES: tuple[str, ...] = (
+    "TTS_",
+    "CUSTOM_TTS_",
+)
+
+_VALID_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 
 ALLOWED_VOICE_REF_EXTENSIONS: set[str] = {
     ".wav",
@@ -213,6 +234,38 @@ def normalize_tts_endpoint_url(url: str, provider: str) -> str:
     if new_path == path:
         return raw
     return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
+
+
+def is_allowed_tts_api_key_env(env_name: str) -> bool:
+    """Return True iff *env_name* is on the safe TTS/AI environment variable allowlist."""
+    cleaned = str(env_name or "").strip()
+    if not cleaned:
+        return False
+    if not _VALID_ENV_VAR_RE.fullmatch(cleaned):
+        return False
+    if cleaned in ALLOWED_CUSTOM_TTS_API_KEY_ENVS:
+        return True
+    return any(
+        cleaned.startswith(prefix) for prefix in ALLOWED_CUSTOM_TTS_API_KEY_ENV_PREFIXES
+    )
+
+
+def validate_tts_api_key_env(env_name: str) -> str:
+    """Validate and normalize ``api_key_env`` (empty string allowed to clear).
+
+    Raises ``ValueError`` for non-allowlisted environment variables such as
+    ``AWS_SECRET_ACCESS_KEY``.
+    """
+    cleaned = str(env_name or "").strip()
+    if not cleaned:
+        return ""
+    if not is_allowed_tts_api_key_env(cleaned):
+        raise ValueError(
+            f"不允许将环境变量 {cleaned!r} 绑定为自定义 TTS 凭据；"
+            f"仅支持白名单变量（{', '.join(sorted(ALLOWED_CUSTOM_TTS_API_KEY_ENVS))}）"
+            "或以 TTS_ / CUSTOM_TTS_ 为前缀的大写环境变量"
+        )
+    return cleaned
 
 
 def tts_origin_key(url: str) -> str:
@@ -436,21 +489,43 @@ def load_configured_custom_tts() -> CustomVoiceProviderConfig | None:
     api_key_origin = str(cp.get("api_key_origin") or "").strip()
     cur_origin = tts_origin_key(base_url)
     recorded_origin = tts_origin_key(api_key_origin) if api_key_origin else ""
+    raw_stored_key = str(cp.get("api_key") or "").strip()
+    raw_key_env = str(cp.get("api_key_env") or "").strip()
     origin_mismatch = bool(api_key_origin) and (
         not cur_origin or recorded_origin != cur_origin
     )
 
-    if origin_mismatch:
-        log.warning(
-            "tts.custom_provider api_key_origin (%r) 与当前 base_url 源 (%r) 不匹配，拒绝附加旧凭据",
-            api_key_origin,
-            cur_origin,
-        )
-        api_key = ""
-    else:
-        api_key = str(cp.get("api_key") or "").strip()
-        if not api_key and cp.get("api_key_env"):
-            api_key = str(os.environ.get(str(cp["api_key_env"]).strip(), "") or "").strip()
+    api_key = ""
+    if raw_stored_key:
+        if not api_key_origin:
+            log.warning(
+                "tts.custom_provider 存在缺少 api_key_origin 的未绑定历史 api_key，"
+                "拒绝附加未绑定凭据（请重新保存自定义 TTS 配置以绑定源）"
+            )
+        elif origin_mismatch:
+            log.warning(
+                "tts.custom_provider api_key_origin (%r) 与当前 base_url 源 (%r) 不匹配，拒绝附加旧凭据",
+                api_key_origin,
+                cur_origin,
+            )
+        else:
+            api_key = raw_stored_key
+
+    if not api_key and raw_key_env:
+        if origin_mismatch:
+            log.warning(
+                "tts.custom_provider api_key_origin (%r) 与当前 base_url 源 (%r) 不匹配，拒绝读取环境变量 %r",
+                api_key_origin,
+                cur_origin,
+                raw_key_env,
+            )
+        elif not is_allowed_tts_api_key_env(raw_key_env):
+            log.warning(
+                "tts.custom_provider api_key_env=%r 不在安全白名单内，已拒绝读取该环境变量",
+                raw_key_env,
+            )
+        else:
+            api_key = str(os.environ.get(raw_key_env, "") or "").strip()
 
     try:
         timeout = max(1.0, float(cp.get("timeout", 45.0)))
@@ -694,15 +769,19 @@ def synthesize_with_custom_provider(
 
 
 __all__ = [
+    "ALLOWED_CUSTOM_TTS_API_KEY_ENVS",
+    "ALLOWED_CUSTOM_TTS_API_KEY_ENV_PREFIXES",
     "ALLOWED_VOICE_REF_EXTENSIONS",
     "MAX_REF_AUDIO_BYTES",
     "MAX_TTS_AUDIO_BYTES",
     "SUPPORTED_CUSTOM_TTS_PROVIDERS",
     "CustomVoiceProviderConfig",
+    "is_allowed_tts_api_key_env",
     "load_configured_custom_tts",
     "normalize_tts_endpoint_url",
     "resolve_safe_reference_audio_path",
     "synthesize_with_custom_provider",
     "tts_origin_key",
+    "validate_tts_api_key_env",
     "validate_tts_endpoint_url",
 ]

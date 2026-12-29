@@ -76,6 +76,94 @@ def _ppt_dir() -> Path:
     return Path(get_workspace()) / "ppt"
 
 
+def _has_symlink_in_path(path: Path, stop_at: Path) -> bool:
+    """Return True if *path* or any parent up to (not including) *stop_at* is a symlink."""
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == stop_at or cur == cur.parent:
+            break
+        cur = cur.parent
+    return False
+
+
+def _resolve_sandboxed_html_path(project_id: str) -> Path:
+    """Safely locate and validate the HTML preview file inside ``workspace/ppt/{project_id}``.
+
+    Enforces strict workspace/project sandboxing:
+    - rejects symlinks and path traversal (``..``, outside ``project_dir``) with HTTP 403
+    - returns HTTP 404 when the project or generated HTML preview does not exist
+    """
+    validate_id(project_id)
+    ppt_root = _ppt_dir().resolve()
+    project_dir = _ppt_dir() / project_id
+    if project_dir.is_symlink():
+        raise HTTPException(403, "PPT project path cannot be a symlink")
+    resolved_project_dir = project_dir.resolve()
+    if (
+        not resolved_project_dir.is_relative_to(ppt_root)
+        or resolved_project_dir == ppt_root
+    ):
+        raise HTTPException(403, "PPT project path escapes workspace sandbox")
+    if not resolved_project_dir.is_dir():
+        raise HTTPException(404, f"PPT project not found: {project_id}")
+
+    def _validate_candidate(cand: Path) -> Path:
+        if ".." in cand.parts or "\x00" in str(cand):
+            raise HTTPException(403, "HTML preview path traversal is not allowed")
+        full_cand = cand if cand.is_absolute() else (project_dir / cand)
+        if full_cand.is_symlink() or _has_symlink_in_path(full_cand, project_dir):
+            raise HTTPException(403, "HTML preview symlink is not allowed")
+        resolved = full_cand.resolve()
+        if (
+            not resolved.is_relative_to(resolved_project_dir)
+            or not resolved.is_relative_to(ppt_root)
+        ):
+            raise HTTPException(403, "HTML preview path escapes project sandbox")
+        if resolved.suffix.lower() not in (".html", ".htm"):
+            raise HTTPException(403, "Preview file must be an HTML document")
+        if not resolved.is_file():
+            raise HTTPException(404, f"HTML preview not found for project: {project_id}")
+        return resolved
+
+    # 1. Respect explicit output_html recorded in checkpoint.json (validated strictly!)
+    ckpt_file = project_dir / "checkpoint.json"
+    if ckpt_file.is_file() and not ckpt_file.is_symlink():
+        try:
+            ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            data = ckpt.get("data", ckpt) if isinstance(ckpt, dict) else {}
+            recorded_html = data.get("output_html") if isinstance(data, dict) else None
+            if isinstance(recorded_html, str) and recorded_html.strip():
+                return _validate_candidate(Path(recorded_html.strip()))
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+    # 2. Discover HTML inside project_dir (top-level preferred, then output/, then recursive)
+    preferred_names = ("preview.html", "index.html", "output.html")
+    for name in preferred_names:
+        cand = project_dir / name
+        if cand.exists() or cand.is_symlink():
+            return _validate_candidate(cand)
+
+    for cand in sorted(project_dir.glob("*.html")):
+        return _validate_candidate(cand)
+
+    out_dir = project_dir / "output"
+    if out_dir.is_symlink():
+        raise HTTPException(403, "HTML preview directory symlink is not allowed")
+    if out_dir.is_dir():
+        for cand in sorted(out_dir.glob("*.html")):
+            return _validate_candidate(cand)
+
+    for cand in sorted(project_dir.rglob("*.html")):
+        return _validate_candidate(cand)
+
+    raise HTTPException(404, f"HTML preview not found for project: {project_id}")
+
+
 def _find_pptx_file(project_dir: Path) -> Path | None:
     """Find the primary .pptx file inside a PPT project directory."""
     preferred = project_dir / "output.pptx"
@@ -432,8 +520,20 @@ def get_ppt(project_id: str):
             info["status"] = "completed"
     for f in project_dir.glob("*.html"):
         info["output_html"] = str(f)
+        info["preview_url"] = f"/api/ppt/{project_id}/preview"
+        break
 
     return info
+
+
+@router.get("/{project_id}/preview")
+def preview_ppt_html(project_id: str):
+    """Serve the sandboxed rendered HTML preview for a PPT project."""
+    html_path = _resolve_sandboxed_html_path(project_id)
+    return FileResponse(
+        path=str(html_path),
+        media_type="text/html; charset=utf-8",
+    )
 
 
 @router.get("/{project_id}/download")

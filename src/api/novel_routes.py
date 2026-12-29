@@ -1165,6 +1165,213 @@ async def stream_inline_rewrite_chapter_passage(
 # Novel Settings CRUD
 # ---------------------------------------------------------------------------
 
+_VALID_CHARACTER_STATUSES: frozenset[str] = frozenset(
+    {"active", "retired", "deceased", "absent"}
+)
+_CHARACTER_STATUS_ALIASES: dict[str, str] = {
+    "active": "active",
+    "活跃": "active",
+    "在场": "active",
+    "存活": "active",
+    "inactive": "retired",
+    "retired": "retired",
+    "不活跃": "retired",
+    "退场": "retired",
+    "隐退": "retired",
+    "下线": "retired",
+    "deceased": "deceased",
+    "dead": "deceased",
+    "死亡": "deceased",
+    "已故": "deceased",
+    "阵亡": "deceased",
+    "absent": "absent",
+    "missing": "absent",
+    "缺席": "absent",
+    "失踪": "absent",
+    "暂离": "absent",
+    "": "active",
+}
+
+_VALID_CHAPTER_MOODS: frozenset[str] = frozenset(
+    {"蓄力", "小爽", "大爽", "过渡", "虐心", "反转", "日常"}
+)
+_CHAPTER_MOOD_ALIASES: dict[str, str] = {
+    "蓄力": "蓄力",
+    "铺垫": "蓄力",
+    "小爽": "小爽",
+    "小高潮": "小爽",
+    "大爽": "大爽",
+    "高潮": "大爽",
+    "大高潮": "大爽",
+    "爆发": "大爽",
+    "过渡": "过渡",
+    "虐心": "虐心",
+    "低谷": "虐心",
+    "反转": "反转",
+    "转折": "反转",
+    "日常": "日常",
+    "平稳": "日常",
+    "": "蓄力",
+}
+
+_VALID_CHAPTER_TYPES: frozenset[str] = frozenset(
+    {"setup", "buildup", "climax", "resolution", "interlude"}
+)
+
+
+def _normalize_world_setting_payload(raw_ws: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize incoming ``world_setting`` partial update payload."""
+    ws = dict(raw_ws)
+    if "rules" in ws and ws["rules"] is not None and not isinstance(ws["rules"], list):
+        raise HTTPException(422, "world_setting.rules must be a list")
+    if "terms" in ws and ws["terms"] is not None and not isinstance(ws["terms"], dict):
+        raise HTTPException(422, "world_setting.terms must be an object")
+
+    if "power_system" in ws:
+        ps = ws["power_system"]
+        if ps is None:
+            ws["power_system"] = None
+        elif not isinstance(ps, dict):
+            raise HTTPException(
+                422, "world_setting.power_system must be an object or null"
+            )
+        else:
+            raw_name = ps.get("name")
+            if raw_name is not None and not isinstance(raw_name, str):
+                raise HTTPException(
+                    422, "world_setting.power_system.name must be a string"
+                )
+            raw_levels = ps.get("levels")
+            if raw_levels is not None and not isinstance(raw_levels, list):
+                raise HTTPException(
+                    422, "world_setting.power_system.levels must be a list"
+                )
+            clean_name = (raw_name or "").strip()
+            extra_non_empty = any(
+                bool(v) for k, v in ps.items() if k not in ("name", "levels")
+            )
+            if not clean_name and not raw_levels and not extra_non_empty:
+                ws["power_system"] = None
+            else:
+                if isinstance(raw_levels, list):
+                    for idx, lvl in enumerate(raw_levels):
+                        if not isinstance(lvl, dict):
+                            raise HTTPException(
+                                422,
+                                f"world_setting.power_system.levels[{idx}] must be an object",
+                            )
+                normalized_ps = dict(ps)
+                if raw_name is not None:
+                    normalized_ps["name"] = clean_name
+                ws["power_system"] = normalized_ps
+
+    return ws
+
+
+def _normalize_characters_payload(raw_chars: list[Any]) -> list[dict[str, Any]]:
+    """Validate and normalize incoming ``characters`` list."""
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_chars):
+        if not isinstance(item, dict):
+            raise HTTPException(422, f"characters[{idx}] must be an object")
+        char = dict(item)
+
+        if "status" in char and char["status"] is not None:
+            if not isinstance(char["status"], str):
+                raise HTTPException(422, f"characters[{idx}].status must be a string")
+            raw_status = char["status"].strip()
+            mapped_status = _CHARACTER_STATUS_ALIASES.get(
+                raw_status, _CHARACTER_STATUS_ALIASES.get(raw_status.lower())
+            )
+            if mapped_status is None:
+                raise HTTPException(
+                    422,
+                    f"characters[{idx}].status invalid: {raw_status!r}; "
+                    f"expected one of {sorted(_VALID_CHARACTER_STATUSES)}",
+                )
+            char["status"] = mapped_status
+
+        if "age" in char and char["age"] is not None:
+            if (
+                isinstance(char["age"], bool)
+                or not isinstance(char["age"], int)
+                or char["age"] < 0
+            ):
+                raise HTTPException(
+                    422, f"characters[{idx}].age must be a non-negative integer"
+                )
+
+        if "gender" in char and char["gender"] is not None:
+            if not isinstance(char["gender"], str):
+                raise HTTPException(422, f"characters[{idx}].gender must be a string")
+
+        normalized.append(char)
+    return normalized
+
+
+def _normalize_outline_payload(raw_outline: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize incoming ``outline`` partial update payload."""
+    outline = dict(raw_outline)
+    if (
+        "main_storyline" in outline
+        and outline["main_storyline"] is not None
+        and not isinstance(outline["main_storyline"], dict)
+    ):
+        raise HTTPException(422, "outline.main_storyline must be an object")
+
+    if "chapters" in outline and outline["chapters"] is not None:
+        if not isinstance(outline["chapters"], list):
+            raise HTTPException(422, "outline.chapters must be a list")
+        normalized_chapters: list[dict[str, Any]] = []
+        for idx, item in enumerate(outline["chapters"]):
+            if not isinstance(item, dict):
+                raise HTTPException(422, f"outline.chapters[{idx}] must be an object")
+            ch = dict(item)
+
+            if "chapter_number" in ch and ch["chapter_number"] is not None:
+                if (
+                    isinstance(ch["chapter_number"], bool)
+                    or not isinstance(ch["chapter_number"], int)
+                    or ch["chapter_number"] < 1
+                ):
+                    raise HTTPException(
+                        422,
+                        f"outline.chapters[{idx}].chapter_number must be an integer >= 1",
+                    )
+
+            if "mood" in ch and ch["mood"] is not None:
+                if not isinstance(ch["mood"], str):
+                    raise HTTPException(
+                        422, f"outline.chapters[{idx}].mood must be a string"
+                    )
+                raw_mood = ch["mood"].strip()
+                mapped_mood = _CHAPTER_MOOD_ALIASES.get(raw_mood)
+                if mapped_mood is None:
+                    raise HTTPException(
+                        422,
+                        f"outline.chapters[{idx}].mood invalid: {raw_mood!r}; "
+                        f"expected one of {sorted(_VALID_CHAPTER_MOODS)}",
+                    )
+                ch["mood"] = mapped_mood
+
+            if "chapter_type" in ch and ch["chapter_type"] is not None:
+                if (
+                    not isinstance(ch["chapter_type"], str)
+                    or ch["chapter_type"].strip() not in _VALID_CHAPTER_TYPES
+                ):
+                    raise HTTPException(
+                        422,
+                        f"outline.chapters[{idx}].chapter_type invalid: {ch['chapter_type']!r}; "
+                        f"expected one of {sorted(_VALID_CHAPTER_TYPES)}",
+                    )
+                ch["chapter_type"] = ch["chapter_type"].strip()
+
+            normalized_chapters.append(ch)
+        outline["chapters"] = normalized_chapters
+
+    return outline
+
+
 @router.get("/{novel_id}/settings")
 def get_novel_settings(novel_id: str):
     """Load all editable settings (full world_setting, characters, and full outline)."""
@@ -1190,12 +1397,31 @@ def get_novel_settings(novel_id: str):
 def save_novel_settings(novel_id: str, req: SettingsSaveRequest):
     """Save settings changes (world_setting, characters, outline).
 
+    Validates and normalizes enum/nested fields (empty ``power_system`` → ``None``,
+    legacy ``character.status`` and ``chapter.mood`` aliases → canonical model
+    literals, HTTP 422 on malformed types).
     Top-level keys of ``world_setting`` and ``outline`` are merged with existing
     data so fields not edited by the Web form (e.g. ``outline.template``,
     ``outline.acts``, ``outline.volumes``, ``world_setting.factions``) are never lost.
     Creates a locked backup and writes atomically via FileManager.
     """
     _ensure_novel_exists(novel_id)
+
+    normalized_ws = (
+        _normalize_world_setting_payload(req.world_setting)
+        if req.world_setting is not None
+        else None
+    )
+    normalized_chars = (
+        _normalize_characters_payload(req.characters)
+        if req.characters is not None
+        else None
+    )
+    normalized_outline = (
+        _normalize_outline_payload(req.outline)
+        if req.outline is not None
+        else None
+    )
 
     from datetime import datetime
     from src.novel.storage.file_manager import FileManager
@@ -1206,20 +1432,20 @@ def save_novel_settings(novel_id: str, req: SettingsSaveRequest):
     updated_fields: list[str] = []
 
     def _merge_settings(data: dict[str, Any]) -> dict[str, Any]:
-        if req.world_setting is not None:
+        if normalized_ws is not None:
             existing_ws = data.get("world_setting")
             base_ws = existing_ws if isinstance(existing_ws, dict) else {}
-            data["world_setting"] = {**base_ws, **req.world_setting}
+            data["world_setting"] = {**base_ws, **normalized_ws}
             updated_fields.append("world_setting")
 
-        if req.characters is not None:
-            data["characters"] = req.characters
+        if normalized_chars is not None:
+            data["characters"] = normalized_chars
             updated_fields.append("characters")
 
-        if req.outline is not None:
+        if normalized_outline is not None:
             existing_outline = data.get("outline")
             base_outline = existing_outline if isinstance(existing_outline, dict) else {}
-            data["outline"] = {**base_outline, **req.outline}
+            data["outline"] = {**base_outline, **normalized_outline}
             updated_fields.append("outline")
 
         data["updated_at"] = datetime.now().isoformat()

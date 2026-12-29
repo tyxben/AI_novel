@@ -20,6 +20,7 @@ from src.tts.custom_voice_provider import (
     CustomVoiceProviderConfig,
     synthesize_with_custom_provider,
     tts_origin_key,
+    validate_tts_api_key_env,
     validate_tts_endpoint_url,
 )
 
@@ -171,6 +172,19 @@ def _deep_merge(dst: dict, src: dict) -> dict:
     return dst
 
 
+def _strip_client_managed_fields(values: dict) -> dict:
+    """递归剥离只允许服务端计算写入的凭据元数据字段（如 ``api_key_origin``）。"""
+    cleaned: dict = {}
+    for k, v in values.items():
+        if k == "api_key_origin":
+            continue
+        if isinstance(v, dict):
+            cleaned[k] = _strip_client_managed_fields(v) if v else {}
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
 def _strip_masked_sensitive_values(values: dict) -> dict:
     """递归剔除包含脱敏占位符（'****'）的敏感字段，防止表单保存覆盖真实密钥。
 
@@ -307,7 +321,7 @@ def update_settings(req: SettingsUpdateRequest):
         isinstance(raw_api_key_val, str) and not raw_api_key_val.strip()
     )
 
-    updates = _strip_masked_sensitive_values(raw_dump)
+    updates = _strip_masked_sensitive_values(_strip_client_managed_fields(raw_dump))
 
     force_clear_cp_local_env = False
     force_clear_cp_base_env = False
@@ -315,6 +329,21 @@ def update_settings(req: SettingsUpdateRequest):
     tts_update = updates.get("tts")
     if isinstance(tts_update, dict) and isinstance(tts_update.get("custom_provider"), dict):
         incoming_cp = tts_update["custom_provider"]
+        # Defense-in-depth: never trust client-supplied api_key_origin
+        incoming_cp.pop("api_key_origin", None)
+
+        if "api_key_env" in incoming_cp:
+            raw_env_val = incoming_cp["api_key_env"]
+            if raw_env_val is None:
+                incoming_cp["api_key_env"] = ""
+            elif not isinstance(raw_env_val, str):
+                raise HTTPException(400, "api_key_env must be a string")
+            else:
+                try:
+                    incoming_cp["api_key_env"] = validate_tts_api_key_env(raw_env_val)
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+
         existing_base_cfg = _read_yaml(_CONFIG_PATH)
         existing_local_cfg = _read_yaml(_local_config_path())
         existing_cfg = _load_config()
@@ -378,15 +407,17 @@ def update_settings(req: SettingsUpdateRequest):
             or existing_cp_dict.get("api_key_env")
             or existing_cp_dict.get("api_key_origin")
         )
+        has_existing_real_key = bool(str(existing_cp_dict.get("api_key") or "").strip())
 
         if origin_changed and not has_fresh_cp_api_key:
             # base_url 切换至不同 origin 且未显式提供新密钥：清空旧凭据防止跨源泄露
             if old_origin is not None or old_key_origin is not None or had_stored_creds:
                 incoming_cp["api_key"] = ""
                 incoming_cp["api_key_origin"] = ""
-                force_clear_cp_local_env = True
-                if existing_base_cp_dict.get("api_key_env") or existing_base_cp_dict.get("api_key"):
-                    force_clear_cp_base_env = True
+                if "api_key_env" not in incoming_cp:
+                    force_clear_cp_local_env = True
+                    if existing_base_cp_dict.get("api_key_env") or existing_base_cp_dict.get("api_key"):
+                        force_clear_cp_base_env = True
         elif has_fresh_cp_api_key:
             incoming_cp["api_key_origin"] = _origin_key_str(eff_new_base_url)
             if origin_changed and "api_key_env" not in incoming_cp:
@@ -396,6 +427,16 @@ def update_settings(req: SettingsUpdateRequest):
                     force_clear_cp_base_env = True
         elif explicitly_cleared_cp_key:
             incoming_cp["api_key_origin"] = ""
+        elif (
+            has_existing_real_key
+            and not origin_changed
+            and new_origin is not None
+            and old_origin == new_origin
+            and old_key_origin is not None
+            and old_key_origin == new_origin
+        ):
+            # Re-assert server-managed api_key_origin when preserving a bound key on the same origin
+            incoming_cp["api_key_origin"] = _origin_key_str(eff_new_base_url)
 
     base_updates, local_updates = _split_updates(updates)
 
@@ -566,7 +607,7 @@ def test_custom_tts(req: CustomTtsTestRequest):
         )
         target_origin = _origin_key(safe_url)
         key_origin_matches = (
-            stored_key_origin is None or stored_key_origin == target_origin
+            stored_key_origin is not None and stored_key_origin == target_origin
         )
         if (
             isinstance(stored_cp, dict)

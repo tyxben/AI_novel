@@ -452,6 +452,7 @@ export function AssetBiblePanel({
   const [deletingAudioChar, setDeletingAudioChar] = useState<string | null>(null);
   const [audioBust, setAudioBust] = useState<Record<string, number>>({});
   const [dirty, setDirty] = useState(false);
+  const [hasRemoteUpdate, setHasRemoteUpdate] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -487,6 +488,8 @@ export function AssetBiblePanel({
   const audioInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const bundleAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
   const activeNovelIdRef = useRef(novelId);
   activeNovelIdRef.current = novelId;
 
@@ -579,6 +582,7 @@ export function AssetBiblePanel({
       }
       applyPayload(json, reqNovelId);
       setDirty(false);
+      setHasRemoteUpdate(false);
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
       if (mountedRef.current && activeNovelIdRef.current === reqNovelId) {
@@ -607,6 +611,7 @@ export function AssetBiblePanel({
     setDeletingAudioChar(null);
     setAudioBust({});
     setDirty(false);
+    setHasRemoteUpdate(false);
     setError(null);
     setNotice(null);
     setBatchStartChapter("");
@@ -625,6 +630,29 @@ export function AssetBiblePanel({
       abortAll();
     };
   }, [novelId, loadAssetBible, abortAll]);
+
+  // Listen for cross-workshop Asset Bible & novel background task updates
+  useEffect(() => {
+    const handleRemoteUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ novelId?: string }>).detail;
+      if (!detail || detail.novelId !== novelId) return;
+      if (dirtyRef.current) {
+        setHasRemoteUpdate(true);
+      } else {
+        setHasRemoteUpdate(false);
+        void loadAssetBible();
+      }
+    };
+    window.addEventListener("ai-novel:asset-bible-updated", handleRemoteUpdate);
+    window.addEventListener("ai-novel:novel-updated", handleRemoteUpdate);
+    return () => {
+      window.removeEventListener(
+        "ai-novel:asset-bible-updated",
+        handleRemoteUpdate
+      );
+      window.removeEventListener("ai-novel:novel-updated", handleRemoteUpdate);
+    };
+  }, [novelId, loadAssetBible]);
 
   const handleSave = async () => {
     if (!bible) return;
@@ -659,6 +687,7 @@ export function AssetBiblePanel({
       }
       applyPayload(json, reqNovelId);
       setDirty(false);
+      setHasRemoteUpdate(false);
       setNotice("IP 资产圣经已保存，广播剧、漫剧分镜与路演 PPT 将自动继承最新配置。");
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
@@ -707,6 +736,7 @@ export function AssetBiblePanel({
       }
       applyPayload(json, reqNovelId);
       setDirty(false);
+      setHasRemoteUpdate(false);
       const synced = json.synced ?? {};
       const vCount = synced.voices_updated ?? 0;
       const visCount = synced.visuals_updated ?? 0;
@@ -1566,7 +1596,12 @@ export function AssetBiblePanel({
             <button
               type="button"
               onClick={handleSave}
-              disabled={!bible || saving || syncing}
+              disabled={!bible || saving || syncing || hasRemoteUpdate}
+              title={
+                hasRemoteUpdate
+                  ? "资产圣经已在其他工坊更新，请先重新加载或点击下方提示条中的「强制覆盖保存」"
+                  : undefined
+              }
               className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-accent/90 disabled:opacity-50"
             >
               {saving ? (
@@ -1626,6 +1661,46 @@ export function AssetBiblePanel({
             </div>
           </div>
         </div>
+
+        {/* Remote Conflict Protection Banner */}
+        {hasRemoteUpdate && dirty && (
+          <div
+            role="alert"
+            className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              <div>
+                <p className="font-semibold">
+                  资产圣经已在其他工坊更新，当前有未保存修改
+                </p>
+                <p className="mt-0.5 text-[11px] text-amber-800/90">
+                  为避免盲目覆盖其他工坊最新写入的音色或原画，请先重新加载最新资产，或明确点击「强制覆盖保存」。
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void loadAssetBible()}
+                disabled={loading || saving || syncing}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                放弃本地修改并重新加载
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSave()}
+                disabled={!bible || saving || syncing}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-50 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                强制覆盖保存
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Feedback Banners */}
         {error && (

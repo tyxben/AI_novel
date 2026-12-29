@@ -195,29 +195,48 @@ class VolumeSettlement:
     def get_volume_summary(self) -> list[dict]:
         """Get settlement status for all volumes.
 
+        Queries ALL debt statuses (pending, overdue, fulfilled, abandoned)
+        so volume totals and settlement rates accurately reflect completed work.
+
         Returns list of volume dicts with debt counts.
         """
-        from src.novel.services.obligation_tracker import ObligationTracker
-
-        tracker = ObligationTracker(db=self.db)
+        all_debts: list[dict] = []
+        if self.db is not None and hasattr(self.db, "query_debts"):
+            all_debts = [dict(d) for d in self.db.query_debts()]
 
         result = []
         for vol in self.volumes:
             start = vol.get("start_chapter", 0)
             end = vol.get("end_chapter", 0)
+            if (not start or not end) and isinstance(vol.get("chapters"), list):
+                ch_nums = [
+                    c for c in vol["chapters"] if isinstance(c, int) and not isinstance(c, bool)
+                ]
+                if ch_nums:
+                    start = start or min(ch_nums)
+                    end = end or max(ch_nums)
 
-            # Count debts originating from this volume
-            # get_debts_for_chapter returns debts with source_chapter < arg
-            all_debts = tracker.get_debts_for_chapter(end + 1)
-            vol_debts = [d for d in all_debts if start <= d.get("source_chapter", 0) <= end]
+            # Count all debts (pending, overdue, fulfilled, abandoned) originating from this volume
+            vol_debts = [
+                d for d in all_debts
+                if start <= int(d.get("source_chapter") or 0) <= end
+            ]
 
-            pending = sum(1 for d in vol_debts if d.get("status") != "fulfilled")
-            fulfilled = sum(1 for d in vol_debts if d.get("status") == "fulfilled")
+            pending = sum(
+                1 for d in vol_debts if d.get("status") in ("pending", "overdue")
+            )
+            fulfilled = sum(
+                1 for d in vol_debts if d.get("status") == "fulfilled"
+            )
+            abandoned = sum(
+                1 for d in vol_debts if d.get("status") == "abandoned"
+            )
 
             result.append({
                 **vol,
                 "debts_pending": pending,
                 "debts_fulfilled": fulfilled,
+                "debts_abandoned": abandoned,
                 "debts_total": len(vol_debts),
                 "settlement_rate": round(fulfilled / max(len(vol_debts), 1), 2),
             })

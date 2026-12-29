@@ -603,28 +603,42 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
               const rawTotal = Number(vol.debt_stats?.total ?? vol.debts_total ?? 0);
               const rawFulfilled = Number(vol.debt_stats?.fulfilled ?? vol.debts_fulfilled ?? 0);
               const rawPending = Number(vol.debt_stats?.pending ?? vol.debts_pending ?? 0);
+              const rawAbandoned = Number(vol.debt_stats?.abandoned ?? 0);
 
               let debtsTotal = rawTotal;
               let debtsFulfilled = rawFulfilled;
               let debtsPending = rawPending;
-              let debtsAbandoned = Number(vol.debt_stats?.abandoned ?? 0);
+              let debtsAbandoned = rawAbandoned;
 
-              if (
-                rawTotal === 0 &&
-                startCh !== null &&
-                endCh !== null &&
-                allDebts.length > 0
-              ) {
+              if (startCh !== null && endCh !== null && allDebts.length > 0) {
                 const volDebts = allDebts.filter((d: any) => {
                   const ch = Number(d?.source_chapter);
                   return Number.isFinite(ch) && ch >= startCh && ch <= endCh;
                 });
-                debtsTotal = volDebts.length;
-                debtsFulfilled = volDebts.filter((d: any) => d?.status === "fulfilled").length;
-                debtsAbandoned = volDebts.filter((d: any) => d?.status === "abandoned").length;
-                debtsPending = volDebts.filter(
+                const derivedTotal = volDebts.length;
+                const derivedFulfilled = volDebts.filter(
+                  (d: any) => d?.status === "fulfilled"
+                ).length;
+                const derivedAbandoned = volDebts.filter(
+                  (d: any) => d?.status === "abandoned"
+                ).length;
+                const derivedPending = volDebts.filter(
                   (d: any) => d?.status !== "fulfilled" && d?.status !== "abandoned"
                 ).length;
+
+                const backendLooksIncomplete =
+                  rawTotal === 0 ||
+                  (rawFulfilled === 0 && derivedFulfilled > 0) ||
+                  (rawAbandoned === 0 && derivedAbandoned > 0) ||
+                  derivedTotal > rawTotal ||
+                  rawFulfilled + rawPending + rawAbandoned < rawTotal;
+
+                if (derivedTotal > 0 && backendLooksIncomplete) {
+                  debtsTotal = derivedTotal;
+                  debtsFulfilled = derivedFulfilled;
+                  debtsAbandoned = derivedAbandoned;
+                  debtsPending = derivedPending;
+                }
               }
 
               const computedRate =
@@ -983,21 +997,28 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
                   </div>
                   <div className="relative h-4 flex-1">
                     {rulerTicks.map((ch) => {
-                      const isFirst = ch === minCh;
-                      const isLast = ch === maxCh && maxCh !== minCh;
+                      const isSingleChapter = maxCh === minCh;
+                      const isFirst = !isSingleChapter && ch === minCh;
+                      const isLast = !isSingleChapter && ch === maxCh;
                       const pct =
                         maxCh > minCh
                           ? ((ch - minCh) / (maxCh - minCh)) * 100
                           : 50;
-                      const style: React.CSSProperties = isFirst
-                        ? { left: "0%" }
-                        : isLast
-                          ? { right: "0%" }
-                          : { left: `${pct}%`, transform: "translateX(-50%)" };
+                      const style: React.CSSProperties = isSingleChapter
+                        ? { left: "50%" }
+                        : isFirst
+                          ? { left: "0%" }
+                          : isLast
+                            ? { right: "0%" }
+                            : { left: `${pct}%` };
+                      const centerCls =
+                        isSingleChapter || (!isFirst && !isLast)
+                          ? "-translate-x-1/2"
+                          : "";
                       return (
                         <span
                           key={ch}
-                          className="absolute top-0 text-[10px] text-slate-400 tabular-nums whitespace-nowrap"
+                          className={`absolute top-0 text-[10px] text-slate-400 tabular-nums whitespace-nowrap ${centerCls}`}
                           style={style}
                           title={`第 ${ch} 章`}
                         >
@@ -1019,8 +1040,13 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
                       ? Math.max(...chapters)
                       : (arc.end_chapter ?? startCh);
                     const phase = arc.current_phase ?? arc.phase ?? "setup";
-                    const leftPct = ((startCh - minCh) / totalRange) * 100;
-                    const widthPct = ((endCh - startCh + 1) / totalRange) * 100;
+                    const rawLeft = ((startCh - minCh) / totalRange) * 100;
+                    const leftPct = Math.min(99.5, Math.max(0, rawLeft));
+                    const rawWidth = ((endCh - startCh + 1) / totalRange) * 100;
+                    const widthPct = Math.min(
+                      Math.max(rawWidth, 2),
+                      Math.max(0.5, 100 - leftPct)
+                    );
                     const color = timelinePhaseColors[phase] ?? "bg-slate-400";
 
                     return (
@@ -1028,12 +1054,12 @@ export function NarrativeControlSection({ novelId }: { novelId: string }) {
                         <div className="w-[130px] truncate text-right text-xs text-slate-600 font-medium">
                           {arc.title ?? arc.name ?? `弧线${idx + 1}`}
                         </div>
-                        <div className="relative flex-1 h-7 bg-slate-50 rounded">
+                        <div className="relative flex-1 h-7 bg-slate-50 rounded overflow-hidden">
                           <div
                             className={`absolute h-7 rounded ${color} opacity-80 flex items-center justify-center`}
                             style={{
                               left: `${leftPct}%`,
-                              width: `${Math.max(widthPct, 3)}%`,
+                              width: `${widthPct}%`,
                             }}
                             title={`${arc.title ?? arc.name ?? ""}: 第${startCh}-${endCh}章 (${phase})`}
                           >

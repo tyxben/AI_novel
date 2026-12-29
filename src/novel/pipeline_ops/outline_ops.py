@@ -7,7 +7,7 @@ thin wrapper 委托到这里。state / outline 的变更保持原地修改语义
 from __future__ import annotations
 
 import logging
-from typing import Callable
+from typing import Any, Callable
 
 from src.novel.services.scale_profile import ScaleProfile, resolve_scale
 
@@ -501,22 +501,53 @@ def resize_novel(
         state["outline"] = outline
         action = "shrunk"
 
-    # Update novel.json
-    novel_data = fm.load_novel_json(novel_id)
-    novel_data["outline"] = state["outline"]
-    novel_data["total_chapters"] = len(state["outline"].get("chapters", []))
-    fm.save_novel_json(novel_id, novel_data)
+    final_chapters = state["outline"].get("chapters", [])
+    final_total = len(final_chapters)
+
+    def _compute_target_words(existing_target_words: Any) -> int:
+        if (
+            isinstance(existing_target_words, (int, float))
+            and existing_target_words > 0
+            and old_total > 0
+        ):
+            return max(1, int(round(existing_target_words * final_total / old_total)))
+        summed = sum(
+            int(ch.get("target_words") or ch.get("estimated_words") or 2500)
+            for ch in final_chapters
+            if isinstance(ch, dict)
+        )
+        return summed if summed > 0 else max(1, final_total * 2500)
+
+    def _apply_resize(data: dict) -> dict:
+        new_target_words = _compute_target_words(data.get("target_words"))
+        data["outline"] = state["outline"]
+        data["total_chapters"] = final_total
+        data["target_chapters"] = final_total
+        data["target_words"] = new_target_words
+        return data
+
+    # Update novel.json atomically under lock via real FileManager methods
+    if hasattr(fm, "update_novel_atomic"):
+        updated_novel = fm.update_novel_atomic(novel_id, _apply_resize)
+    else:
+        loaded = fm.load_novel(novel_id) or {}
+        updated_novel = _apply_resize(loaded)
+        fm.save_novel(novel_id, updated_novel)
+
+    state["total_chapters"] = final_total
+    state["target_chapters"] = final_total
+    state["target_words"] = updated_novel["target_words"]
 
     # Save checkpoint
     save_checkpoint(novel_id, state)
 
-    final_total = len(state["outline"].get("chapters", []))
     log.info("小说 %s 章节数调整: %d → %d (%s)", novel_id, old_total, final_total, action)
 
     return {
         "novel_id": novel_id,
         "old_total": old_total,
         "new_total": final_total,
+        "target_words": updated_novel["target_words"],
         "action": action,
     }
 

@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Eye,
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
 } from "lucide-react";
 import {
@@ -78,11 +79,32 @@ function cleanTaskError(raw?: string | null, fallback = "任务执行失败，�
   return firstPart || fallback;
 }
 
+function formatApplyErrorItem(item: unknown): string {
+  if (typeof item === "string") return item.trim();
+  if (item && typeof item === "object") {
+    const obj = item as Record<string, unknown>;
+    const ch = obj.chapter ?? obj.chapter_number;
+    const msg = obj.error ?? obj.message ?? obj.reason;
+    if (ch != null && msg != null && String(msg).trim()) {
+      return `第${ch}章：${String(msg).trim()}`;
+    }
+    if (msg != null && String(msg).trim()) {
+      return String(msg).trim();
+    }
+    try {
+      return JSON.stringify(obj);
+    } catch {
+      return "未知错误";
+    }
+  }
+  return String(item ?? "").trim();
+}
+
 // ─── Feedback Section ─────────────────────────────────────────────────
 export function FeedbackSection({ novelId, totalChapters }: { novelId: string; totalChapters: number }) {
   const qc = useQueryClient();
   const [feedbackText, setFeedbackText] = useState("");
-  const [chapterInput, setChapterInput] = useState("1");
+  const [chapterInput, setChapterInput] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [activeTask, setActiveTask] = useState<FeedbackTaskState | null>(null);
   const [analysisResult, setAnalysisResult] = useState<any>(null);
@@ -243,7 +265,11 @@ export function FeedbackSection({ novelId, totalChapters }: { novelId: string; t
       onSuccess: (data) => {
         if (data && typeof data.task_id === "string" && data.task_id) {
           startTrackingTask("apply", data.task_id);
-        } else if (data && "rewritten_chapters" in (data as Record<string, unknown>)) {
+        } else if (
+          data &&
+          ("rewritten_chapters" in (data as Record<string, unknown>) ||
+            "errors" in (data as Record<string, unknown>))
+        ) {
           setApplyResult(data);
           qc.invalidateQueries({ queryKey: ["novel", novelId] });
           qc.invalidateQueries({ queryKey: ["chapter", novelId] });
@@ -444,56 +470,133 @@ export function FeedbackSection({ novelId, totalChapters }: { novelId: string; t
         )}
 
         {/* Apply feedback results */}
-        {applyResult && (
-          <div className="rounded-[20px] border border-emerald-200 bg-emerald-50 p-4">
-            <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-emerald-900">
-              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-              <span>反馈应用完成</span>
-            </div>
-            {Array.isArray(applyResult.rewritten_chapters) &&
-            applyResult.rewritten_chapters.length > 0 ? (
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead>
-                    <tr className="border-b border-emerald-200 text-left text-emerald-700">
-                      <th className="py-1.5 pr-4">章节</th>
-                      <th className="py-1.5 pr-4">原字数</th>
-                      <th className="py-1.5 pr-4">新字数</th>
-                      <th className="py-1.5">类型</th>
-                    </tr>
-                  </thead>
-                  <tbody className="text-emerald-900">
-                    {applyResult.rewritten_chapters.map((rw: any, idx: number) => (
-                      <tr
-                        key={`${rw.chapter_number ?? idx}-${idx}`}
-                        className="border-b border-emerald-100"
-                      >
-                        <td className="py-1.5 pr-4">
-                          第{rw.chapter_number}章{rw.title ? ` · ${rw.title}` : ""}
-                        </td>
-                        <td className="py-1.5 pr-4">{rw.original_chars}字</td>
-                        <td className="py-1.5 pr-4">{rw.new_chars}字</td>
-                        <td className="py-1.5">
-                          {rw.is_propagation ? "传播修改" : "直接修改"}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+        {applyResult && (() => {
+          const rewrittenChapters: any[] = Array.isArray(applyResult.rewritten_chapters)
+            ? applyResult.rewritten_chapters
+            : [];
+          const errorItems: string[] = Array.isArray(applyResult.errors)
+            ? applyResult.errors.map(formatApplyErrorItem).filter(Boolean)
+            : [];
+          const hasRewritten = rewrittenChapters.length > 0;
+          const hasErrors = errorItems.length > 0;
+          const outcome: "success" | "partial" | "failed" = hasErrors
+            ? hasRewritten
+              ? "partial"
+              : "failed"
+            : "success";
+
+          const containerCls =
+            outcome === "failed"
+              ? "rounded-[20px] border border-rose-200 bg-rose-50 p-4"
+              : outcome === "partial"
+                ? "rounded-[20px] border border-amber-300 bg-amber-50 p-4"
+                : "rounded-[20px] border border-emerald-200 bg-emerald-50 p-4";
+          const titleCls =
+            outcome === "failed"
+              ? "text-rose-900"
+              : outcome === "partial"
+                ? "text-amber-950"
+                : "text-emerald-900";
+
+          return (
+            <div className={containerCls}>
+              <div className={`mb-2 flex items-center gap-2 text-sm font-semibold ${titleCls}`}>
+                {outcome === "failed" ? (
+                  <AlertCircle className="h-4 w-4 text-rose-600" />
+                ) : outcome === "partial" ? (
+                  <AlertTriangle className="h-4 w-4 text-amber-600" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                )}
+                <span>
+                  {outcome === "failed"
+                    ? "改写失败"
+                    : outcome === "partial"
+                      ? `部分章节改写失败（成功 ${rewrittenChapters.length} 章，失败 ${errorItems.length} 项）`
+                      : hasRewritten
+                        ? `全部成功（已改写 ${rewrittenChapters.length} 章）`
+                        : "反馈应用完成"}
+                </span>
               </div>
-            ) : (
-              <p className="text-xs text-emerald-800">
-                任务已完成，本次未修改任何章节内容。
-              </p>
-            )}
-            {Array.isArray(applyResult.skipped_published) &&
-              applyResult.skipped_published.length > 0 && (
-                <p className="mt-2 text-xs text-amber-700">
-                  已跳过已发布章节：第{applyResult.skipped_published.join("、")}章（如需修改请先取消发布）。
+
+              {hasRewritten ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr
+                        className={`border-b text-left ${
+                          outcome === "partial"
+                            ? "border-amber-200 text-amber-800"
+                            : "border-emerald-200 text-emerald-700"
+                        }`}
+                      >
+                        <th className="py-1.5 pr-4">章节</th>
+                        <th className="py-1.5 pr-4">原字数</th>
+                        <th className="py-1.5 pr-4">新字数</th>
+                        <th className="py-1.5">类型</th>
+                      </tr>
+                    </thead>
+                    <tbody
+                      className={
+                        outcome === "partial" ? "text-amber-950" : "text-emerald-900"
+                      }
+                    >
+                      {rewrittenChapters.map((rw: any, idx: number) => (
+                        <tr
+                          key={`${rw.chapter_number ?? idx}-${idx}`}
+                          className={
+                            outcome === "partial"
+                              ? "border-b border-amber-100"
+                              : "border-b border-emerald-100"
+                          }
+                        >
+                          <td className="py-1.5 pr-4">
+                            第{rw.chapter_number}章{rw.title ? ` · ${rw.title}` : ""}
+                          </td>
+                          <td className="py-1.5 pr-4">{rw.original_chars}字</td>
+                          <td className="py-1.5 pr-4">{rw.new_chars}字</td>
+                          <td className="py-1.5">
+                            {rw.is_propagation ? "传播修改" : "直接修改"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : !hasErrors ? (
+                <p className="text-xs text-emerald-800">
+                  任务已完成，本次未修改任何章节内容。
                 </p>
+              ) : null}
+
+              {hasErrors && (
+                <div
+                  className={`mt-2.5 rounded-xl border p-3 text-xs ${
+                    outcome === "failed"
+                      ? "border-rose-200 bg-white/80 text-rose-800"
+                      : "border-amber-200 bg-white/80 text-amber-900"
+                  }`}
+                >
+                  <p className="mb-1 font-semibold">失败章节详情：</p>
+                  <ul className="list-disc space-y-1 pl-4">
+                    {errorItems.map((errMsg, idx) => (
+                      <li key={idx} className="break-words">
+                        {errMsg}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               )}
-          </div>
-        )}
+
+              {Array.isArray(applyResult.skipped_published) &&
+                applyResult.skipped_published.length > 0 && (
+                  <p className="mt-2 text-xs text-amber-700">
+                    已跳过已发布章节：第{applyResult.skipped_published.join("、")}章（如需修改请先取消发布）。
+                  </p>
+                )}
+            </div>
+          );
+        })()}
 
         {/* Error banner */}
         {taskError && (

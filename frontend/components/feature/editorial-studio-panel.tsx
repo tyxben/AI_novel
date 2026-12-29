@@ -801,28 +801,33 @@ export function EditorialStudioPanel({
 
   const [subTab, setSubTab] = useState<StudioSubTab>("volume_audit");
 
-  // --- Local d1-2B availability (probed from /api/settings) ---
-  const [d1Enabled, setD1Enabled] = useState<boolean>(false);
+  // --- Local d1-2B availability (probed ONLY from /api/settings, never overwritten by historical reports) ---
+  const [d1Available, setD1Available] = useState<boolean>(false);
   const [d1StatusChecked, setD1StatusChecked] = useState<boolean>(false);
-  const d1EnabledRef = useRef<boolean>(false);
-  d1EnabledRef.current = d1Enabled;
 
   // --- Sub-tab 1: Volume Health Audit State ---
   const [startChapter, setStartChapter] = useState<string>("1");
   const [endChapter, setEndChapter] = useState<string>("");
-  const [auditUseDecisionGate, setAuditUseDecisionGate] = useState<boolean>(false);
+  const [auditUserD1Preference, setAuditUserD1Preference] = useState<boolean | null>(null);
+  const auditUseDecisionGate = auditUserD1Preference ?? d1Available;
   const [auditLoading, setAuditLoading] = useState<boolean>(false);
   const [auditRunning, setAuditRunning] = useState<boolean>(false);
   const [auditExists, setAuditExists] = useState<boolean>(false);
   const [auditReport, setAuditReport] = useState<VolumeHealthAuditReport | null>(null);
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditStaleNotice, setAuditStaleNotice] = useState<boolean>(false);
   const [selectedCurveChapter, setSelectedCurveChapter] = useState<number | null>(null);
   const [reconcilingDebts, setReconcilingDebts] = useState<boolean>(false);
   const [reconcileResult, setReconcileResult] = useState<ReconcileDebtsResponse | null>(null);
   const [reconcileError, setReconcileError] = useState<string | null>(null);
 
   // --- Sub-tab 2: Golden Three Polish Studio State ---
-  const [goldenUseDecisionGate, setGoldenUseDecisionGate] = useState<boolean>(false);
+  const [goldenUserD1Preference, setGoldenUserD1Preference] = useState<boolean | null>(null);
+  const goldenUseDecisionGate = goldenUserD1Preference ?? d1Available;
+  const goldenUseDecisionGateRef = useRef<boolean>(goldenUseDecisionGate);
+  goldenUseDecisionGateRef.current = goldenUseDecisionGate;
+  const auditExistsRef = useRef<boolean>(auditExists);
+  auditExistsRef.current = auditExists;
   const [goldenLoading, setGoldenLoading] = useState<boolean>(false);
   const [goldenDiagnosis, setGoldenDiagnosis] = useState<GoldenThreeDiagnosis | null>(null);
   const [goldenError, setGoldenError] = useState<string | null>(null);
@@ -870,14 +875,12 @@ export function EditorialStudioPanel({
       .then((data) => {
         if (controller.signal.aborted) return;
         const enabled = Boolean(data?.config?.novel?.decision_gate?.enabled);
-        setD1Enabled(enabled);
+        setD1Available(enabled);
         setD1StatusChecked(true);
-        setAuditUseDecisionGate(enabled);
-        setGoldenUseDecisionGate(enabled);
       })
       .catch((err) => {
         if (isAbortError(err)) return;
-        setD1Enabled(false);
+        setD1Available(false);
         setD1StatusChecked(true);
       });
 
@@ -892,6 +895,7 @@ export function EditorialStudioPanel({
     setAuditReport(null);
     setAuditExists(false);
     setAuditError(null);
+    setAuditStaleNotice(false);
     setSelectedCurveChapter(null);
     setReconcilingDebts(false);
     setReconcileResult(null);
@@ -929,11 +933,6 @@ export function EditorialStudioPanel({
       const data: VolumeAuditGetResponse = await res.json();
       setAuditExists(Boolean(data.exists && data.report));
       setAuditReport(data.report ?? null);
-      if (data.report?.d1_audit?.used === true) {
-        setD1Enabled(true);
-      } else if (data.report && data.report.d1_audit?.used === false && !d1EnabledRef.current) {
-        setAuditUseDecisionGate(false);
-      }
       if (data.report?.pacing_curve?.length) {
         setSelectedCurveChapter(data.report.pacing_curve[0].chapter_number);
       } else {
@@ -1000,11 +999,7 @@ export function EditorialStudioPanel({
       const data: VolumeAuditPostResponse = await res.json();
       setAuditReport(data.report);
       setAuditExists(true);
-      if (data.report?.d1_audit?.used === true) {
-        setD1Enabled(true);
-      } else if (data.report?.d1_audit?.used === false) {
-        setAuditUseDecisionGate(false);
-      }
+      setAuditStaleNotice(false);
       if (data.report?.pacing_curve?.length) {
         setSelectedCurveChapter(data.report.pacing_curve[0].chapter_number);
       } else {
@@ -1063,6 +1058,23 @@ export function EditorialStudioPanel({
   useEffect(() => {
     void fetchGoldenThree(goldenUseDecisionGate);
   }, [fetchGoldenThree, goldenUseDecisionGate]);
+
+  // Listen to background novel task completions to refresh editorial audit & golden-three data
+  useEffect(() => {
+    const handleNovelUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<{ novelId?: string }>).detail;
+      if (!detail || detail.novelId !== novelId) return;
+      if (auditExistsRef.current) {
+        setAuditStaleNotice(true);
+      }
+      void fetchCachedAudit();
+      void fetchGoldenThree(goldenUseDecisionGateRef.current);
+    };
+    window.addEventListener("ai-novel:novel-updated", handleNovelUpdated);
+    return () => {
+      window.removeEventListener("ai-novel:novel-updated", handleNovelUpdated);
+    };
+  }, [novelId, fetchCachedAudit, fetchGoldenThree]);
 
   // Generate A/B Variants (POST)
   const handleGenerateAB = useCallback(async () => {
@@ -1329,12 +1341,12 @@ export function EditorialStudioPanel({
                     <input
                       type="checkbox"
                       checked={auditUseDecisionGate}
-                      onChange={(e) => setAuditUseDecisionGate(e.target.checked)}
+                      onChange={(e) => setAuditUserD1Preference(e.target.checked)}
                       className="h-4 w-4 accent-accent"
                     />
                     <span className="whitespace-nowrap">启用本地 d1-2B 128K 全卷审查</span>
                   </label>
-                  {d1StatusChecked && !d1Enabled && (
+                  {d1StatusChecked && !d1Available && (
                     <Link
                       href="/settings"
                       className="inline-flex items-center whitespace-nowrap text-xs font-semibold text-accent underline-offset-2 hover:underline"
@@ -1366,6 +1378,36 @@ export function EditorialStudioPanel({
                 </button>
               </div>
             </div>
+
+            {auditStaleNotice && auditReport && (
+              <div
+                role="status"
+                className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
+              >
+                <div className="flex items-center gap-2 font-medium">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                  <span>检测到小说章节有新更新，当前缓存的整卷体检报告可能已过期。</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleRunVolumeAudit()}
+                    disabled={auditRunning}
+                    className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    {auditRunning ? "体检中..." : "立即重新体检"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAuditStaleNotice(false)}
+                    className="rounded-lg p-1 text-amber-700 hover:bg-amber-100"
+                    aria-label="关闭提醒"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
 
             {auditError && (
               <div className="mt-4 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700">
@@ -1885,12 +1927,12 @@ export function EditorialStudioPanel({
                   <input
                     type="checkbox"
                     checked={goldenUseDecisionGate}
-                    onChange={(e) => setGoldenUseDecisionGate(e.target.checked)}
+                    onChange={(e) => setGoldenUserD1Preference(e.target.checked)}
                     className="h-3.5 w-3.5 accent-accent"
                   />
                   启用 d1-2B 文风校准
                 </label>
-                {d1StatusChecked && !d1Enabled && (
+                {d1StatusChecked && !d1Available && (
                   <Link
                     href="/settings"
                     className="whitespace-nowrap text-xs font-semibold text-accent underline-offset-2 hover:underline"

@@ -189,8 +189,35 @@ def register_task_routes(
         if not task:
             raise HTTPException(404, "Task not found")
         if task.status in (TaskStatus.completed, TaskStatus.failed, TaskStatus.cancelled):
-            return {"msg": "Task already finished"}
-        db.update_status(task_id, TaskStatus.cancelled)
+            cur_status = (
+                task.status.value
+                if hasattr(task.status, "value")
+                else str(task.status)
+            )
+            return {
+                "msg": "Task already finished",
+                "message": "任务已结束，无法取消",
+                "status": cur_status,
+                "cancelled": cur_status == TaskStatus.cancelled.value,
+            }
+        updated = db.update_status(task_id, TaskStatus.cancelled)
+        if updated is False:
+            with futures_lock:
+                active_futures.pop(task_id, None)
+            actual = db.get_task(task_id)
+            if actual is None:
+                raise HTTPException(404, "Task not found")
+            actual_status = (
+                actual.status.value
+                if hasattr(actual.status, "value")
+                else str(actual.status)
+            )
+            return {
+                "msg": "Task already finished",
+                "message": "任务已结束，无法取消",
+                "status": actual_status,
+                "cancelled": actual_status == TaskStatus.cancelled.value,
+            }
         with futures_lock:
             fut = active_futures.pop(task_id, None)
         if fut is not None and callable(getattr(fut, "cancel", None)):
@@ -198,7 +225,11 @@ def register_task_routes(
                 fut.cancel()
             except Exception as exc:
                 log.debug("Failed to cancel future for task %s: %s", task_id, exc)
-        return {"msg": "Cancelled"}
+        return {
+            "msg": "Cancelled",
+            "status": TaskStatus.cancelled.value,
+            "cancelled": True,
+        }
 
     @app.delete("/api/tasks/{task_id}", status_code=204, tags=["tasks"])
     def delete_task(task_id: str):

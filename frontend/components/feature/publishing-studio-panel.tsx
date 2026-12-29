@@ -364,12 +364,17 @@ export function PublishingStudioPanel({
   const [promoCardError, setPromoCardError] = useState<string | null>(null);
   const [filledFromPromoNotice, setFilledFromPromoNotice] =
     useState<boolean>(false);
+  const [novelUpdatedNotice, setNovelUpdatedNotice] = useState<boolean>(false);
 
   // --- Clipboard feedback ---
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const promoCardSectionRef = useRef<HTMLDivElement | null>(null);
+  const hasComplianceRef = useRef<boolean>(false);
+  hasComplianceRef.current = Boolean(complianceReport);
+  const hasPackagingOrEpubRef = useRef<boolean>(false);
+  hasPackagingOrEpubRef.current = Boolean(packaging || epubResult || promoCard);
 
   // --- AbortController refs ---
   const epubAbortRef = useRef<AbortController | null>(null);
@@ -407,6 +412,7 @@ export function PublishingStudioPanel({
     setPromoCardTs(0);
     setPromoCardError(null);
     setFilledFromPromoNotice(false);
+    setNovelUpdatedNotice(false);
     setCopiedKey(null);
 
     return () => {
@@ -574,6 +580,7 @@ export function PublishingStudioPanel({
       }
       const data: PackagingResponse = await res.json();
       setPackaging(data.packaging);
+      setNovelUpdatedNotice(false);
     } catch (err) {
       if (isAbortError(err)) return;
       setPackagingError(
@@ -657,6 +664,24 @@ export function PublishingStudioPanel({
     });
   }, []);
 
+  // Listen for background novel updates to refresh compliance & surface packaging freshness notice
+  useEffect(() => {
+    const handleNovelUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<{ novelId?: string }>).detail;
+      if (!detail || detail.novelId !== novelId) return;
+      if (hasComplianceRef.current) {
+        void handleRunComplianceCheck();
+      }
+      if (hasComplianceRef.current || hasPackagingOrEpubRef.current) {
+        setNovelUpdatedNotice(true);
+      }
+    };
+    window.addEventListener("ai-novel:novel-updated", handleNovelUpdated);
+    return () => {
+      window.removeEventListener("ai-novel:novel-updated", handleNovelUpdated);
+    };
+  }, [novelId, handleRunComplianceCheck]);
+
   const categoryEntries = useMemo(() => {
     if (!complianceReport?.category_counts) return [];
     return Object.entries(complianceReport.category_counts).filter(
@@ -729,6 +754,40 @@ export function PublishingStudioPanel({
           </div>
         </div>
       </div>
+
+      {/* Novel Updated Freshness Notice */}
+      {novelUpdatedNotice && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+            <span>
+              检测到小说章节已更新：合规预检状态已同步刷新，如已生成 EPUB 或宣发包装可按需重新生成。
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {packaging && (
+              <button
+                type="button"
+                onClick={() => void handleGeneratePackaging()}
+                disabled={packagingLoading}
+                className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
+              >
+                {packagingLoading ? "重新生成中..." : "刷新平台包装"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setNovelUpdatedNotice(false)}
+              className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 transition hover:bg-amber-100/70"
+            >
+              知道了
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ================================================================= */}
       {/* ROW 1: EPUB3 EXPORTER + COMPLIANCE CHECK (2-COLUMN GRID)          */}
