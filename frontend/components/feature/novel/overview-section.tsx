@@ -195,39 +195,82 @@ export function ProjectOverview({
       </div>
 
       {/* Quick Next-Step Shortcuts */}
-      {onNavigate && chapters.length > 0 && (
+      {onNavigate && (
         <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
           <span className="text-xs font-medium text-slate-400">快捷工作流：</span>
           <button
             type="button"
             onClick={() =>
-              onNavigate({ stage: "editorial", editorialSubTab: "studio" })
+              onNavigate({
+                stage: "chapters",
+                chaptersSubTab: "live",
+                liveWriteChapterNum:
+                  chapters.reduce(
+                    (m: number, c: any) =>
+                      Math.max(m, Number(c?.chapter_number) || 0),
+                    0
+                  ) + 1,
+              })
             }
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-accent/40 hover:text-accent"
+            className="inline-flex items-center gap-1 rounded-xl border border-accent/30 bg-accent/5 px-3 py-1.5 text-xs font-semibold text-accent transition hover:bg-accent/10"
           >
-            <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-            去精修黄金三章
+            <Sparkles className="h-3.5 w-3.5" />
+            流式伴写下一章
           </button>
           <button
             type="button"
             onClick={() =>
-              onNavigate({ stage: "editorial", editorialSubTab: "feedback" })
+              onNavigate({ stage: "overview", overviewSubTab: "volumes" })
             }
             className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-accent/40 hover:text-accent"
           >
-            <MessageSquare className="h-3.5 w-3.5 text-sky-500" />
-            去反馈改稿
+            <ListChecks className="h-3.5 w-3.5 text-emerald-600" />
+            多卷长篇控制台
           </button>
           <button
             type="button"
             onClick={() =>
-              onNavigate({ stage: "assets", assetsSubTab: "settings" })
+              onNavigate({ stage: "assets", assetsSubTab: "style" })
             }
             className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-accent/40 hover:text-accent"
           >
-            <Users className="h-3.5 w-3.5 text-indigo-500" />
-            管理角色与设定
+            <FileText className="h-3.5 w-3.5 text-violet-500" />
+            样章文风克隆
           </button>
+          {chapters.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  onNavigate({ stage: "editorial", editorialSubTab: "studio" })
+                }
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-accent/40 hover:text-accent"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+                去精修黄金三章
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onNavigate({ stage: "editorial", editorialSubTab: "feedback" })
+                }
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-accent/40 hover:text-accent"
+              >
+                <MessageSquare className="h-3.5 w-3.5 text-sky-500" />
+                去反馈改稿
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onNavigate({ stage: "assets", assetsSubTab: "settings" })
+                }
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-accent/40 hover:text-accent"
+              >
+                <Users className="h-3.5 w-3.5 text-indigo-500" />
+                管理角色与设定
+              </button>
+            </>
+          )}
         </div>
       )}
     </section>

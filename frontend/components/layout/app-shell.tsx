@@ -96,7 +96,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 {collapsed && (
                   <div
                     className="hidden h-9 w-9 items-center justify-center rounded-2xl bg-accent/10 text-accent lg:flex"
-                    title="AI 创作工坊 v4.11"
+                    title="AI 创作工坊 v5.0"
                   >
                     <Sparkles className="h-4 w-4" />
                   </div>
@@ -172,12 +172,12 @@ export function AppShell({ children }: { children: ReactNode }) {
               <>
                 <div
                   className="hidden items-center justify-center rounded-2xl bg-ink py-2.5 text-[11px] font-semibold text-white lg:flex"
-                  title="AI 创作工坊 v4.11 · Writers' Room + d1-2B + 全链路 IP 工坊"
+                  title="AI 创作工坊 v5.0 · Writers' Room + d1-2B + 全链路 IP 工坊"
                 >
-                  v4.11
+                  v5.0
                 </div>
                 <div className="rounded-2xl bg-ink px-4 py-4 text-sm text-slate-200 lg:hidden">
-                  <p className="font-medium text-white">AI 创作工坊 v4.11</p>
+                  <p className="font-medium text-white">AI 创作工坊 v5.0</p>
                   <p className="mt-2 leading-6 text-slate-300">
                     Writers&apos; Room 编剧室 + 本地 d1-2B 决策引擎，全链路 IP 创作与衍生工坊。
                   </p>
@@ -185,7 +185,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               </>
             ) : (
               <div className="rounded-2xl bg-ink px-4 py-4 text-sm text-slate-200">
-                <p className="font-medium text-white">AI 创作工坊 v4.11</p>
+                <p className="font-medium text-white">AI 创作工坊 v5.0</p>
                 <p className="mt-2 leading-6 text-slate-300">
                   Writers&apos; Room 编剧室 + 本地 d1-2B 决策引擎，全链路 IP 创作与衍生工坊。
                 </p>

@@ -96,6 +96,9 @@ def create_app() -> FastAPI:
     from src.api.editorial_routes import router as editorial_router
     from src.api.analytics_routes import router as analytics_router
     from src.api.publishing_routes import router as publishing_router
+    from src.api.stream_chapter_routes import router as stream_chapter_router
+    from src.api.style_bible_routes import router as style_bible_router
+    from src.api.volume_routes import router as volume_router
 
     app.include_router(novel_router)
     app.include_router(asset_bible_router)
@@ -110,6 +113,9 @@ def create_app() -> FastAPI:
     app.include_router(editorial_router)
     app.include_router(analytics_router)
     app.include_router(publishing_router)
+    app.include_router(stream_chapter_router)
+    app.include_router(style_bible_router)
+    app.include_router(volume_router)
 
     return app
 

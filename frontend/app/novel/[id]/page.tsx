@@ -21,6 +21,8 @@ import {
   btnSecondary,
   inputCls,
   type NovelStageKey,
+  type OverviewSubTab,
+  type ChaptersSubTab,
   type AssetsSubTab,
   type EditorialSubTab,
   type PublishSubTab,
@@ -48,6 +50,9 @@ import {
   RotateCw,
   ArrowLeft,
   AlertTriangle,
+  Layers,
+  Wand2,
+  Feather,
 } from "lucide-react";
 
 function TabLoadingFallback() {
@@ -96,6 +101,18 @@ const PublishingStudioPanel = dynamic(
   () => import("@/components/feature/publishing-studio-panel").then((m) => m.PublishingStudioPanel),
   { ssr: false, loading: () => <TabLoadingFallback /> }
 );
+const LiveChapterWriterPanel = dynamic(
+  () => import("@/components/feature/novel/live-chapter-writer-panel").then((m) => m.LiveChapterWriterPanel),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const StyleClonerPanel = dynamic(
+  () => import("@/components/feature/novel/style-cloner-panel").then((m) => m.StyleClonerPanel),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const VolumeConsoleSection = dynamic(
+  () => import("@/components/feature/novel/volume-console-section").then((m) => m.VolumeConsoleSection),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
 
 // ─── Lazy-loaded drawers ──────────────────────────────────────────────
 const WritersRoomDrawer = dynamic(
@@ -128,6 +145,24 @@ const STAGES: ReadonlyArray<{
   { key: "publish", label: "发布宣发", icon: Send },
 ];
 
+const OVERVIEW_SUBTABS: ReadonlyArray<{
+  key: OverviewSubTab;
+  label: string;
+  icon: typeof BookOpenText;
+}> = [
+  { key: "overview", label: "项目总览", icon: BookOpenText },
+  { key: "volumes", label: "多卷控制台", icon: Layers },
+];
+
+const CHAPTERS_SUBTABS: ReadonlyArray<{
+  key: ChaptersSubTab;
+  label: string;
+  icon: typeof FileText;
+}> = [
+  { key: "reader", label: "章节阅读与编辑", icon: FileText },
+  { key: "live", label: "流式伴写工坊", icon: Feather },
+];
+
 const ASSETS_SUBTABS: ReadonlyArray<{
   key: AssetsSubTab;
   label: string;
@@ -136,6 +171,7 @@ const ASSETS_SUBTABS: ReadonlyArray<{
   { key: "bible", label: "IP 资产圣经", icon: Palette },
   { key: "settings", label: "角色与世界观设定", icon: Settings2 },
   { key: "narrative", label: "叙事控制与伏笔", icon: GitBranch },
+  { key: "style", label: "样章文风克隆", icon: Wand2 },
 ];
 
 const EDITORIAL_SUBTABS: ReadonlyArray<{
@@ -173,6 +209,9 @@ export default function NovelDetailPage({
 
   // 5-Stage navigation + per-stage secondary sub-tabs
   const [activeStage, setActiveStage] = useState<NovelStageKey>("overview");
+  const [overviewSubTab, setOverviewSubTab] = useState<OverviewSubTab>("overview");
+  const [chaptersSubTab, setChaptersSubTab] = useState<ChaptersSubTab>("reader");
+  const [liveWriteChapterNum, setLiveWriteChapterNum] = useState<number | null>(null);
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>("bible");
   const [editorialSubTab, setEditorialSubTab] = useState<EditorialSubTab>("studio");
   const [publishSubTab, setPublishSubTab] = useState<PublishSubTab>("publishing");
@@ -205,6 +244,8 @@ export default function NovelDetailPage({
   useEffect(() => {
     setVisitedPanels((prev) => {
       const keysToAdd: string[] = [activeStage];
+      if (activeStage === "overview") keysToAdd.push(`overview:${overviewSubTab}`);
+      if (activeStage === "chapters") keysToAdd.push(`chapters:${chaptersSubTab}`);
       if (activeStage === "assets") keysToAdd.push(`assets:${assetsSubTab}`);
       if (activeStage === "editorial") keysToAdd.push(`editorial:${editorialSubTab}`);
       if (activeStage === "publish") keysToAdd.push(`publish:${publishSubTab}`);
@@ -213,12 +254,28 @@ export default function NovelDetailPage({
       for (const k of keysToAdd) next.add(k);
       return next;
     });
-  }, [activeStage, assetsSubTab, editorialSubTab, publishSubTab]);
+  }, [activeStage, overviewSubTab, chaptersSubTab, assetsSubTab, editorialSubTab, publishSubTab]);
 
   const handleSelectStage = useCallback(
     (stage: NovelStageKey) => {
       setActiveStage(stage);
       markVisited(stage);
+    },
+    [markVisited]
+  );
+
+  const handleSelectOverviewSubTab = useCallback(
+    (sub: OverviewSubTab) => {
+      setOverviewSubTab(sub);
+      markVisited(`overview:${sub}`);
+    },
+    [markVisited]
+  );
+
+  const handleSelectChaptersSubTab = useCallback(
+    (sub: ChaptersSubTab) => {
+      setChaptersSubTab(sub);
+      markVisited(`chapters:${sub}`);
     },
     [markVisited]
   );
@@ -256,6 +313,17 @@ export default function NovelDetailPage({
           chapterNum: target.chapterNum!,
           nonce: (prev?.nonce ?? 0) + 1,
         }));
+      }
+      if (target.overviewSubTab) {
+        setOverviewSubTab(target.overviewSubTab);
+        markVisited(`overview:${target.overviewSubTab}`);
+      }
+      if (target.chaptersSubTab) {
+        setChaptersSubTab(target.chaptersSubTab);
+        markVisited(`chapters:${target.chaptersSubTab}`);
+      }
+      if (target.liveWriteChapterNum != null) {
+        setLiveWriteChapterNum(target.liveWriteChapterNum);
       }
       if (target.assetsSubTab) {
         setAssetsSubTab(target.assetsSubTab);
@@ -593,29 +661,138 @@ export default function NovelDetailPage({
             <ActiveTaskPanel novelId={id} />
           )}
 
-          {/* Stage 1: 创作总览 */}
-          <div style={{ display: activeStage === "overview" ? "block" : "none" }}>
-            <OverviewSection
-              novel={novel}
-              id={id}
-              onNavigate={handleNavigate}
-              onOpenAudioDrama={handleOpenAudioDrama}
-              onOpenStoryboard={handleOpenStoryboard}
-            />
-          </div>
+          {/* Stage 1: 创作总览 + 多卷控制台 */}
+          <div
+            style={{ display: activeStage === "overview" ? "block" : "none" }}
+            className="space-y-4"
+          >
+            <div
+              role="tablist"
+              aria-label="创作总览子模块"
+              className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1"
+            >
+              {OVERVIEW_SUBTABS.map((sub) => {
+                const Icon = sub.icon;
+                const active = overviewSubTab === sub.key;
+                return (
+                  <button
+                    key={sub.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => handleSelectOverviewSubTab(sub.key)}
+                    className={active ? subTabActive : subTabInactive}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {sub.label}
+                  </button>
+                );
+              })}
+            </div>
 
-          {/* Stage 2: 正文读写 (Split-Pane Reader/Editor) */}
-          {visitedPanels.has("chapters") && (
-            <div style={{ display: activeStage === "chapters" ? "block" : "none" }}>
-              <ChaptersSection
-                chapters={chapters}
-                novelId={id}
-                initialChapterNum={requestedChapter?.chapterNum ?? null}
-                initialChapterNonce={requestedChapter?.nonce ?? 0}
+            <div style={{ display: overviewSubTab === "overview" ? "block" : "none" }}>
+              <OverviewSection
+                novel={novel}
+                id={id}
+                onNavigate={handleNavigate}
                 onOpenAudioDrama={handleOpenAudioDrama}
                 onOpenStoryboard={handleOpenStoryboard}
-                onNavigate={handleNavigate}
               />
+            </div>
+
+            {visitedPanels.has("overview:volumes") && (
+              <div style={{ display: overviewSubTab === "volumes" ? "block" : "none" }}>
+                <VolumeConsoleSection
+                  novelId={id}
+                  onOpenChapter={(chapterNum) =>
+                    handleNavigate({
+                      stage: "chapters",
+                      chaptersSubTab: "reader",
+                      chapterNum,
+                    })
+                  }
+                  onStartLiveWrite={(chapterNum) =>
+                    handleNavigate({
+                      stage: "chapters",
+                      chaptersSubTab: "live",
+                      liveWriteChapterNum: chapterNum,
+                    })
+                  }
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Stage 2: 正文读写 (Split-Pane Reader/Editor + Live Streaming Writer) */}
+          {visitedPanels.has("chapters") && (
+            <div
+              style={{ display: activeStage === "chapters" ? "block" : "none" }}
+              className="space-y-4"
+            >
+              <div
+                role="tablist"
+                aria-label="正文读写子模块"
+                className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/70 bg-shell/80 p-1"
+              >
+                {CHAPTERS_SUBTABS.map((sub) => {
+                  const Icon = sub.icon;
+                  const active = chaptersSubTab === sub.key;
+                  return (
+                    <button
+                      key={sub.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => handleSelectChaptersSubTab(sub.key)}
+                      className={active ? subTabActive : subTabInactive}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {sub.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {visitedPanels.has("chapters:reader") && (
+                <div style={{ display: chaptersSubTab === "reader" ? "block" : "none" }}>
+                  <ChaptersSection
+                    chapters={chapters}
+                    novelId={id}
+                    initialChapterNum={requestedChapter?.chapterNum ?? null}
+                    initialChapterNonce={requestedChapter?.nonce ?? 0}
+                    onOpenAudioDrama={handleOpenAudioDrama}
+                    onOpenStoryboard={handleOpenStoryboard}
+                    onNavigate={handleNavigate}
+                  />
+                </div>
+              )}
+
+              {visitedPanels.has("chapters:live") && (
+                <div style={{ display: chaptersSubTab === "live" ? "block" : "none" }}>
+                  <LiveChapterWriterPanel
+                    novelId={id}
+                    nextChapterNum={
+                      liveWriteChapterNum ??
+                      Math.max(
+                        1,
+                        chapters.reduce(
+                          (m: number, c: any) =>
+                            Math.max(m, Number(c?.chapter_number) || 0),
+                          0
+                        ) + 1
+                      )
+                    }
+                    totalChapters={novel.total_chapters ?? Math.max(chapters.length, 1)}
+                    onChapterGenerated={(chapterNum) =>
+                      handleNavigate({
+                        stage: "chapters",
+                        chaptersSubTab: "reader",
+                        chapterNum,
+                      })
+                    }
+                  />
+                </div>
+              )}
             </div>
           )}
 
@@ -666,6 +843,15 @@ export default function NovelDetailPage({
               {visitedPanels.has("assets:narrative") && (
                 <div style={{ display: assetsSubTab === "narrative" ? "block" : "none" }}>
                   <NarrativeControlSection novelId={id} />
+                </div>
+              )}
+              {visitedPanels.has("assets:style") && (
+                <div style={{ display: assetsSubTab === "style" ? "block" : "none" }}>
+                  <StyleClonerPanel
+                    novelId={id}
+                    genre={novel.genre}
+                    styleName={novel.style_name}
+                  />
                 </div>
               )}
             </div>

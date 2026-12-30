@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v4.11-orange)](https://github.com/tyxben/AI_novel/releases)
+[![Version](https://img.shields.io/badge/version-v5.0-orange)](https://github.com/tyxben/AI_novel/releases)
 [![Arch](https://img.shields.io/badge/arch-Writers'%20Room%20%2B%20System%20One%20(Jev)-blue)](specs/architecture-rework-2026/)
 
 ---
@@ -37,7 +37,12 @@
 - **账本与防复读双引擎** — `LedgerStore`（伏笔/叙事债务/角色状态/里程碑）+ `BeatRegistry`（桥段频次登记与负面清单）+ `PrevTailSummarizer`（物理切断 Writer 直读上章原文，防跨章 verbatim 复读）+ `ScaleProfile`（短/中/长篇阈值自适应）
 - **Phase 5 质量评估 & 测试基线** — 7 维度质量仪表盘（伏笔兑现率硬门禁 >= 60%）+ 双向 A/B 去偏；CI 基线 **4,879+ pytest 全绿 + Next.js 前端全量编译通过**
 
-### 前端工作台全站视觉与交互精修（v4.11 / v4.11.1） `NEW`
+### 写作内核与长篇连载三大升级（v5.0） `NEW`
+- **章节实时流式伴写工坊（`stream_chapter_writer.py` + `stream_chapter_routes.py` + `live-chapter-writer-panel.tsx`）** — `POST /api/novels/{id}/chapters/generate/stream` 实时推送 Writers' Room 5 阶段轨迹（`节拍规划 → 正文执笔 → 文学精修 → 主编审稿 → 原子落盘`）与逐字 SSE 流式吐字（原生流式过滤 `<think>` 推理块、支持省钱模式与特别指令），中途一键停止绝不写坏磁盘，离线无 Key 自动进入零破坏流式预览
+- **样章文风克隆引擎（`style_cloner.py` + `style_bible_routes.py` + `style-cloner-panel.tsx`）** — 贴入 1–3 段标杆样章（内置 3 套精选风格示例）即可 0ms 提取 5 维量化文风指纹（平均句长、对白占比、感官 4 通道分布、段落节奏、叙事视角与 AI 味嗅探），融合 LLM/离线规则生成可编辑 `StyleBible` 并原子写入项目，下一章立即生效于 `Writer` 与 `LineEditor`
+- **多卷长篇连载控制台（`volume_console.py` + `volume_routes.py` + `volume-console-section.tsx`）** — 将 `VolumeDirector` 与 `VolumeSettlement` 完整前端化：可视化分卷切换（兼容旧单卷自动合成）、里程碑与伏笔收束进度、一键卷末结算复盘（留存卷末钩子与待继承伏笔）、以及一键规划并开启下一卷细纲（自动顺延章号、继承未结里程碑与债务并原子扩展全书规模）
+
+### 前端工作台全站视觉与交互精修（v4.11 / v4.11.1）
 - **全屏抽屉 Portal、共享模态栈 & 创作总览自适应布局（`app-shell.tsx` + `modal-stack.ts` + 4 个工坊抽屉 + `novel/[id]/page.tsx` + `overview-section.tsx`）** — 全部 4 个侧边抽屉升级 `createPortal(..., document.body)` 与引用计数滚动锁/顶层 `Escape` 栈，补全广播剧/分镜脏修改保护与 IP PPT 生成中关闭确认；修复「创作总览」完成度（含超额进度 `>1.0`）与无任务时右栏 340px 空白，后台静默刷新失败不再卸载已打开草稿
 - **并发防丢、Pydantic 契约对齐与核心核销精度（`settings-editor-section.tsx` + `chapters-section.tsx` + `outline_ops.py` + `debt_reconciler.py` + `ppt_routes.py` + `custom_voice_provider.py`）** — 设定集改为按脏分区局部提交、保存中保留新输入、远程更新需确认覆盖、列表框失焦拆词不吃逗号回车并全量对齐后端 Pydantic 枚举；统一前后端字数口径并锁定保存切换态防丢字；修复 `resize_novel` 原子扩缩容、补齐沙箱 `GET /api/ppt/{id}/preview`、加固叙事债同分句/疑问/条件/误以为拦截与长线伏笔保护、服务端托管自定义 TTS `api_key_origin` 与 `api_key_env` 白名单
 - **编剧对话、反馈改稿、叙事控制与效能看板闭环（`agent-chat-section.tsx` + `feedback-edit-sections.tsx` + `narrative-control-section.tsx` + `analytics/page.tsx` + `usage_tracker.py`）** — Agent Chat 按会话与请求代际隔离、去除重复当前句入模；Feedback 接入 `subscribeTaskProgress` 并细化分章失败回报；分卷统计纳入已兑现债务、500 章弧线条封顶不溢出；`/analytics` 服务端 `exclude_test` 保证 KPI/趋势图与列表 100% 一致并识别 `d1_gate`；`/prompts` 恢复 `universal` 过滤、`/settings` 补齐 Moonshot/Zhipu 管理、`/video/[id]` 适配导演成片字段

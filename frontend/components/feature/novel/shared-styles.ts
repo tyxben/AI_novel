@@ -35,7 +35,9 @@ export type NovelStageKey =
   | "editorial"
   | "publish";
 
-export type AssetsSubTab = "bible" | "settings" | "narrative";
+export type OverviewSubTab = "overview" | "volumes";
+export type ChaptersSubTab = "reader" | "live";
+export type AssetsSubTab = "bible" | "settings" | "narrative" | "style";
 export type EditorialSubTab = "studio" | "agent" | "feedback" | "edit";
 export type PublishSubTab = "publishing" | "media";
 
@@ -45,6 +47,9 @@ export type NovelTabKey = NovelStageKey;
 export interface StudioNavigateTarget {
   stage: NovelStageKey;
   chapterNum?: number;
+  overviewSubTab?: OverviewSubTab;
+  chaptersSubTab?: ChaptersSubTab;
+  liveWriteChapterNum?: number;
   assetsSubTab?: AssetsSubTab;
   editorialSubTab?: EditorialSubTab;
   publishSubTab?: PublishSubTab;
